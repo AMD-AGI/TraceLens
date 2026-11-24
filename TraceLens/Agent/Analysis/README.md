@@ -76,6 +76,8 @@ Roofline analysis compares each measured kernel against your GPU's max-achievabl
 
 ## Quick Start - How to Use
 
+No trace yet? The [walkthroughs](../Walkthroughs/README.md) collect one and run this workflow on it.
+
 > **Note**: The orchestrator skills are portable and work with agentic runners that support skill-file discovery (for example, Claude Code, Cursor, or Codex). The orchestrator and its subagent prompts live under `TraceLens/Agent/Analysis/skills/analysis-orchestrator/` (`SKILL.md`, `reference.md`, and `agents/*.md`).
 
 ### To run manually:
@@ -350,12 +352,13 @@ For inference mode, the orchestrator also asks for the execution mode:
 
 ### Execution Environments
 
-The orchestrator supports five execution environments. During Step 0, you are asked whether you are running locally or on a cluster, and the orchestrator builds the appropriate command prefixes automatically.
+The orchestrator supports these execution environments. During Step 0, you are asked whether you are running locally or on a cluster, and the orchestrator builds the appropriate command prefixes automatically.
 
 | Environment | When to use | What happens |
 |-------------|-------------|--------------|
 | **Local** | TraceLens is installed on the local machine | Commands run directly (no SSH, no Docker) |
 | **Local + venv** | TraceLens is installed in a virtual environment on the local machine | Commands are prefixed with `source <venv>/bin/activate` |
+| **Local + container** | TraceLens is installed inside a Docker container on the local machine | Commands are wrapped with `docker exec -i <container> ...` |
 | **Cluster (no container)** | TraceLens is installed natively on a remote node | Commands are wrapped with `ssh <node>` |
 | **Cluster + venv** | TraceLens is installed in a venv on a remote node | Commands are wrapped with `ssh <node> "source <venv>/bin/activate && ..."` |
 | **Cluster + container** | TraceLens is installed inside a Docker container on a remote node | Commands are wrapped with `ssh <node> "docker exec -i <container> ..."` 

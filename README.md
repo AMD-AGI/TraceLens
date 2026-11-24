@@ -80,6 +80,8 @@ TraceLens analyses profiler traces from PyTorch, JAX, and AMD rocprofv3; see [Su
 
 To try out TraceLens without collecting your own trace, use the [demo traces](tests/traces) bundled in the repository.
 
+To collect a trace and run the Agent on it from one prompt, follow the [walkthroughs](TraceLens/Agent/Walkthroughs/README.md).
+
 ### 3. Analyze your Workload
 
 Generate a performance analysis report from an eager execution PyTorch trace with a single command:
