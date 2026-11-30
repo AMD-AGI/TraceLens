@@ -7643,3 +7643,36 @@ class TestGlm52DsaPerfModels:
         )
         assert model.param_details["index_topk"] == 0
         assert model.param_details["topk_bytes"] == 4 * (10 / 4) * 4
+
+    # -- annotation with no query tokens (c_sq == g_sq == 0) --------------------
+
+    _ZERO_STEP = "execute_1_context_0(sq0sk0sqsq0sqsk0)_generation_0(sq0sk0sqsq0sqsk0)"
+
+    @pytest.mark.parametrize(
+        "cls_name, make_event",
+        [
+            ("rocm_aiter_sparse_attn_indexer", "_vllm_indexer_event"),
+            ("sglang_fp8_mqa_logits", "_mqa_event"),
+            ("sglang_gfx950_fused_indexer", "_gfx_event"),
+        ],
+    )
+    def test_indexer_zero_annotation_raises(self, cls_name, make_event):
+        event = getattr(self, make_event)()
+        event["annotation"] = self._ZERO_STEP
+        model = getattr(aext, cls_name)(event)
+        with pytest.raises(NotImplementedError):
+            model.flops()
+
+    def test_mqa_logits_mxfp4_zero_annotation_raises(self):
+        event = TestPerfModelExtensions._mqa_logits_event(self._ZERO_STEP)
+        model = aext.pa_mqa_logits_mxfp4(event)
+        with pytest.raises(NotImplementedError):
+            model.flops()
+
+    def test_sparse_mla_zero_annotation_uses_topk_bound(self):
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(annotation=self._ZERO_STEP)
+        )
+        p = model.param_details
+        assert (p["pairs"], p["kv_rows"], p["keys_source"]) == (32, 32, "topk_bound")
+        assert model.flops() == 32 * 16 * 2 * (576 + 512)

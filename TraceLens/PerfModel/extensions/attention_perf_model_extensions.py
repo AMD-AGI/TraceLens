@@ -269,13 +269,17 @@ class InferenceAttention:
             return min(value, self.param_details["g_sq"] * w)
         return value
 
-    def flops(self):
-        if self.param_details.get("_no_perf"):
-            return None
+    def _require_annotation_stats(self):
+        """Raise when the step annotation has no query tokens (c_sq == g_sq == 0)."""
         if self.param_details["c_sq"] == 0 and self.param_details["g_sq"] == 0:
             raise NotImplementedError(
                 "Attention perf model for decode phase requires custom annotations"
             )
+
+    def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        self._require_annotation_stats()
         return self.flops_func(
             self.H_Q,
             self.d_h_qk,
@@ -714,7 +718,8 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
     Annotation: optional. With a step annotation, attended keys =
         min(causal (query, key) pairs, rows * topk). Without it,
         each row attends topk keys (exact when every row's context >= topk, which
-        holds in steady-state decode). param_details["keys_source"] says which.
+        holds in steady-state decode). An annotation with no query tokens
+        (c_sq == g_sq == 0) counts as absent. param_details["keys_source"] says which.
 
     Roofline -- FLOPs:
         inherited from SparseMLAAttention:
@@ -748,6 +753,8 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 stats = InferenceAttention._parse_chunk_stats(
                     str(event.get("annotation"))
                 )
+                if stats["c_sq"] == 0 and stats["g_sq"] == 0:
+                    raise ValueError("annotation has no query tokens")
                 pairs = min(pairs, InferenceAttention._causal_kv_pairs(stats))
                 kv_rows = min(pairs, stats["c_sk"] + stats["g_sk"])
             except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
@@ -1520,6 +1527,7 @@ class LightningIndexerScores(InferenceAttention):
         p = self.param_details
         if p.get("_no_perf"):
             return None
+        self._require_annotation_stats()
         return p["scored_pairs"] * self.H_Q * 2 * self.d_h_qk
 
     def bytes(self, bytes_per_element=None):
@@ -1596,6 +1604,7 @@ class pa_mqa_logits_mxfp4(LightningIndexerScores):
                 "page_size": dims[3][1],
                 "weight_bytes_per_head": name2bpe(event["args"]["Input type"][6]),
                 "q_per_block": max(int(event["args"]["Concrete Inputs"][16]), 1),
+                **stats,
             }
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
