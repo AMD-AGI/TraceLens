@@ -89,6 +89,11 @@ def _get_attention_mappings():
         "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
         "sgl_kernel::fast_topk": attention_perf_model_extensions.sgl_kernel_fast_topk,
         "fused_k_norm_rope_q_flashmla": attention_perf_model_extensions.fused_k_norm_rope_q_flashmla,
+        # FlydSL Flash Attention (Flux v26.7 training)
+        "flux_flydsl::attn_fwd": primus_flux_perf_model_extensions.flux_flydsl_attn_fwd,
+        "flux_flydsl::attn_fwd_split": primus_flux_perf_model_extensions.flux_flydsl_attn_fwd_split,
+        "flux_flydsl::attn_bwd": primus_flux_perf_model_extensions.flux_flydsl_attn_bwd,
+        "flux_flydsl::attn_bwd_split": primus_flux_perf_model_extensions.flux_flydsl_attn_bwd_split,
     }
 
 
@@ -147,6 +152,7 @@ def _get_norm_mappings():
         "vllm::rocm_aiter_triton_add_rmsnorm_pad": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
         "sglang_profiler::fused_mxfp4_quant_fused_rms_mxfp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "aiter::_fuse_rmsnorm_fp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
+        "sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm": rmsnorm_perf_model_extensions.GroupedGemmaRMSNorm,
         ## Fused RMSNorm + per-group dynamic FP8 quant.
         "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
         "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
