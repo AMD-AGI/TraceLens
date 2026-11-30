@@ -42,6 +42,15 @@ from ..TraceUtils.utils.annotation_utils import (
     spec_decode_role,
 )
 
+# Constants
+# Capture dispatches without an args.kernel, keyed by a substring of their name,
+# mapped to substrings of the graph kernels they can replay as (ROCm runs graph
+# memcpy/memset as rocclr blit kernels).
+KERNELLESS_DISPATCH_GRAPH_NAMES = {
+    "Memcpy": ("Memcpy", "copyBuffer"),
+    "Memset": ("Memset", "fillBuffer"),
+}
+
 
 def get_subtree_events(tree, event, cat_filter=None, name_filter=None):
     list_events = []
@@ -89,15 +98,7 @@ def _align_capture_to_graph(capture_events, graph_events):
         while ci < len(capture_events):
             c_event = capture_events[ci]
             ci += 1
-            c_name = _capture_kernel_name(c_event)
-            if ("Memcpy" in c_event["name"] and "Memcpy" in g_name) or (
-                "Memset" in c_event["name"]
-                and ("Memset" in g_name or "fillBuffer" in g_name)
-            ):
-                aligned.append(c_event)
-                matched = True
-                break
-            if c_name == g_name:
+            if _names_match(c_event, g_name):
                 aligned.append(c_event)
                 matched = True
                 break
@@ -152,11 +153,15 @@ def _stream_of(event):
 
 def _names_match(c_event, g_name):
     """Pair a capture dispatch to a graph kernel by name (Memcpy/Memset carry no kernel arg)."""
-    if ("Memcpy" in c_event["name"] and "Memcpy" in g_name) or (
-        "Memset" in c_event["name"] and ("Memset" in g_name or "fillBuffer" in g_name)
-    ):
-        return True
+    for capture_key, graph_keys in KERNELLESS_DISPATCH_GRAPH_NAMES.items():
+        if capture_key in c_event["name"] and any(key in g_name for key in graph_keys):
+            return True
     return _capture_kernel_name(c_event) == g_name
+
+
+def _is_kernelless_dispatch(event):
+    """True for capture dispatches (Memcpy/Memset) that carry no args.kernel."""
+    return any(key in event["name"] for key in KERNELLESS_DISPATCH_GRAPH_NAMES)
 
 
 def is_multistream(graph_filtered_events):
@@ -172,7 +177,7 @@ def is_multistream(graph_filtered_events):
 def capture_has_kernel_names(capture_filtered_events):
     """False if any non-Memcpy/Memset capture dispatch lacks args.kernel."""
     for e in capture_filtered_events:
-        if "Memcpy" in e["name"] or "Memset" in e["name"]:
+        if _is_kernelless_dispatch(e):
             continue
         if "kernel" not in e.get("args", {}):
             return False
@@ -266,7 +271,7 @@ def verify_subtree_events(capture_events, graph_events):
 
     for j, i in zip(capture_events, graph_events):
         if "kernel" not in j.get("args", {}).keys():
-            if "Memcpy" in j["name"] or "Memset" in j["name"]:
+            if _is_kernelless_dispatch(j):
                 continue
             warnings.warn(
                 "Kernel name missing in capture event args, "
