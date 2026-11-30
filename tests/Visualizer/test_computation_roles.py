@@ -47,8 +47,11 @@ def test_report_attention_ops_are_stamped():
         assert _attr(by_id[node_id], "role") == "other"
         assert _attr(by_id[node_id], "role_basis") is None
 
+    nodes = ["stray", None, _node("a", "aten::_scaled_dot_product_flash_attention")]
+    assert stamp_computation_roles({"nodes": nodes}) == 1
 
-def test_an_eager_matmul_chain_is_not_relabeled():
+
+def test_ops_that_are_not_attention_or_already_roled_are_left_alone():
     nodes = [
         _node("scores", "MatMul"),
         _node("softmax", "Softmax"),
@@ -56,15 +59,11 @@ def test_an_eager_matmul_chain_is_not_relabeled():
     ]
     assert stamp_computation_roles({"nodes": nodes}) == 0
 
-
-def test_a_role_already_read_from_the_module_is_kept():
     nodes = [_node("sdpa", "aten::_scaled_dot_product_flash_attention", role="norm")]
     assert stamp_computation_roles({"nodes": nodes}) == 0
     assert _attr(nodes[0], "role") == "norm"
     assert _attr(nodes[0], "role_basis") is None
 
-
-def test_a_kernel_detail_uses_the_report_fallback():
     kernel = "void at::native::elementwise_kernel"
     nodes = [_node("ew", "unknown_op", kernel_name=kernel)]
     assert (
@@ -75,8 +74,3 @@ def test_a_kernel_detail_uses_the_report_fallback():
     )
     assert stamp_computation_roles({"nodes": nodes}) == 0
     assert _attr(nodes[0], "role") == "other"
-
-
-def test_a_graph_entry_that_is_not_a_node_is_skipped():
-    nodes = ["stray", None, _node("a", "aten::_scaled_dot_product_flash_attention")]
-    assert stamp_computation_roles({"nodes": nodes}) == 1

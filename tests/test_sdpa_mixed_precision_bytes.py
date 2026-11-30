@@ -11,8 +11,6 @@ output at two. The forward formula, the backward formula, the perf report's
 ``bytes()`` call, and the SDPA tile model all have to count them that way.
 """
 
-import pytest
-
 from TraceLens.PerfModel import sdpa_tile
 from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     InferenceAttention,
@@ -65,36 +63,30 @@ def _bwd_event(dout=BF16, q=BF16, k=BF16, v=BF16):
 
 
 class TestForward:
-    def test_report_call_counts_the_kv_cache_at_its_own_width(self):
-        # The report calls bytes() with no argument.
+    def test_the_widths_come_from_the_trace_unless_a_call_overrides_them(self):
+        # The report calls bytes() with no argument. Q and Out count at 2
+        # bytes and K and V at 1.
         mixed = flash_attention(_fwd_event(q=BF16, k=FP8, v=FP8))
-        # Q and Out at 2 bytes, K and V at 1.
         assert mixed.bytes() == 2 * _ELEMS * 2 + 2 * _ELEMS * 1
 
-    def test_uniform_dtype_is_unchanged(self):
+        # A uniform trace is unchanged, at either width.
         bf16 = flash_attention(_fwd_event())
         assert bf16.bytes() == 4 * _ELEMS * 2
         assert bf16.bytes() == bf16.bytes(bytes_per_element=2)
+        assert flash_attention(_fwd_event(FP8, FP8, FP8)).bytes() == 4 * _ELEMS
 
-    def test_uniform_fp8_counts_one_byte_everywhere(self):
-        fp8 = flash_attention(_fwd_event(q=FP8, k=FP8, v=FP8))
-        assert fp8.bytes() == 4 * _ELEMS
-
-    def test_explicit_width_is_uniform_as_before(self):
-        mixed = flash_attention(_fwd_event(q=BF16, k=FP8, v=FP8))
+        # An explicit width is uniform, whatever the trace says.
         assert mixed.bytes(bytes_per_element=2) == 4 * _ELEMS * 2
+        # An explicit KV width overrides only the traced KV width.
+        assert bf16.bytes(kv_bytes_per_element=1) == 2 * _ELEMS * 2 + 2 * _ELEMS
 
-    def test_explicit_kv_width_overrides_the_trace(self):
-        mixed = flash_attention(_fwd_event(q=BF16, k=BF16, v=BF16))
-        assert mixed.bytes(kv_bytes_per_element=1) == 2 * _ELEMS * 2 + 2 * _ELEMS
-
-    def test_k_and_v_with_different_dtypes_use_the_wider(self):
+        # K and V with different dtypes count at the wider one.
         model = flash_attention(_fwd_event(q=BF16, k=FP8, v=BF16))
         assert model.bytes() == 4 * _ELEMS * 2
 
 
 class TestBackward:
-    def test_formula_splits_q_side_and_kv_side(self):
+    def test_the_formula_and_the_report_call_split_q_side_and_kv_side(self):
         full = SDPA.bytes_bwd_func(2, 512, 16, 512, 16, 64, 64, True, 2)
         mixed = SDPA.bytes_bwd_func(
             2, 512, 16, 512, 16, 64, 64, True, 2, kv_bytes_per_element=1
@@ -102,25 +94,22 @@ class TestBackward:
         # Q, dOut and dQ at the activation width. K, V, dK and dV at the cache width.
         assert full == 7 * _ELEMS * 2
         assert mixed == 3 * _ELEMS * 2 + 4 * _ELEMS * 1
-
-    def test_formula_without_a_kv_width_is_uniform(self):
+        # Without a KV width the formula is uniform.
         assert SDPA.bytes_bwd_func(
             2, 512, 16, 512, 16, 64, 64, True, 4
         ) == SDPA.bytes_bwd_func(
             2, 512, 16, 512, 16, 64, 64, True, 4, kv_bytes_per_element=4
         )
 
-    def test_report_call_reads_q_k_v_after_dout(self):
         # dout is input 0. Q, K and V are inputs 1 to 3.
         model = flash_attention_backward(_bwd_event(q=BF16, k=FP8, v=FP8))
         assert model.bytes() == 3 * _ELEMS * 2 + 4 * _ELEMS * 1
         assert model.bytes() == model.bytes_bwd()
+        # The dout dtype never sets the KV width.
+        fp8_dout = flash_attention_backward(_bwd_event(dout=FP8))
+        assert fp8_dout.bytes() == 7 * _ELEMS * 2
 
-    def test_dout_dtype_does_not_set_the_kv_width(self):
-        model = flash_attention_backward(_bwd_event(dout=FP8, q=BF16, k=BF16, v=BF16))
-        assert model.bytes() == 7 * _ELEMS * 2
-
-    def test_wrapper_varlen_backward_reads_after_the_leading_out_tensor(self):
+        # The wrapper's varlen backward leads with the out tensor.
         assert aiter__fmha_v3_varlen_backward.qkv_input_idx == (2, 3, 4)
 
 
@@ -172,23 +161,20 @@ class TestMissingTrace:
             dims = dict(B=1, N_Q=8, H_Q=2, N_KV=8, H_KV=2, d_h_qk=4, d_h_v=4)
             return {**dims, "causal": False}
 
-    def test_no_dtype_anywhere_falls_back_to_two_bytes(self):
+    def test_a_missing_trace_falls_back_to_two_bytes_and_does_not_raise(self):
         model = self._NoTrace({})
         assert model.bytes() == model.bytes(bytes_per_element=2)
 
-    @pytest.mark.parametrize("types", [[], [BF16], [BF16, BF16]])
-    def test_a_short_input_type_list_does_not_raise(self, types):
-        event = _fwd_event()
-        event["args"]["Input type"] = types
-        assert flash_attention(event).bytes() > 0
+        # A short input type list is a missing trace too.
+        for types in ([], [BF16], [BF16, BF16]):
+            event = _fwd_event()
+            event["args"]["Input type"] = types
+            assert flash_attention(event).bytes() > 0, types
 
 
 class TestBackwardBytesForwarding:
-    """Every backward op's ``bytes`` hands both widths to ``bytes_bwd``."""
-
-    @pytest.mark.parametrize(
-        "cls",
-        [
+    def test_every_backward_op_hands_both_widths_to_bytes_bwd(self, monkeypatch):
+        for cls in [
             flash_attention_backward,
             flash_attention_varlen_backward,
             aiter__fmha_v3_backward,
@@ -196,21 +182,22 @@ class TestBackwardBytesForwarding:
             aiter__fmha_v3_varlen_bwd,
             aiter__fmha_v3_varlen_backward,
             aiter__mha_bwd,
-        ],
-    )
-    def test_bytes_passes_the_query_and_kv_widths_on(self, cls, monkeypatch):
-        calls = []
+        ]:
+            calls = []
 
-        def fake_bytes_bwd(self, bytes_per_element=None, kv_bytes_per_element=None):
-            calls.append((bytes_per_element, kv_bytes_per_element))
-            return 123
+            def fake_bytes_bwd(
+                self, bytes_per_element=None, kv_bytes_per_element=None, calls=calls
+            ):
+                calls.append((bytes_per_element, kv_bytes_per_element))
+                return 123
 
-        monkeypatch.setattr(cls, "bytes_bwd", fake_bytes_bwd)
-        op = cls.__new__(cls)
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, "bytes_bwd", fake_bytes_bwd)
+                op = cls.__new__(cls)
 
-        assert op.bytes(2, 1) == 123
-        assert op.bytes() == 123
-        assert calls == [(2, 1), (None, None)]
+                assert op.bytes(2, 1) == 123, cls
+                assert op.bytes() == 123, cls
+            assert calls == [(2, 1), (None, None)], cls
 
 
 class TestInferenceAttention:
@@ -245,26 +232,20 @@ class TestInferenceAttention:
 
         return _Decode({})
 
-    def test_the_report_call_reads_each_width_from_the_trace(self):
+    def test_the_widths_come_from_the_trace_unless_a_call_overrides_them(self):
+        # The report call reads each width from the trace.
         assert self._model().bytes() == self._expected(2, 1)
-
-    def test_an_explicit_width_alone_applies_to_every_tensor(self):
+        # An explicit width alone applies to every tensor.
         assert self._model().bytes(2) == self._expected(2, 2)
         assert self._model().bytes(1) == self._expected(1, 1)
-
-    def test_an_explicit_kv_width_overrides_only_the_traced_kv_width(self):
+        # An explicit KV width overrides only the traced KV width.
         assert self._model().bytes(kv_bytes_per_element=2) == self._expected(2, 2)
         assert self._model().bytes(kv_bytes_per_element=1) == self._expected(2, 1)
-
-    def test_both_widths_explicit(self):
+        # Both explicit.
         assert self._model().bytes(2, 1) == self._expected(2, 1)
         assert self._model().bytes(1, 2) == self._expected(1, 2)
-
-    def test_no_dtype_anywhere_falls_back_to_two_bytes(self):
-        model = self._model(dtype_q=None, dtype_kv=None)
-        assert model.bytes() == self._expected(2, 2)
-
-    def test_a_missing_kv_dtype_is_the_query_dtype(self):
+        # No dtype anywhere is two bytes, and a missing KV dtype is the query's.
+        assert self._model(None, None).bytes() == self._expected(2, 2)
         assert self._model(dtype_kv=None).bytes() == self._expected(2, 2)
 
     def test_the_varlen_core_fallback_passes_both_widths_on(self, monkeypatch):

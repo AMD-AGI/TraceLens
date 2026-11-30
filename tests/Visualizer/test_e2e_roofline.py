@@ -78,13 +78,11 @@ def _priced(name, time_us, count, flops=1.0e9, bytes_=1.0e6):
     return kernel
 
 
-def test_ridge_is_peak_over_bandwidth():
+def test_ridge_blend_roof_and_launch_fallback_arithmetic():
     assert bandwidth_tb_s(_ARCH) == 8.0
     assert ridge_flops_per_byte(2500, 8.0) == 312.5
     assert ridge_flops_per_byte(10100, 8.0) == 1262.5
 
-
-def test_blend_is_the_flop_weighted_harmonic_mean():
     # 25% of 10,100 and 75% of 2,500.
     peak, shares = blend_peak_tflops(
         {"matrix_fp4": 25.0, "matrix_bf16": 75.0},
@@ -92,6 +90,21 @@ def test_blend_is_the_flop_weighted_harmonic_mean():
     )
     assert shares["matrix_fp4"] == 0.25
     assert peak == 1.0 / (0.25 / 10100 + 0.75 / 2500)
+
+    assert roof_tflops(10.0, _ARCH) == 80.0
+    assert roof_tflops(1.0e6, _ARCH) == 10100.0
+    assert roof_tflops(10.0, {"mem_bw_gbps": 8000}) is None
+
+    # Files written before the launch count was recorded have only the
+    # per-launch cost of one row.
+    # 40 projected launches, 80 measured: two forwards, so the numerator doubles.
+    assert achieved_tflops(4.0e9, 40, 80, 20.0) == pytest.approx(400.0)
+    assert achieved_tflops(4.0e9, 0, 40, 20.0, flops_per_launch=1.0e8) == (
+        pytest.approx(200.0)
+    )
+    assert achieved_tflops(4.0e9, 0, 0, 20.0, flops_per_launch=1.0e8) == (
+        pytest.approx(4.0e9 / 20.0e-6 / 1e12)
+    )
 
 
 def test_projection_is_not_used_when_the_trace_has_no_flops():
@@ -180,7 +193,7 @@ def test_include_assigns_an_unscoped_kernel_to_one_phase():
     }
 
 
-def test_kernels_without_profile_flops_are_not_priced_from_the_projection():
+def test_kernels_without_a_traced_shape_are_not_priced_from_the_projection():
     regime = Regime(
         "decode",
         3,
@@ -198,8 +211,30 @@ def test_kernels_without_profile_flops_are_not_priced_from_the_projection():
     )
     assert not any(point.series == "Routed MoE" for point in points)
 
+    regime = Regime(
+        "decode",
+        3,
+        (_op("MoE", 61.0e6, 30.0e6, per_launch=1.0e6, instances=61),),
+    )
+    costed = _kernel("aiter::moe_align_block_size", 100.0, 10)
+    costed["flops"] = 1.0e15
+    costed["bytes"] = 1.0e12
+    bare = _kernel("aiter::moe_sum", 50.0, 10)
+    points, _warnings = build_points(
+        [regime],
+        [costed, bare],
+        includes={("decode", "Routed MoE"): ("aiter::moe",)},
+    )
+    point = next(item for item in points if item.series == "Routed MoE")
+    # moe_sum has no traced shape. The static projection is not used for it,
+    # and its time is not added to the kernels that do have one.
+    assert point.cost_source == "profile"
+    assert point.flops == pytest.approx(1.0e15)
+    assert point.bytes == pytest.approx(1.0e12)
+    assert point.time_us == 100.0
 
-def test_whole_model_is_omitted_when_it_is_the_same_forward_as_end_to_end():
+
+def test_whole_model_is_drawn_only_when_it_is_not_the_end_to_end_forward():
     regime = Regime(
         "decode",
         1,
@@ -217,8 +252,63 @@ def test_whole_model_is_omitted_when_it_is_the_same_forward_as_end_to_end():
     assert any(point.series == "End to end" for point in points)
     assert any("matches End to end" in warning for warning in warnings)
 
+    regime = Regime(
+        "decode",
+        3,
+        (
+            _op(
+                "Attention",
+                4.0e9,
+                2.0e8,
+                per_launch=1.0e8,
+                instances=40,
+                roofline_time_us=40.0,
+            ),
+        ),
+    )
+    kernel = _kernel("decode/flash_attn::_flash_attn_forward", 20.0, 40)
+    kernel["flops"] = 8.0e9
+    kernel["bytes"] = 1.0e8
+    points, warnings = build_points([regime], [kernel])
+    assert warnings == [
+        "Whole model decode matches End to end, so only End to end is drawn"
+    ]
+    point = next(item for item in points if item.series == "Decode attention")
+    assert point.cost_source == "profile"
+    assert point.arithmetic_intensity == 80.0
+    assert point.flops == pytest.approx(8.0e9)
+    assert point.bytes == pytest.approx(1.0e8)
+    assert point.achieved_tflops == pytest.approx(8.0e9 / 20.0e-6 / 1e12)
 
-def test_a_kernel_is_counted_by_its_computation_not_its_launcher():
+    regime = Regime(
+        "decode",
+        3,
+        (
+            _op("Attention", 4.0e9, 2.0e8, instances=40),
+            _op("GEMM", 6.0e9, 1.0e9, instances=20, spec="matrix_bf16"),
+        ),
+    )
+    attention = _kernel("decode/flash_attn::_flash_attn_forward", 20.0, 40)
+    attention["flops"] = 8.0e9
+    attention["bytes"] = 1.0e8
+    gemm = _kernel("aten::mm", 100.0, 20)
+    points, warnings = build_points([regime], [attention, gemm])
+    # The attributed sum is the whole forward, so Whole model is not drawn
+    # beside End to end. End to end carries the same per-category mix.
+    assert warnings == [
+        "Whole model decode matches End to end, so only End to end is drawn"
+    ]
+    whole = next(item for item in points if item.series == "End to end")
+    # aten::mm has no traced shape, so the GEMM projection is not added.
+    assert whole.cost_source == "profile"
+    assert whole.flops == pytest.approx(8.0e9)
+    assert whole.bytes == pytest.approx(1.0e8)
+    assert whole.time_us == 20.0
+    assert not any(point.series == "GEMM" for point in points)
+    assert whole.arithmetic_intensity == pytest.approx(whole.flops / whole.bytes)
+
+
+def test_a_kernel_is_categorized_by_its_computation_or_its_registered_op():
     conv = (
         "prefill/vllm::qwen_gdn_attention_core->_causal_conv1d_fwd_kernel.kd "
         "(Synthetic Op)"
@@ -269,8 +359,6 @@ def test_a_kernel_is_counted_by_its_computation_not_its_launcher():
         == "Attention"
     )
 
-
-def test_registered_ops_keep_the_report_category():
     assert (
         report_kernel_category(
             "prefill/vllm::rocm_aiter_rmsnorm_with_add_fp8_group_quant"
@@ -329,7 +417,7 @@ def test_registered_ops_keep_the_report_category():
     assert report_kernel_category("aiter::opus_moe_sorting_entry<K>") == "MoE"
 
 
-def test_top_kernel_markers_do_not_repeat():
+def test_no_two_series_share_a_marker():
     kernels = []
     for index in range(10):
         kernel = _kernel(f"kernel_{index}", float(30 - index), 1)
@@ -344,8 +432,6 @@ def test_top_kernel_markers_do_not_repeat():
     assert len(markers) == len(set(markers))
     assert "D" not in markers
 
-
-def test_series_markers_do_not_repeat():
     # Prefill and decode attention are one family, so they share the circle.
     # Every other series has a shape of its own.
     markers = [spec.marker for spec in DEFAULT_SERIES]
@@ -406,7 +492,7 @@ def test_time_override_is_one_forward():
     assert end_to_end.arithmetic_intensity == pytest.approx(80.0)
 
 
-def test_profile_csv_and_plot(tmp_path):
+def test_profile_csv_reads_flops_and_bytes_and_plots(tmp_path):
     csv_path = tmp_path / "elementwise_ops.csv"
     csv_path.write_text(
         "name,operation_count,Kernel Time (µs)_sum\n"
@@ -439,6 +525,20 @@ def test_profile_csv_and_plot(tmp_path):
         output_path=output,
     )
     assert output.stat().st_size > 0
+
+    # 2 GFLOP/launch * 3 launches, at 4 FLOP/byte.
+    csv_path = tmp_path / "gemm_ops.csv"
+    csv_path.write_text(
+        "name,operation_count,Kernel Time (µs)_sum,GFLOPS,FLOPS/Byte,"
+        "Roofline Time (µs)_first,Origami Time (µs)_first\n"
+        "aten::mm,3,15,2.0,4.0,10.0,30.0\n"
+        "hipGraphLaunch->mfma_moe1,61,100,,,,\n",
+        encoding="utf-8",
+    )
+    kernels = {kernel["name"]: kernel for kernel in load_profile_kernels(tmp_path)}
+    assert kernels["aten::mm"]["flops"] == pytest.approx(6.0e9)
+    assert kernels["aten::mm"]["bytes"] == pytest.approx(1.5e9)
+    assert kernels["hipGraphLaunch->mfma_moe1"]["flops"] is None
 
 
 def test_cli_joins_augmentation_and_profile(tmp_path):
@@ -497,89 +597,6 @@ def test_cli_joins_augmentation_and_profile(tmp_path):
     assert regimes[0].ops[0]["flops_per_launch"] == 1.0e8
 
 
-def test_profile_flops_replace_the_export_when_every_kernel_has_them():
-    regime = Regime(
-        "decode",
-        3,
-        (
-            _op(
-                "Attention",
-                4.0e9,
-                2.0e8,
-                per_launch=1.0e8,
-                instances=40,
-                roofline_time_us=40.0,
-            ),
-        ),
-    )
-    kernel = _kernel("decode/flash_attn::_flash_attn_forward", 20.0, 40)
-    kernel["flops"] = 8.0e9
-    kernel["bytes"] = 1.0e8
-    points, warnings = build_points([regime], [kernel])
-    assert warnings == [
-        "Whole model decode matches End to end, so only End to end is drawn"
-    ]
-    point = next(item for item in points if item.series == "Decode attention")
-    assert point.cost_source == "profile"
-    assert point.arithmetic_intensity == 80.0
-    assert point.flops == pytest.approx(8.0e9)
-    assert point.bytes == pytest.approx(1.0e8)
-    assert point.achieved_tflops == pytest.approx(8.0e9 / 20.0e-6 / 1e12)
-
-
-def test_uncosted_kernel_is_left_out_of_the_category():
-    regime = Regime(
-        "decode",
-        3,
-        (_op("MoE", 61.0e6, 30.0e6, per_launch=1.0e6, instances=61),),
-    )
-    costed = _kernel("aiter::moe_align_block_size", 100.0, 10)
-    costed["flops"] = 1.0e15
-    costed["bytes"] = 1.0e12
-    bare = _kernel("aiter::moe_sum", 50.0, 10)
-    points, _warnings = build_points(
-        [regime],
-        [costed, bare],
-        includes={("decode", "Routed MoE"): ("aiter::moe",)},
-    )
-    point = next(item for item in points if item.series == "Routed MoE")
-    # moe_sum has no traced shape. The static projection is not used for it,
-    # and its time is not added to the kernels that do have one.
-    assert point.cost_source == "profile"
-    assert point.flops == pytest.approx(1.0e15)
-    assert point.bytes == pytest.approx(1.0e12)
-    assert point.time_us == 100.0
-
-
-def test_whole_model_uses_only_kernels_the_perf_model_costed():
-    regime = Regime(
-        "decode",
-        3,
-        (
-            _op("Attention", 4.0e9, 2.0e8, instances=40),
-            _op("GEMM", 6.0e9, 1.0e9, instances=20, spec="matrix_bf16"),
-        ),
-    )
-    attention = _kernel("decode/flash_attn::_flash_attn_forward", 20.0, 40)
-    attention["flops"] = 8.0e9
-    attention["bytes"] = 1.0e8
-    gemm = _kernel("aten::mm", 100.0, 20)
-    points, warnings = build_points([regime], [attention, gemm])
-    # The attributed sum is the whole forward, so Whole model is not drawn
-    # beside End to end. End to end carries the same per-category mix.
-    assert warnings == [
-        "Whole model decode matches End to end, so only End to end is drawn"
-    ]
-    whole = next(item for item in points if item.series == "End to end")
-    # aten::mm has no traced shape, so the GEMM projection is not added.
-    assert whole.cost_source == "profile"
-    assert whole.flops == pytest.approx(8.0e9)
-    assert whole.bytes == pytest.approx(1.0e8)
-    assert whole.time_us == 20.0
-    assert not any(point.series == "GEMM" for point in points)
-    assert whole.arithmetic_intensity == pytest.approx(whole.flops / whole.bytes)
-
-
 def test_whole_model_include_adds_unscoped_kernels_without_dropping_tagged():
     regimes = [
         Regime(
@@ -607,22 +624,6 @@ def test_whole_model_include_adds_unscoped_kernels_without_dropping_tagged():
     }
     assert whole["decode"] == 150.0
     assert whole["prefill"] == 80.0
-
-
-def test_profile_csv_reads_flops_and_bytes(tmp_path):
-    # 2 GFLOP/launch * 3 launches, at 4 FLOP/byte.
-    csv_path = tmp_path / "gemm_ops.csv"
-    csv_path.write_text(
-        "name,operation_count,Kernel Time (µs)_sum,GFLOPS,FLOPS/Byte,"
-        "Roofline Time (µs)_first,Origami Time (µs)_first\n"
-        "aten::mm,3,15,2.0,4.0,10.0,30.0\n"
-        "hipGraphLaunch->mfma_moe1,61,100,,,,\n",
-        encoding="utf-8",
-    )
-    kernels = {kernel["name"]: kernel for kernel in load_profile_kernels(tmp_path)}
-    assert kernels["aten::mm"]["flops"] == pytest.approx(6.0e9)
-    assert kernels["aten::mm"]["bytes"] == pytest.approx(1.5e9)
-    assert kernels["hipGraphLaunch->mfma_moe1"]["flops"] is None
 
 
 def test_launch_scaling_uses_the_mean_launch_not_the_costliest():
@@ -658,25 +659,6 @@ def test_launch_scaling_uses_the_mean_launch_not_the_costliest():
     assert point.achieved_tflops < 309.0e9 * 122 / 71213.7e-6 / 1e12 / 1.5
 
 
-def test_a_rollup_with_no_launch_count_keeps_the_per_launch_fallback():
-    # Files written before the launch count was recorded have only the
-    # per-launch cost of one row.
-    # 40 projected launches, 80 measured: two forwards, so the numerator doubles.
-    assert achieved_tflops(4.0e9, 40, 80, 20.0) == pytest.approx(400.0)
-    assert achieved_tflops(4.0e9, 0, 40, 20.0, flops_per_launch=1.0e8) == (
-        pytest.approx(200.0)
-    )
-    assert achieved_tflops(4.0e9, 0, 0, 20.0, flops_per_launch=1.0e8) == (
-        pytest.approx(4.0e9 / 20.0e-6 / 1e12)
-    )
-
-
-def test_roof_is_the_bandwidth_line_capped_by_the_highest_peak():
-    assert roof_tflops(10.0, _ARCH) == 80.0
-    assert roof_tflops(1.0e6, _ARCH) == 10100.0
-    assert roof_tflops(10.0, {"mem_bw_gbps": 8000}) is None
-
-
 def _point(series, intensity, achieved):
     from TraceLens.Visualizer.model_explorer_export.e2e_roofline import (
         RooflinePoint,
@@ -694,7 +676,7 @@ def _point(series, intensity, achieved):
     )
 
 
-def test_coverage_lists_unmodeled_kernels_over_one_percent_of_the_run():
+def test_model_coverage_lists_unmodeled_kernels_over_one_percent_and_skips_communication():
     # 1000 µs. The GEMM is modeled. The two chunk launches are one kernel at
     # 7% once their phases are added. The prepare kernel is 2%. The filler is
     # 0.5%, under the line, so it counts but is not named.
@@ -726,8 +708,6 @@ def test_coverage_lists_unmodeled_kernels_over_one_percent_of_the_run():
     assert "gdn_prepare_kernel (2.0%)" in note
     assert "not_a_known_kernel" not in note
 
-
-def test_unmodeled_kernels_under_one_percent_are_not_listed():
     regime = Regime("prefill", 1, (_op("GEMM", 10.0, 2.0),))
     kernels = [
         _kernel("prefill/aiter::gemm_a8w8_blockscale_ck", 995.0, 1),
@@ -740,8 +720,18 @@ def test_unmodeled_kernels_under_one_percent_are_not_listed():
     assert "99.5% of kernel time" in note
     assert "unmodeled" not in note
 
+    regime = Regime("prefill", 1, (_op("GEMM", 10.0, 2.0),))
+    kernels = [
+        _kernel("prefill/aiter::gemm_a8w8_blockscale_ck", 100.0, 1),
+        _kernel("prefill/nccl_allreduce", 900.0, 1),
+    ]
+    coverage = model_coverage([regime], kernels)
+    assert coverage.covered_share == pytest.approx(1.0)
+    assert coverage.unmodeled_count == 0
+    assert "100.0% of kernel time" in model_coverage_note(coverage)
 
-def test_top_kernels_keep_one_marker_per_shape():
+
+def test_top_kernel_series_keep_one_marker_per_shape_and_a_readable_label():
     wide = _kernel("aiter::gemm", 80.0, 2)
     wide["flops"] = 8.0e9
     wide["bytes"] = 1.0e6
@@ -772,8 +762,6 @@ def test_top_kernels_keep_one_marker_per_shape():
     assert by_label["aiter::gemm 128×128"].flops == pytest.approx(1.0e9)
     assert by_label["aiter::gemm 128×128"].time_us == 20.0
 
-
-def test_a_shared_shape_prefix_keeps_the_full_shape_in_the_label():
     # Both shapes start with the same numeric tensor, so the short prefix
     # does not tell them apart and the label keeps the whole Input Dims.
     left = _priced("gemm", 10.0, 1)
@@ -788,7 +776,7 @@ def test_a_shared_shape_prefix_keeps_the_full_shape_in_the_label():
     }
 
 
-def test_a_top_kernel_without_flops_is_not_drawn():
+def test_a_kernel_or_category_without_positive_flops_is_not_drawn():
     from TraceLens.Visualizer.model_explorer_export.e2e_roofline import Series
 
     bare = _kernel("plain_kernel", 20.0, 1)
@@ -806,8 +794,6 @@ def test_a_top_kernel_without_flops_is_not_drawn():
     assert any("no profile FLOPs" in warning for warning in warnings)
     assert not any(point.series == "plain_kernel" for point in points)
 
-
-def test_cancelled_flops_leave_the_category_off_the_figure():
     negative = _priced("aiter::gemm_a8w8", 10.0, 1, flops=-5.0, bytes_=1.0)
     positive = _priced("aiter::gemm_a8w8", 10.0, 1, flops=5.0, bytes_=1.0)
     points, _warnings = build_points(
@@ -817,7 +803,7 @@ def test_cancelled_flops_leave_the_category_off_the_figure():
     assert not any(point.series == "GEMM" for point in points)
 
 
-def test_kernel_share_ignores_a_kernel_that_did_not_run():
+def test_top_kernel_points_use_the_traced_flops_and_the_note_is_the_share_drawn():
     kernel = _priced("gemm", 10.0, 1)
     series = top_kernel_series([kernel], 1)
     points, _warnings = build_points(
@@ -831,8 +817,6 @@ def test_kernel_share_ignores_a_kernel_that_did_not_run():
     )
     assert figure_kernel_time_share(points, series, [idle]) is None
 
-
-def test_top_kernel_point_uses_the_traced_flops():
     kernel = _kernel("aiter::gemm_a8w8_blockscale_ck", 20.0, 40)
     kernel["flops"] = 8.0e9
     kernel["bytes"] = 1.0e8
@@ -846,8 +830,6 @@ def test_top_kernel_point_uses_the_traced_flops():
     assert point.arithmetic_intensity == pytest.approx(80.0)
     assert point.achieved_tflops == pytest.approx(8.0e9 / 20.0e-6 / 1e12)
 
-
-def test_top_kernel_note_is_the_share_drawn_on_the_figure():
     gemm = _kernel("gemm", 50.0, 1)
     gemm["flops"] = 1.0e9
     gemm["bytes"] = 1.0e6
@@ -867,19 +849,7 @@ def test_top_kernel_note_is_the_share_drawn_on_the_figure():
     assert figure_kernel_time_share(points, DEFAULT_SERIES, kernels) is None
 
 
-def test_communication_is_outside_the_coverage():
-    regime = Regime("prefill", 1, (_op("GEMM", 10.0, 2.0),))
-    kernels = [
-        _kernel("prefill/aiter::gemm_a8w8_blockscale_ck", 100.0, 1),
-        _kernel("prefill/nccl_allreduce", 900.0, 1),
-    ]
-    coverage = model_coverage([regime], kernels)
-    assert coverage.covered_share == pytest.approx(1.0)
-    assert coverage.unmodeled_count == 0
-    assert "100.0% of kernel time" in model_coverage_note(coverage)
-
-
-def test_a_point_above_the_roof_is_flagged_and_explained():
+def test_a_point_above_the_roof_is_flagged_explained_and_outlined(tmp_path):
     below = _point("Routed MoE", 7.8, 60.0)
     within = _point("Decode attention", 7.8, 64.0)  # 2.6% over, in tolerance
     above = _point("Prefill attention", 7.8, 540.0)
@@ -891,8 +861,6 @@ def test_a_point_above_the_roof_is_flagged_and_explained():
     assert "69.2 TB/s" in warnings[0]
     assert "8.0 TB/s" in warnings[0]
 
-
-def test_the_plot_outlines_a_point_above_the_roof(tmp_path):
     regime = Regime("prefill", 1, (_op("Attention", 4.0e9, 2.0e8, spec="matrix_bf16"),))
     flagged, _warnings = flag_points_above_roof(
         [_point("Prefill attention", 20.0, 5000.0)], _ARCH
@@ -957,7 +925,7 @@ def test_cli_warns_when_a_point_is_above_the_roof(tmp_path, capsys):
     assert "above the" in capsys.readouterr().err
 
 
-def test_model_only_points_sit_on_the_roof():
+def test_model_only_points_sit_on_the_roof_and_skip_a_series_with_no_time():
     # 2e8 bytes at 8 TB/s is 25 µs, and 4e9 FLOPs in that time is 160 TFLOP/s,
     # which is the bandwidth roof at 20 FLOP/byte.
     regime = Regime(
@@ -988,8 +956,6 @@ def test_model_only_points_sit_on_the_roof():
     assert end.flops == pytest.approx(2.9e10)
     assert end.time_us == 35.0
 
-
-def test_model_only_skips_a_series_with_no_roofline_time():
     regime = Regime("decode", 3, (_op("Attention", 4.0e9, 2.0e8),))
     points, warnings = points_from_model([regime])
     assert points == []

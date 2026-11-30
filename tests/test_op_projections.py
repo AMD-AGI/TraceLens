@@ -191,7 +191,7 @@ class TestSdpaTile:
         gemm_time = lambda *a, **k: 1.0
         assert sdpa_tile.sdpa_tile_time_us(_Attention({}), None, gemm_time) is None
 
-    def test_ops_that_are_not_attention_never_reach_the_tile_model(self):
+    def test_ops_that_are_not_standard_attention_never_reach_the_tile_model(self):
         with patch.object(sdpa_tile, "sdpa_tile_time_us") as sdpa:
             with patch.object(sdpa_tile, "inference_attention_time_us") as inference:
                 for pm in (None, object()):
@@ -200,7 +200,31 @@ class TestSdpaTile:
         sdpa.assert_not_called()
         inference.assert_not_called()
 
-    def test_inference_attention_is_timed_by_its_own_entry_point(self):
+        params = {
+            "B": 1,
+            "H_Q": 1,
+            "d_h_qk": 64,
+            "c_sq": 16,
+            "c_sk": 16,
+            "flash_impl": True,
+            "dtype_Q": "c10::BFloat16",
+        }
+        assert (
+            sdpa_tile.standard_attention_time_us(
+                "vllm_sparse_attn_decode", params, ARCH, 1024
+            )
+            is None
+        )
+        assert (
+            sdpa_tile.standard_attention_time_us(
+                "qwen_gdn_attention_core", params, ARCH, 1024
+            )
+            is None
+        )
+
+    def test_inference_attention_is_timed_by_its_own_entry_point_and_sparse_decode_is_not(
+        self,
+    ):
         from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
             InferenceAttention,
         )
@@ -215,6 +239,61 @@ class TestSdpaTile:
         sdpa.assert_not_called()
         inference.assert_called_once_with(
             pm, ARCH, origami_helper.gemm_time_us, bwd=False
+        )
+
+        from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
+            InferenceAttention,
+        )
+
+        params = {
+            "B": 1,
+            "H_Q": 6,
+            "d_h_qk": 64,
+            "N_Q": 16,
+            "N_KV": 16,
+            "flash_impl": True,
+            "dtype_Q": "c10::BFloat16",
+        }
+        arch = {**ARCH, "num_cus": 304, "gemm_units_per_cu": 4, "freq_mhz": 2100}
+
+        class _Paged(InferenceAttention):
+            def __init__(self):
+                self.param_details = params
+
+            def bytes(self):
+                return 1024
+
+        class _BytesNeedWidth(InferenceAttention):
+            def __init__(self):
+                self.param_details = params
+
+            def bytes(self, bytes_per_element):
+                return 2048
+
+        class _V4PagedDecodeBase(InferenceAttention):
+            def __init__(self):
+                self.param_details = params
+
+            def bytes(self):
+                return 1024
+
+        def gemm_time(*_args, **_kwargs):
+            return 1.0
+
+        with patch.object(perf_model.Softmax, "get_time", return_value=0.0):
+            timed = sdpa_tile.inference_attention_time_us(_Paged(), arch, gemm_time)
+            widened = sdpa_tile.inference_attention_time_us(
+                _BytesNeedWidth(), arch, gemm_time
+            )
+        assert timed > 0
+        assert widened > 0
+        assert (
+            sdpa_tile.inference_attention_time_us(_Paged(), arch, gemm_time, bwd=True)
+            is None
+        )
+        assert (
+            sdpa_tile.inference_attention_time_us(_V4PagedDecodeBase(), arch, gemm_time)
+            is None
         )
 
     def test_no_gemm_model_gives_no_time(self):
@@ -282,29 +361,6 @@ class TestSdpaTile:
         # The current chunk is 100 keys. The annotation attended 400.
         assert shapes[0] == (100, 400, 64)
 
-    def test_sparse_and_linear_attention_are_not_origami(self):
-        params = {
-            "B": 1,
-            "H_Q": 1,
-            "d_h_qk": 64,
-            "c_sq": 16,
-            "c_sk": 16,
-            "flash_impl": True,
-            "dtype_Q": "c10::BFloat16",
-        }
-        assert (
-            sdpa_tile.standard_attention_time_us(
-                "vllm_sparse_attn_decode", params, ARCH, 1024
-            )
-            is None
-        )
-        assert (
-            sdpa_tile.standard_attention_time_us(
-                "qwen_gdn_attention_core", params, ARCH, 1024
-            )
-            is None
-        )
-
     def test_standard_attention_rejects_shapes_it_cannot_time(self):
         arch = {**ARCH, "num_cus": 304, "gemm_units_per_cu": 4, "freq_mhz": 2100}
         priced = {
@@ -359,62 +415,6 @@ class TestSdpaTile:
                 )
                 is None
             )
-
-    def test_inference_attention_is_timed_and_sparse_decode_is_not(self):
-        from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
-            InferenceAttention,
-        )
-
-        params = {
-            "B": 1,
-            "H_Q": 6,
-            "d_h_qk": 64,
-            "N_Q": 16,
-            "N_KV": 16,
-            "flash_impl": True,
-            "dtype_Q": "c10::BFloat16",
-        }
-        arch = {**ARCH, "num_cus": 304, "gemm_units_per_cu": 4, "freq_mhz": 2100}
-
-        class _Paged(InferenceAttention):
-            def __init__(self):
-                self.param_details = params
-
-            def bytes(self):
-                return 1024
-
-        class _BytesNeedWidth(InferenceAttention):
-            def __init__(self):
-                self.param_details = params
-
-            def bytes(self, bytes_per_element):
-                return 2048
-
-        class _V4PagedDecodeBase(InferenceAttention):
-            def __init__(self):
-                self.param_details = params
-
-            def bytes(self):
-                return 1024
-
-        def gemm_time(*_args, **_kwargs):
-            return 1.0
-
-        with patch.object(perf_model.Softmax, "get_time", return_value=0.0):
-            timed = sdpa_tile.inference_attention_time_us(_Paged(), arch, gemm_time)
-            widened = sdpa_tile.inference_attention_time_us(
-                _BytesNeedWidth(), arch, gemm_time
-            )
-        assert timed > 0
-        assert widened > 0
-        assert (
-            sdpa_tile.inference_attention_time_us(_Paged(), arch, gemm_time, bwd=True)
-            is None
-        )
-        assert (
-            sdpa_tile.inference_attention_time_us(_V4PagedDecodeBase(), arch, gemm_time)
-            is None
-        )
 
     def test_sdpa_backward_uses_the_bwd_tile_model(self):
         def gemm_time(*_args, **_kwargs):

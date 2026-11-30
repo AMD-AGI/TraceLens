@@ -10,6 +10,10 @@
 answers ``present`` when a taken path builds it, ``absent`` when the config
 rejects every arm that does, and ``unknown`` when a branch it cannot decide
 (or a loop) might. ``_static_layer_variants`` groups layers by those answers.
+
+A decoder can vary either which class one attribute gets (a dense or a MoE
+``mlp``) or which of two attributes it builds at all (``linear_attn`` on some
+layers and ``self_attn`` on the rest). Both split the layers into variants.
 """
 
 from __future__ import annotations
@@ -17,15 +21,15 @@ from __future__ import annotations
 import ast
 from types import SimpleNamespace
 
-import pytest
-
 from TraceLens.ModelUtils import ast_analyze, extract
 from TraceLens.ModelUtils.ast_analyze import (
+    INSTANCE_SUBMODULE_ABSENT,
     _assignment_fate,
     _body_assigns_self_attr,
     _compound_blocks,
     _stmt_assigns_self_attr,
     analyze_source,
+    instance_submodule_class,
 )
 from TraceLens.ModelUtils.blocks import LayerVariant
 from TraceLens.ModelUtils.extract import (
@@ -44,48 +48,45 @@ def _fate(source: str, config: dict | None = None) -> str:
     return _assignment_fate(_body(source), "mlp", config or {}, {}, None)
 
 
-# --- _stmt_assigns_self_attr -------------------------------------------------
+# Blocks that hold the assignment in a body or in an ``else``/``finally`` arm.
+_BLOCKS_THE_WALKER_ENTERS = [
+    "for _ in range(2):\n    self.mlp = MLP()",
+    "with ctx():\n    self.mlp = MLP()",
+    "try:\n    self.mlp = MLP()\nexcept Exception:\n    pass",
+    "try:\n    pass\nexcept Exception:\n    pass\nelse:\n    self.mlp = MLP()",
+    "try:\n    pass\nfinally:\n    self.mlp = MLP()",
+    "if cond:\n    pass\nelse:\n    self.mlp = MLP()",
+]
+
+# Loops and ``try`` blocks that may or may not run the assignment.
+_BLOCKS_THAT_LEAVE_THE_FATE_UNKNOWN = [
+    "for _ in range(2):\n    self.mlp = MLP()",
+    "for _ in range(2):\n    pass\nelse:\n    self.mlp = MLP()",
+    "while go():\n    self.mlp = MLP()",
+    "with ctx():\n    self.mlp = MLP()",
+    "try:\n    self.mlp = MLP()\nexcept Exception:\n    pass",
+    "try:\n    pass\nfinally:\n    self.mlp = MLP()",
+]
 
 
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
+# --- the statement and block walkers -----------------------------------------
+
+
+def test_the_walkers_find_an_assignment_in_any_block():
+    for source, expected in [
         ("self.mlp = MLP()", True),
         ("self.mlp: MLP = MLP()", True),
         ("self.other: MLP = MLP()", False),
         ("other.mlp: MLP = MLP()", False),
         ("self.mlp: MLP", False),
         ("print(1)", False),
-    ],
-)
-def test_stmt_assigns_self_attr_reads_plain_and_annotated_assignments(source, expected):
-    assert _stmt_assigns_self_attr(_body(source)[0], "mlp") is expected
+    ]:
+        assert _stmt_assigns_self_attr(_body(source)[0], "mlp") is expected, source
 
-
-# --- _body_assigns_self_attr -------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "for _ in range(2):\n    self.mlp = MLP()",
-        "with ctx():\n    self.mlp = MLP()",
-        "try:\n    self.mlp = MLP()\nexcept Exception:\n    pass",
-        "try:\n    pass\nexcept Exception:\n    pass\nelse:\n    self.mlp = MLP()",
-        "try:\n    pass\nfinally:\n    self.mlp = MLP()",
-        "if cond:\n    pass\nelse:\n    self.mlp = MLP()",
-    ],
-)
-def test_body_assigns_self_attr_looks_inside_every_block(source):
-    assert _body_assigns_self_attr(_body(source), "mlp")
-
-
-def test_body_assigns_self_attr_is_false_when_no_block_builds_it():
-    source = "for _ in range(2):\n    pass\ntry:\n    pass\nfinally:\n    pass"
-    assert not _body_assigns_self_attr(_body(source), "mlp")
-
-
-# --- _compound_blocks --------------------------------------------------------
+    for source in _BLOCKS_THE_WALKER_ENTERS:
+        assert _body_assigns_self_attr(_body(source), "mlp"), source
+    never = "for _ in range(2):\n    pass\ntry:\n    pass\nfinally:\n    pass"
+    assert not _body_assigns_self_attr(_body(never), "mlp")
 
 
 def test_compound_blocks_add_the_else_and_finally_arms():
@@ -104,43 +105,26 @@ def test_compound_blocks_add_the_else_and_finally_arms():
 # --- _assignment_fate --------------------------------------------------------
 
 
-def test_a_direct_assignment_is_present():
+def test_the_fate_follows_the_arm_the_config_takes():
     assert _fate("self.mlp = MLP()") == "present"
 
-
-def test_an_if_the_config_takes_decides_by_its_arm():
     source = "if config.moe:\n    self.mlp = MoE()\nelse:\n    self.other = Dense()"
     assert _fate(source, {"moe": True}) == "present"
     assert _fate(source, {"moe": False}) == "absent"
 
 
-def test_an_if_the_config_cannot_decide_is_unknown_when_an_arm_builds_it():
+def test_an_if_the_config_cannot_decide_matters_only_when_an_arm_builds_it():
     source = "if config.mystery:\n    self.mlp = MoE()"
     assert _fate(source) == "unknown"
 
-
-def test_an_if_the_config_cannot_decide_is_skipped_when_no_arm_builds_it():
     source = "if config.mystery:\n    self.other = MoE()\nself.mlp = MLP()"
     assert _fate(source) == "present"
     assert _fate("if config.mystery:\n    self.other = MoE()") == "absent"
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "for _ in range(2):\n    self.mlp = MLP()",
-        "for _ in range(2):\n    pass\nelse:\n    self.mlp = MLP()",
-        "while go():\n    self.mlp = MLP()",
-        "with ctx():\n    self.mlp = MLP()",
-        "try:\n    self.mlp = MLP()\nexcept Exception:\n    pass",
-        "try:\n    pass\nfinally:\n    self.mlp = MLP()",
-    ],
-)
-def test_a_loop_with_or_try_that_builds_it_leaves_the_fate_unknown(source):
-    assert _fate(source) == "unknown"
-
-
-def test_a_loop_that_never_builds_it_does_not_change_the_fate():
+def test_a_loop_or_try_that_builds_it_leaves_the_fate_unknown():
+    for source in _BLOCKS_THAT_LEAVE_THE_FATE_UNKNOWN:
+        assert _fate(source) == "unknown", source
     assert _fate("for _ in range(2):\n    pass") == "absent"
 
 
@@ -191,7 +175,8 @@ def _spec(registry, depth=4):
 
 
 def test_a_decoder_that_picks_its_mlp_by_layer_becomes_two_variants():
-    variants = _static_layer_variants(_spec(_registry()))
+    registry = _registry()
+    variants = _static_layer_variants(_spec(registry))
 
     by_class = {variant.ffn_class: variant for variant in variants}
     assert set(by_class) == {"Dense", "MoE"}
@@ -200,9 +185,6 @@ def test_a_decoder_that_picks_its_mlp_by_layer_becomes_two_variants():
     assert by_class["MoE"].ffn_attr == "mlp"
     assert by_class["MoE"].ffn_label == "MoE"
 
-
-def test_the_decoders_own_conditional_attribute_is_a_varying_component():
-    registry = _registry()
     varying = _varying_components(registry["Decoder"], registry, _CONFIG, 4)
     assert [(attr, nested) for attr, _owner, _path, nested in varying] == [("mlp", "")]
 
@@ -216,18 +198,17 @@ def test_a_component_class_outside_the_registry_is_skipped():
     assert _varying_components(decoder, registry, _CONFIG, 4)
 
 
-def test_an_unknown_answer_makes_the_whole_split_a_guess(monkeypatch):
+def test_unknown_or_uniform_layer_signatures_give_no_split(monkeypatch):
+    # An unknown answer makes the whole split a guess.
     decoder = SimpleNamespace(init_assignment_options={}, init_assignments={"mlp": "X"})
-    monkeypatch.setattr(
-        ast_analyze, "instance_submodule_class", lambda *args, **kwargs: None
-    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ast_analyze, "instance_submodule_class", lambda *args, **kwargs: None
+        )
+        assert _varying_components(decoder, {}, {}, 3) == []
+        varying = [("mlp", decoder, "mlp", "")]
+        assert _layer_signatures(varying, {}, 3) is None
 
-    assert _varying_components(decoder, {}, {}, 3) == []
-    varying = [("mlp", decoder, "mlp", "")]
-    assert _layer_signatures(varying, {}, 3) is None
-
-
-def test_no_split_when_the_layer_signatures_are_unknown_or_uniform(monkeypatch):
     spec = _spec(_registry())
     monkeypatch.setattr(
         extract, "_layer_signatures", lambda varying, config, depth: None
@@ -241,21 +222,99 @@ def test_no_split_when_the_layer_signatures_are_unknown_or_uniform(monkeypatch):
     assert _static_layer_variants(spec) == []
 
 
-@pytest.mark.parametrize(
-    ("role", "ffn_class", "attention_class"),
-    [
+def test_swap_component_class_points_the_variant_by_role():
+    for role, ffn_class, attention_class in [
         ("ffn", "MoE", None),
         ("moe", "MoE", None),
         ("attention", None, "MoE"),
         (None, None, None),
-    ],
-)
-def test_swap_component_class_points_the_variant_by_role(
-    role, ffn_class, attention_class
-):
-    variant = LayerVariant(label="v", count=1, attention_label="Attention")
+    ]:
+        variant = LayerVariant(label="v", count=1, attention_label="Attention")
 
-    _swap_component_class(variant, "mlp", "MoE", role)
+        _swap_component_class(variant, "mlp", "MoE", role)
 
-    assert variant.ffn_class == ffn_class
-    assert variant.attention_class == attention_class
+        assert variant.ffn_class == ffn_class, role
+        assert variant.attention_class == attention_class, role
+
+
+# --- a decoder that builds one attention or the other ------------------------
+
+_ATTENTION_BY_LAYER_SOURCE = """
+import torch.nn as nn
+
+
+class GatedDelta(nn.Module):
+    def forward(self, x):
+        return x
+
+
+class FullAttention(nn.Module):
+    def forward(self, x):
+        return x
+
+
+class MLP(nn.Module):
+    def forward(self, x):
+        return x
+
+
+class Decoder(nn.Module):
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        self.block_type = config.layer_types[layer_idx]
+        if self.block_type == "linear_attention":
+            self.linear_attn = GatedDelta()
+        elif self.block_type == "full_attention":
+            self.self_attn = FullAttention()
+        self.mlp = MLP()
+
+    def forward(self, x):
+        return self.mlp(x)
+"""
+_LAYER_TYPES_CONFIG = {
+    "layer_types": [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    ]
+}
+
+
+def test_a_decoder_that_builds_one_of_two_attentions_per_layer_becomes_two_variants():
+    """Each attribute has a single constructor, so counting options never sees
+    the split, and a walk that ignores the arm taken lists both modules on
+    every layer."""
+    registry = analyze_source(
+        _ATTENTION_BY_LAYER_SOURCE, config=_LAYER_TYPES_CONFIG
+    ).class_registry
+    decoder = registry["Decoder"]
+
+    def built(attr, layer_idx):
+        return instance_submodule_class(
+            decoder, attr, _LAYER_TYPES_CONFIG, {"layer_idx": layer_idx}
+        )
+
+    assert built("linear_attn", 0) == "GatedDelta"
+    assert built("self_attn", 0) is INSTANCE_SUBMODULE_ABSENT
+    assert built("self_attn", 3) == "FullAttention"
+    assert built("linear_attn", 3) is INSTANCE_SUBMODULE_ABSENT
+
+    spec = SimpleNamespace(
+        class_registry=registry,
+        decoder_class="Decoder",
+        num_hidden_layers=4,
+        raw_config=_LAYER_TYPES_CONFIG,
+        basic_ops=None,
+        block_components=[
+            SimpleNamespace(attr_name="linear_attn", role="attention"),
+            SimpleNamespace(attr_name="self_attn", role="attention"),
+            SimpleNamespace(attr_name="mlp", role="ffn"),
+        ],
+    )
+    by_class = {v.attention_class: v for v in _static_layer_variants(spec)}
+    assert set(by_class) == {"GatedDelta", "FullAttention"}
+    assert by_class["GatedDelta"].count == 3
+    assert by_class["GatedDelta"].omitted_components == frozenset({"self_attn"})
+    assert by_class["FullAttention"].count == 1
+    assert by_class["FullAttention"].omitted_components == frozenset({"linear_attn"})

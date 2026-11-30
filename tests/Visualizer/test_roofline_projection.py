@@ -642,7 +642,7 @@ def test_moe_cost_uses_introspected_weight_bpe():
     assert bytes_fp4 < bytes_bf16
 
 
-def test_fp8_kv_cache_halves_only_the_key_and_value_bytes():
+def test_fp8_kv_cache_and_gated_delta_cost_leave_the_cache_width_alone():
     # Q and the output stay bf16. An fp8 cache stores K and V at one byte,
     # so a long decode moves about half the bytes a bf16 cache would.
     from TraceLens.PerfModel.perf_model import SDPA
@@ -657,8 +657,6 @@ def test_fp8_kv_cache_halves_only_the_key_and_value_bytes():
     assert fp8 == q_and_out + kv * 1
     assert fp8 < bf16 / 2 * 1.01
 
-
-def test_gated_delta_cost_ignores_the_kv_cache():
     # Qwen3.5's linear layers are a recurrent delta rule. One layer, one token,
     # 48 value heads of 128: 48 * 7 * 128 * 128 = 5,505,024 FLOPs, whether the
     # softmax cache is empty or hundreds of thousands of tokens long.
@@ -738,8 +736,6 @@ def test_fp8_matrix_quantizes_the_activation_and_not_the_weight():
     # One activation in, one packed activation out.
     assert rows[0].bytes == 8 * 16 * 2 + 8 * 16 * 1
 
-
-def test_swiglu_down_proj_quant_reads_both_branches():
     _RT.reset()
     try:
         _RT.weight_bpe = 1
@@ -758,14 +754,12 @@ def test_swiglu_down_proj_quant_reads_both_branches():
     assert rows[0].bytes == 2 * (8 * 16) * 2 + (8 * 16) * 1
 
 
-def test_padding_mask_body_is_recognized():
+def test_the_padding_mask_and_the_short_conv_bodies_are_recognized(_reset_rt):
     assert _is_padding_mask_body(
         "decoder/linear_attn/@fn_l555_apply_mask_to_padding_states:@op_l242_multiply:1"
     )
     assert not _is_padding_mask_body("decoder/mlp/down_proj:down_proj:0")
 
-
-def test_causal_conv1d_label_is_the_short_conv(_reset_rt):
     _RT.reset()
     _RT.sconv_kernel = 4
     op = _project_op(
