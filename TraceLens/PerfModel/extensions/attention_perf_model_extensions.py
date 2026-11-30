@@ -104,6 +104,14 @@ class InferenceAttention:
         return IterationAnnotation(annotation).chunk_stats()
 
     @staticmethod
+    def _row_fraction(rows, stats):
+        """Share of ``c_sq + g_sq`` covered by a launch that handles one row chunk."""
+        total = stats["c_sq"] + stats["g_sq"]
+        if not rows or not total:
+            return 1.0
+        return min(rows / total, 1.0)
+
+    @staticmethod
     def _causal_kv_pairs(stats, topk=None):
         """(query, key) pairs a causal scorer visits, from the sq/sk aggregates.
 
@@ -1480,7 +1488,9 @@ class sgl_kernel_fast_topk_transform_fused:
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return {"_no_perf": True}
         params.update(stats)
-        params["valid_scores"] = InferenceAttention._causal_kv_pairs(stats)
+        params["valid_scores"] = InferenceAttention._causal_kv_pairs(
+            stats
+        ) * InferenceAttention._row_fraction(params["rows"], stats)
         return params
 
     def flops(self):
@@ -1792,7 +1802,11 @@ class sglang_fp8_mqa_logits(LightningIndexerScores):
             rows, heads, head_dim = dims[0]
             kv_tokens = dims[1][0]
             stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
-            scored = min(InferenceAttention._causal_kv_pairs(stats), rows * kv_tokens)
+            scored = min(
+                InferenceAttention._causal_kv_pairs(stats)
+                * InferenceAttention._row_fraction(rows, stats),
+                rows * kv_tokens,
+            )
             bpe_kv, bpe_scale, bpe_ks, bpe_ke = (
                 name2bpe(t) for t in types[1:3] + types[4:6]
             )

@@ -3861,6 +3861,16 @@ class TestAttentionExtensionsCoverage:
         )
         assert prefill.flops() == 7 + 8 + 9 + 10
 
+        # Chunked prefill: this launch holds 2 of the step's 4 rows.
+        chunk = sgl_kernel_fast_topk_transform_fused(
+            event(
+                "execute_4_context_1(sq4sk10sqsq16sqsk40)"
+                "_generation_0(sq0sk0sqsq0sqsk0)",
+                rows=2,
+            )
+        )
+        assert chunk.flops() == (7 + 8 + 9 + 10) * 2 / 4
+
         no_annotation = sgl_kernel_fast_topk_transform_fused(event("NA"))
         assert no_annotation.flops() is None
         assert no_annotation.bytes() is None
@@ -7573,6 +7583,17 @@ class TestGlm52DsaPerfModels:
         )
         assert model.get_compute_precision() == "fp8"
         assert model.get_maf_type() == "matrix"
+
+    def test_fp8_mqa_logits_chunk_gets_its_row_share(self):
+        # Chunked prefill: a launch scoring 2 of the step's 4 rows gets half of
+        # the step's causal pairs (34).
+        model = aext.sglang_fp8_mqa_logits(
+            self._mqa_event(rows=2, annotation=_sglang_step(4, 10))
+        )
+        scored = (4 * 10 - (16 - 4) // 2) * 2 / 4
+        assert model.param_details["scored_pairs"] == scored
+        assert model.param_details["logits_bytes"] == scored * 4
+        assert model.param_details["key_rows"] == 10  # each chunk reads the whole KV
 
     def test_fp8_mqa_logits_unknown_scale_dtype_gives_no_bytes(self):
         model = aext.sglang_fp8_mqa_logits(self._mqa_event(scale="c10::Unknown"))
