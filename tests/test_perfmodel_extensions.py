@@ -274,19 +274,16 @@ class TestMoeExtensions:
         ]
         types = ["c10::BFloat16", "int"] + ["unsigned char"] * 6
         # Resolves at the launcher cpu-op level (whole op, one row) -- not the
-        # per-kernel ``->_expert_a4`` synthetic op.
+        # per-kernel ``->_expert_a4`` row.
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
 
         cpu_name = "launcher_shapes::compact_a4_experts"
-        assert (
-            resolve_perf_model_class(cpu_name).__name__
-            == "compact_a4_experts_synthetic"
-        )
+        assert resolve_perf_model_class(cpu_name).__name__ == "compact_a4_experts"
         assert (
             resolve_perf_model_class(cpu_name + "->_expert_a4 (Synthetic Op)") is None
         )
         event = {"name": cpu_name, "args": {"Input Dims": dims, "Input type": types}}
-        m = moe_ext.compact_a4_experts_synthetic(event)
+        m = moe_ext.compact_a4_experts(event)
         # num_rows = 8*8 = 64; up (2*inter=8192) + down (inter=4096) over hidden=4096
         assert m.flops() == 2 * 64 * 4096 * (8192 + 4096)
         assert m.get_compute_precision() == "fp4"
@@ -297,16 +294,22 @@ class TestMoeExtensions:
         # weight-dominated total is ~193 MB.
         assert 185e6 < m.bytes() < 200e6
 
-    def test_mfma_moe1_backfilled_shapes(self):
+    def test_mfma_moe1_silu_mul(self):
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
 
-        # run_a4w4 shape-backfill: x(num_tokens,hidden), scores/ids(num_tokens,
-        # top_k), norm_weight(hidden). num_tokens/hidden/top_k from shapes.
+        # Stage-1 kernel row under the run_a4w4 cpu_op, inheriting its shapes:
+        # x(num_tokens,hidden), scores/ids(num_tokens,top_k), norm_weight(hidden).
         name = (
             "launcher_shapes::run_a4w4->"
-            "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1 (Synthetic Op)"
+            "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1_fp4q_sort_async_v33"
+            " (Synthetic Op)"
         )
-        assert resolve_perf_model_class(name).__name__ == "mfma_moe1_silu_mul_synthetic"
+        assert resolve_perf_model_class(name).__name__ == "mfma_moe1_silu_mul"
+        from TraceLens.PerfModel.torch_op_mapping import categorize_torch_op
+
+        assert categorize_torch_op({"name": name}) == "MoE_unfused"
+        # run_a4w4 itself is the whole MoE, so it must not take the stage-1 model.
+        assert resolve_perf_model_class("launcher_shapes::run_a4w4") is None
         event = {
             "name": name,
             "args": {
@@ -314,7 +317,7 @@ class TestMoeExtensions:
                 "Input type": ["c10::BFloat16", "float", "int", "c10::BFloat16"],
             },
         }
-        m = moe_ext.mfma_moe1_silu_mul_synthetic(event)
+        m = moe_ext.mfma_moe1_silu_mul(event)
         pd = m.param_details
         assert pd["num_tokens"] == 1362 * 8  # routed rows
         assert pd["hidden_dim"] == 4096
@@ -384,12 +387,13 @@ class TestRmsNormExtensions:
         assert model.bytes() > 0
 
     def test_fused_norm_residual_triton(self):
-        # Backfilled Synthetic Op: fp32 residual + bf16 hidden, both [M, N].
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # Launcher cpu_op: fp32 stream + bf16 branch, both [M, N].
+        name = "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton"
+        assert resolve_perf_model_class(name).__name__ == "fused_norm_residual_triton"
         event = {
-            "name": (
-                "launcher_shapes::forward_triton->"
-                "_fused_norm_residual_triton_kernel (Synthetic Op)"
-            ),
+            "name": name,
             "args": {
                 "Input Dims": [(1360, 8192), (1360, 8192)],
                 "Input type": ("float", "c10::BFloat16"),
@@ -402,8 +406,10 @@ class TestRmsNormExtensions:
         assert model.num_elems == M * N
         assert model.get_compute_precision() == "bf16"
         assert model.get_maf_type() == "vector"
-        # residual-add (num_elems) + TWO RMSNorms (post + pre)
-        assert model.flops() == M * N + 2 * (M * (2 * N + 2) + M * N * 2)
+        # residual-add (num_elems) + TWO RMSNorms (post + pre), each priced by
+        # the base RMSNorm flop table.
+        one_norm = rms_ext.RMSNorm.flops_func(M * N, N, True)
+        assert model.flops() == M * N + 2 * one_norm
         # 2 * num_elems * (bpe_fp32 + bpe_bf16) + affine weight (N * bpe_bf16)
         assert model.bytes() == 2 * M * N * (4 + 2) + N * 2
         assert model.flops() / model.bytes() < 1  # memory-bound
@@ -468,10 +474,8 @@ class TestAttentionExtensions:
     def test_muse_extend_fly_adds_logical_denominator(self):
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
 
-        name = (
-            "launcher_shapes::muse_extend_attention_fly->muse_extend_fly (Synthetic Op)"
-        )
-        assert resolve_perf_model_class(name).__name__ == "muse_extend_fly_synthetic"
+        name = "launcher_shapes::muse_extend_attention_fly"
+        assert resolve_perf_model_class(name).__name__ == "muse_extend_fly"
         event = {
             "name": name,
             "annotation": "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 c_sqsk=1849600 c_sk=1360]",
@@ -502,14 +506,14 @@ class TestAttentionExtensions:
                 ],
             },
         }
-        m = aext.muse_extend_fly_synthetic(event)
+        m = aext.muse_extend_fly(event)
         assert m.H_Q == 16 and m.H_KV == 2 and m.d_h_qk == 64
         assert m.get_compute_precision() == "fp8"
         # FlyDSL computes the softmax denominator (ones x P^T) on the matrix
         # cores: a logical depth-1 row-sum (NO tile padding), i.e. +H_Q*I over
         # the Gluon kernel's 64+64 depth.
         assert m.flops() == 16 * (64 + 64 + 1) * 1849600
-        gluon = aext.muse_extend_synthetic(event)
+        gluon = aext.muse_extend(event)
         assert m.flops() == gluon.flops() + 16 * 1849600
         assert m.bytes() == gluon.bytes()  # denominator adds no HBM traffic
 
@@ -541,15 +545,16 @@ class TestAttentionExtensions:
         assert model.flops() == expected_flops
         assert model.bytes() > 0
 
-    def test_muse_extend_synthetic(self):
-        # Backfilled Synthetic Op: head geometry and dtypes come from
-        # Input Dims / Input type, token aggregates from the step[EXTEND ...]
-        # annotation. Dims are the real ones captured from the backfill report.
+    def test_muse_extend(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # Launcher cpu_op: head geometry and dtypes come from Input Dims /
+        # Input type, token aggregates from the step[EXTEND ...] annotation.
+        # Dims are the real ones captured from the Muse-Spark trace.
+        name = "launcher_shapes::muse_extend_attention"
+        assert resolve_perf_model_class(name).__name__ == "muse_extend"
         event = {
-            "name": (
-                "launcher_shapes::muse_extend_attention->"
-                "_muse_extend_kernel (Synthetic Op)"
-            ),
+            "name": name,
             "annotation": (
                 "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 " "c_sqsk=1849600 c_sk=1360]"
             ),
@@ -580,7 +585,7 @@ class TestAttentionExtensions:
                 ),
             },
         }
-        model = aext.muse_extend_synthetic(event, arch={})
+        model = aext.muse_extend(event, arch={})
         assert model.H_Q == 16
         assert model.H_KV == 2  # paged cache [num_blocks, block, H_KV, head_dim]
         assert model.d_h_qk == 64
@@ -593,17 +598,21 @@ class TestAttentionExtensions:
         assert model.flops() == 16 * (64 + 64) * (2 * 1849600 - 1849600)
         assert model.bytes() > 0
 
-    def test_muse_extend_synthetic_no_dims_abstains(self):
-        # The bare hipModuleLaunchKernel launch carries no Input Dims, so the
-        # model abstains rather than guessing.
+    def test_muse_extend_no_dims_abstains(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # The bare hipModuleLaunchKernel launch carries no Input Dims: it is not
+        # mapped, and the model abstains rather than guessing if built directly.
+        name = "hipModuleLaunchKernel->_muse_extend_kernel (Synthetic Op)"
+        assert resolve_perf_model_class(name) is None
         event = {
-            "name": "hipModuleLaunchKernel->_muse_extend_kernel (Synthetic Op)",
+            "name": name,
             "annotation": (
                 "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 " "c_sqsk=1849600 c_sk=1360]"
             ),
             "args": {"Input Dims": None, "Input type": None},
         }
-        model = aext.muse_extend_synthetic(event, arch={})
+        model = aext.muse_extend(event, arch={})
         assert model.param_details.get("_no_perf") is True
         assert model.flops() is None
         assert model.bytes() is None
@@ -612,8 +621,12 @@ class TestAttentionExtensions:
 
 class TestPerfModelExtensions:
     def test_bf16_splitk_gemm_partials(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        name = "launcher_shapes::bf16_splitk_gemm_partials"
+        assert resolve_perf_model_class(name).__name__ == "bf16_splitk_gemm_partials"
         event = {
-            "name": "launcher_shapes::bf16_splitk_gemm_partials->_dense_partial (Synthetic Op)",
+            "name": name,
             "args": {
                 "Input Dims": [[8, 8192], [4608, 8192], [8, 8, 4608]],
                 "Input type": ["c10::BFloat16", "c10::BFloat16", "float"],
@@ -7404,40 +7417,33 @@ class TestPerfModelDeepCoverage2:
         assert ce.get_compute_precision() is not None
 
 
-class TestSyntheticOpPerfModels:
-    """Tests for annotation propagation to orphan Synthetic Ops."""
+@pytest.mark.parametrize(
+    "name, cls_name, category",
+    [
+        ("launcher_shapes::muse_extend_attention", "muse_extend", "InferenceAttention"),
+        (
+            "launcher_shapes::muse_extend_attention_fly",
+            "muse_extend_fly",
+            "InferenceAttention",
+        ),
+        (
+            "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton",
+            "fused_norm_residual_triton",
+            "RMSNorm",
+        ),
+        (
+            "launcher_shapes::bf16_splitk_gemm_partials",
+            "bf16_splitk_gemm_partials",
+            "GEMM",
+        ),
+        ("launcher_shapes::compact_a4_experts", "compact_a4_experts", "MoE_unfused"),
+    ],
+)
+def test_muse_spark_launcher_mappings(name, cls_name, category):
+    from TraceLens.PerfModel.torch_op_mapping import categorize_torch_op
 
-    def test_propagate_annotation(self):
-        from TraceLens.TreePerf.tree_perf import _propagate_annotation_to_synthetic_ops
-
-        class FakeTree:
-            events = [
-                {
-                    "cat": "user_annotation",
-                    "name": "step[DECODE bs=4]",
-                    "ts": 0,
-                    "dur": 1000,
-                },
-            ]
-
-        events = [
-            {"name": "op1", "ts": 100, "dur": 10},
-            {"name": "op2", "ts": 200, "dur": 10, "annotation": "already_set"},
-        ]
-        _propagate_annotation_to_synthetic_ops(FakeTree(), events)
-        assert events[0]["annotation"] == "step[DECODE bs=4]"
-        assert events[1]["annotation"] == "already_set"
-
-    def test_propagate_annotation_no_annotations(self):
-        """Early return when trace has no user_annotation events."""
-        from TraceLens.TreePerf.tree_perf import _propagate_annotation_to_synthetic_ops
-
-        class FakeTree:
-            events = [{"cat": "cpu_op", "name": "no_annotations_here"}]
-
-        events = [{"name": "op1", "ts": 100, "dur": 10}]
-        _propagate_annotation_to_synthetic_ops(FakeTree(), events)
-        assert "annotation" not in events[0]
+    assert get_pseudo_op_mappings()[name].__name__ == cls_name
+    assert categorize_torch_op({"name": name}) == category
 
 
 def test_moe_sorting_opus_fwd_maps_and_models():

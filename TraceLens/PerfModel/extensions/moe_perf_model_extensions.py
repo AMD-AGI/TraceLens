@@ -1288,14 +1288,18 @@ class moe_opus_stage1_a8w4(UnfusedMoE_Up):
         return "matrix"
 
 
-class mfma_moe1_silu_mul_synthetic(UnfusedMoE_Up):
+class mfma_moe1_silu_mul(UnfusedMoE_Up):
     """Perf model for ``mfma_moe1_silu_mul_afp4_wfp4_fp4_...`` (Muse-Spark).
 
     MXFP4 MoE stage-1: the grouped gate+up projection fused with SwiGLU
     (``silu_mul``) over the top-k routed experts, via ``run_a4w4 ->
     flydsl_moe_stage1``. fp4 activations x fp4 weights with e8m0 MX scales.
 
-    Shape-backfilled through the ``run_a4w4`` launcher:
+    ``launcher_shapes::run_a4w4`` (the shape-profiler cpu_op) launches the whole
+    MXFP4 MoE -- quant, sort, this stage-1 kernel, stage-2 and finalize -- so
+    the model is mapped on the stage-1 kernel's own row,
+    ``launcher_shapes::run_a4w4->mfma_moe1_silu_mul_... (Synthetic Op)``, which
+    inherits the cpu_op's Input Dims / type:
         0  x / hidden  [num_tokens, hidden]   bf16
         1  scores      [num_tokens, top_k]    float
         2  ids         [num_tokens, top_k]    int
@@ -2393,10 +2397,10 @@ def _optional_tensor_bytes(dims, types, index):
     return prod(dims[index]) * bpe
 
 
-class compact_a4_experts_synthetic:
-    """Perf model for ``compact_a4_experts`` (Muse-Spark MXFP4 MoE), at the
-    launcher **cpu-op** level -- it covers the whole op, so the report emits one
-    row instead of per-kernel synthetic ops. The launcher fires three kernels:
+class compact_a4_experts:
+    """Perf model for ``launcher_shapes::compact_a4_experts`` (Muse-Spark MXFP4
+    MoE), the shape-profiler cpu_op. It covers the whole op, so the report emits
+    one row for all of its kernels. The launcher fires three kernels:
     ``_route_quant_a4`` (quantize activations + route) and two ``_expert_a4``
     GEMMs (gate+up with SwiGLU, then down). fp4 activations x fp4 expert weights
     with e8m0 MX scales, bf16 output. Weight-/bandwidth-bound.

@@ -685,18 +685,20 @@ class vllm_rocm_aiter_triton_add_rmsnorm_pad(RMSNorm):
 
 
 class fused_norm_residual_triton(RMSNorm):
-    """Perf model for ``_fused_norm_residual_triton_kernel`` (Muse-Spark).
+    """Perf model for ``launcher_shapes::FusedPostNormResidualPreNorm_forward_triton``
+    (Muse-Spark), the shape-profiler cpu_op that launches
+    ``_fused_norm_residual_triton_kernel``.
 
-    Fused residual-add + RMSNorm issued through ``forward_triton``:
-        new_residual = residual + hidden               (fp32, written back)
-        out          = rmsnorm(new_residual) * weight    (bf16)
+    Fused post-norm + residual-add + pre-norm:
+        new_stream = stream + rmsnorm(branch) * w_post   (fp32, written back)
+        out        = rmsnorm(new_stream) * w_pre         (bf16)
 
-    Backfilled Input Dims / type (the affine weight and the two outputs are
-    modelled from the op, not recorded):
-        0  residual  [M, N]  fp32
-        1  hidden    [M, N]  bf16
+    Input Dims / type recorded on the cpu_op (the affine weights and the two
+    outputs are modelled from the op, not recorded):
+        0  stream  [M, N]  fp32
+        1  branch  [M, N]  bf16
 
-    FLOPs: residual-add (``num_elems``) + RMSNorm (inherited).
+    FLOPs: residual-add (``num_elems``) + two RMSNorms (inherited, x2).
     Bytes: 2 * num_elems * (bpe_residual + bpe_hidden) + N * bpe_hidden.
     """
 

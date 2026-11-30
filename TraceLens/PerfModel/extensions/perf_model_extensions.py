@@ -2654,13 +2654,14 @@ class topk_softplus_sqrt(topk_gating_fwd):
 
 
 class bf16_splitk_gemm_partials(GEMM):
-    """Perf model for ``_dense_partial`` (Muse-Spark bf16 split-K GEMM).
+    """Perf model for ``launcher_shapes::bf16_splitk_gemm_partials`` (Muse-Spark
+    bf16 split-K GEMM), the shape-profiler cpu_op that launches ``_dense_partial``.
 
     ``Y[M, N] = A[M, K] @ B[N, K].T`` split across ``split_k`` K-slices, each
     writing its own fp32 partial to ``[split_k, M, N]`` (reduced later). bf16
     inputs, fp32 partials.
 
-    Backfilled Input Dims / type:
+    Input Dims / type recorded on the cpu_op:
         [[M, K], [N, K], [split_k, M, N]]   (A, B, partials)   bf16, bf16, float
 
     FLOPs: ``2 * M * N * K`` (inherited; split-K leaves the MAC count unchanged).

@@ -1735,8 +1735,10 @@ class fused_k_norm_rope_q_flashmla:
         return "vector"
 
 
-class muse_extend_synthetic(InferenceAttention):
-    """Perf model for ``_muse_extend_kernel`` (Muse-Spark target-model EXTEND).
+class muse_extend(InferenceAttention):
+    """Perf model for ``launcher_shapes::muse_extend_attention`` (Muse-Spark
+    target-model EXTEND), the shape-profiler cpu_op that launches the Gluon
+    ``_muse_extend_kernel``.
 
     Target-model EXTEND / speculative-verify attention for Muse-Spark, issued
     through the aiter extend backend (``_forward_extend_unified``). Standard
@@ -1755,8 +1757,8 @@ class muse_extend_synthetic(InferenceAttention):
 
     @classmethod
     def get_param_details(cls, event, arch=None):
-        # Backfilled Input Dims/type make this a vanilla InferenceAttention, so
-        # delegate Q/K geometry and dtype parsing to the base. Patch only the
+        # The launcher cpu_op records Input Dims/type, so this is a vanilla
+        # InferenceAttention: delegate Q/K geometry and dtype parsing to the base. Patch only the
         # two muse specifics: the value/output head dim (from the output
         # tensor, arg 3) and the causal flag.
         params = InferenceAttention.get_param_details(event)
@@ -1797,10 +1799,11 @@ class muse_extend_synthetic(InferenceAttention):
         return base + out_elems * (bpe_out - bpe_q)
 
 
-class muse_extend_fly_synthetic(muse_extend_synthetic):
-    """Perf model for ``muse_extend_fly`` (FlyDSL extend attention).
+class muse_extend_fly(muse_extend):
+    """Perf model for ``launcher_shapes::muse_extend_attention_fly``, the
+    shape-profiler cpu_op that launches the FlyDSL ``muse_extend_fly`` kernel.
 
-    Identical attention to the Gluon :class:`muse_extend_synthetic`
+    Identical attention to the Gluon :class:`muse_extend`
     (``_muse_extend_kernel``), except this kernel computes the softmax
     denominator on the matrix cores as a ``ones x P^T`` row-sum (the Gluon
     kernel does it with VALU adds). That row-sum is a rank-1 reduction over the
