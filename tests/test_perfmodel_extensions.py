@@ -7462,6 +7462,45 @@ class TestGlm52DsaPerfModels:
         )
         assert model.get_compute_precision() == "fp8"
 
+    def test_sparse_mla_fresh_prefill_caps_each_row_at_topk(self):
+        # Fresh 4096-token prompt, topk 2048: rows 0-2046 see 1..2047 keys, the
+        # rest are capped at 2048.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=4096, topk=2048, annotation=_sglang_step(4096, 4096)
+            )
+        )
+        assert model.param_details["pairs"] == 2047 * 2048 // 2 + 2049 * 2048
+        assert model.param_details["pairs"] == 6292480
+
+    def test_sparse_mla_long_prefix_attends_full_topk(self):
+        # 1362 rows after a 165184-token prefix: every row sees > topk keys.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=1362, topk=2048, annotation=_sglang_step(1362, 166546)
+            )
+        )
+        assert model.param_details["pairs"] == 1362 * 2048
+        assert model.param_details["kv_rows"] == 166546
+
+    def test_sparse_mla_uniform_requests_and_short_decode(self):
+        # Two fresh 3-token requests, topk 2: per request 1 + 2 + 2 = 5 pairs.
+        prefill = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=6, topk=2, annotation=_sglang_step(6, 3, requests=2)
+            )
+        )
+        assert prefill.param_details["pairs"] == 2 * 5
+        # Decode: 4 requests of 1 row over 3 keys each, topk 8: each row sees 3.
+        decode = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=4,
+                topk=8,
+                annotation="step[DECODE bs=4 g_sq=4 g_sqsq=4 g_sqsk=12 g_sk=12]",
+            )
+        )
+        assert decode.param_details["pairs"] == 4 * 3
+
     def test_sparse_mla_without_annotation_uses_topk_bound(self):
         model = aext.sglang_triton_sparse_mla_fwd(self._sparse_mla_event())
         p = model.param_details

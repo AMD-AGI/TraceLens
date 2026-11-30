@@ -104,12 +104,30 @@ class InferenceAttention:
         return IterationAnnotation(annotation).chunk_stats()
 
     @staticmethod
-    def _causal_kv_pairs(stats):
-        """(query, key) pairs a causal scorer visits, from the sq/sk aggregates."""
-        return sum(
-            stats[f"{p}_sqsk"] - (stats[f"{p}_sqsq"] - stats[f"{p}_sq"]) // 2
-            for p in ("c", "g")
-        )
+    def _causal_kv_pairs(stats, topk=None):
+        """(query, key) pairs a causal scorer visits, from the sq/sk aggregates.
+
+        Accepts ``topk`` for sparse attention: each row then counts at most topk
+        keys.
+        """
+        if topk is None:
+            return sum(
+                stats[f"{p}_sqsk"] - (stats[f"{p}_sqsq"] - stats[f"{p}_sq"]) // 2
+                for p in ("c", "g")
+            )
+        total = 0.0
+        for p in ("c", "g"):
+            sq, sqsq, sqsk = stats[f"{p}_sq"], stats[f"{p}_sqsq"], stats[f"{p}_sqsk"]
+            if not sq:
+                continue
+            n = max(1, round(sq * sq / sqsq))  # requests, uniform
+            q, k = sq / n, sqsk / sq  # rows and context keys per request
+            first = k - q + 1  # keys the first row sees
+            uncapped = max(min(k, topk - 1) - first + 1, 0)  # rows below topk
+            total += n * (
+                uncapped * first + uncapped * (uncapped - 1) / 2 + (q - uncapped) * topk
+            )
+        return round(total)
 
     @staticmethod
     def get_param_details(event):
@@ -715,11 +733,9 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
     Expected Input type from trace:
         [Float8_e4m3fn, Float8_e4m3fn, Float8_e4m3fn, int]
 
-    Annotation: optional. With a step annotation, attended keys =
-        min(causal (query, key) pairs, rows * topk). Without it,
-        each row attends topk keys (exact when every row's context >= topk, which
-        holds in steady-state decode). An annotation with no query tokens
-        (c_sq == g_sq == 0) counts as absent. param_details["keys_source"] says which.
+    Annotation: optional. With a step annotation, each query row attends
+        min(topk, keys it can see) slots (_causal_kv_pairs with topk). Without
+        it, each row attends topk keys. param_details["keys_source"] says which.
 
     Roofline -- FLOPs:
         inherited from SparseMLAAttention:
@@ -755,7 +771,7 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 )
                 if stats["c_sq"] == 0 and stats["g_sq"] == 0:
                     raise ValueError("annotation has no query tokens")
-                pairs = min(pairs, InferenceAttention._causal_kv_pairs(stats))
+                pairs = min(pairs, InferenceAttention._causal_kv_pairs(stats, topk))
                 kv_rows = min(pairs, stats["c_sk"] + stats["g_sk"])
             except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
                 stats = {}
