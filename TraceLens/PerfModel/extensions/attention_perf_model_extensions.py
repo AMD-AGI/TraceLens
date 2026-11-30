@@ -568,7 +568,7 @@ class SparseMLAAttention(InferenceAttention):
     row width, K incl. rope), ``d_h_v``, and ``dtype_Q``, ``dtype_KV`` and
     ``dtype_out`` (an unrecognized dtype gives no bytes), ``kv_rows`` (latent
     rows read: ``pairs`` for one gather per pair, fewer when queries share rows)
-    and ``index_bytes`` (slot-index reads).
+    and ``index_bytes`` (slot-index reads; None gives no bytes).
 
     Roofline -- FLOPs:
         pairs * H_Q * 2 * (d_h_qk + d_h_v)    # QK^T + P.V per pair and head
@@ -594,7 +594,7 @@ class SparseMLAAttention(InferenceAttention):
         bpe_q = bytes_per_element or name2bpe(p.get("dtype_Q"))
         bpe_kv = name2bpe(p.get("dtype_KV"))
         bpe_out = name2bpe(p.get("dtype_out"))
-        if None in (bpe_q, bpe_kv, bpe_out):
+        if None in (bpe_q, bpe_kv, bpe_out, p["index_bytes"]):
             return None
         return (
             self.N_Q * self.H_Q * self.d_h_qk * bpe_q
@@ -771,7 +771,9 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 "pairs": pairs,
                 "keys_source": "annotation" if stats else "topk_bound",
                 "kv_rows": kv_rows,
-                "index_bytes": rows * topk * name2bpe(types[3]),
+                "index_bytes": (
+                    rows * topk * name2bpe(types[3]) if name2bpe(types[3]) else None
+                ),
                 "dtype_Q": types[0],
                 "dtype_KV": types[2],
                 "dtype_out": "c10::BFloat16",
@@ -1886,7 +1888,7 @@ class sglang_gfx950_fused_indexer(LightningIndexerScores):
             rows, hidden = dims[0]
             q_lora_rank = dims[1][1]
             _, page_size, cache_row = dims[4]
-            dtype_kv = types[4]
+            dtype_kv, dtype_act, dtype_page_table = types[4], types[0], types[8]
             stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
@@ -1915,8 +1917,8 @@ class sglang_gfx950_fused_indexer(LightningIndexerScores):
             "topk_bytes": rows * cls._TOPK * 4,  # int32 KV slot ids
             "dtype_Q": dtype_kv,
             "dtype_KV": dtype_kv,
-            "dtype_act": types[0],
-            "dtype_page_table": types[8],
+            "dtype_act": dtype_act,
+            "dtype_page_table": dtype_page_table,
         }
         params.update(stats)
         return params

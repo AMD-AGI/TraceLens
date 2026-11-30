@@ -7475,6 +7475,14 @@ class TestGlm52DsaPerfModels:
         assert model.flops() == 32 * 16 * 2 * (576 + 512)
         assert model.bytes() is None
 
+    def test_sparse_mla_unknown_index_dtype_keeps_flops(self):
+        event = self._sparse_mla_event()
+        event["args"]["Input type"][3] = ""
+        model = aext.sglang_triton_sparse_mla_fwd(event)
+        assert model.param_details["index_bytes"] is None
+        assert model.flops() == 32 * 16 * 2 * (576 + 512)
+        assert model.bytes() is None
+
     def test_sparse_mla_malformed_dims_is_no_perf(self):
         event = {"args": {"Input Dims": [[4, 16]], "Input type": [self.FP8]}}
         model = aext.sglang_triton_sparse_mla_fwd(event)
@@ -7601,6 +7609,13 @@ class TestGlm52DsaPerfModels:
             self._gfx_event(page_dtype="c10::Unknown")
         )
         assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_gfx950_fused_indexer_short_input_types_is_no_perf(self):
+        event = self._gfx_event()
+        event["args"]["Input type"] = event["args"]["Input type"][:8]
+        model = aext.sglang_gfx950_fused_indexer(event)
+        assert model.flops() is None
         assert model.bytes() is None
 
     def test_gfx950_fused_indexer_needs_annotation(self):
