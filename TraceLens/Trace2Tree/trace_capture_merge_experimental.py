@@ -868,6 +868,9 @@ def _resolve_capture_query(execution_root, step_label, spec_batch_size):
     # (num_requests * (num_spec_tokens + 1)), because the drafter
     # uses separate CUDA graph managers for each phase.
     batch_size = spec_batch_size or find_execution_details(execution_root)
+    if batch_size is None and role == SPEC_ROLE_TARGET and step_label:
+        # scheduler.run_batch carries no batch size; its step label does.
+        batch_size = find_execution_details({"name": step_label})
     if batch_size is not None and not isinstance(batch_size, tuple):
         batch_size = (batch_size,)
     preferred_mode = (

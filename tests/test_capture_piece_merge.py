@@ -154,6 +154,13 @@ def test_resolve_capture_query_target_and_drafter():
     )
 
 
+def test_resolve_capture_query_run_batch_uses_step_label():
+    run_batch = {"name": "scheduler.run_batch"}
+    label = "step[DECODE bs=32 g_sq=32 g_sqsq=32 g_sqsk=51169 g_sk=51169 forward_id=5]"
+    assert _resolve_capture_query(run_batch, label, None) == ("target", ("32",), "FULL")
+    assert _resolve_capture_query(run_batch, None, None) == ("target", None, None)
+
+
 def test_candidate_capture_sizes_rounds_up_within_mode():
     mult = {"target": 4}
     # bs-7 verify pads to the bs-32 decode graph (7 * 4 = 28 -> 32).
