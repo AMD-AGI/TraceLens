@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "framework": "xdit",
+  "package": "xfuser",
+  "dists": [
+    "xfuser"
+  ],
+  "entries": [
+    {
+      "id": "xdit-26.8",
+      "match": {
+        "any": true
+      },
+      "patches": [
+        "xdit_patches/config_xdit_v26.8.patch"
+      ],
+      "note": "xDiT images share one package version; the set that applies cleanly is used"
+    },
+    {
+      "id": "xdit-26.7",
+      "match": {
+        "any": true
+      },
+      "patches": [
+        "xdit_patches/config_xdit_v26.7.patch"
+      ],
+      "note": "xDiT images share one package version; the set that applies cleanly is used"
+    },
+    {
+      "id": "xdit-26.6",
+      "match": {
+        "any": true
+      },
+      "patches": [
+        "xdit_patches/config_xdit_v26.6.patch"
+      ],
+      "note": "xDiT images share one package version; the set that applies cleanly is used"
+    }
+  ]
+}

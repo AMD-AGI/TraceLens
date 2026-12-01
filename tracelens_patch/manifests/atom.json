@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "framework": "atom",
+  "package": "atom",
+  "dists": [
+    "atom",
+    "amd-atom",
+    "rocm-atom"
+  ],
+  "not_needed_if": [
+    {
+      "file": "atom/utils/envs.py",
+      "contains": "ATOM_ENABLE_DETAILED_ANNOTATION"
+    }
+  ],
+  "entries": [
+    {
+      "id": "atom-0.1.3",
+      "match": {
+        "min": "0.1.3",
+        "below": "0.1.4"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_3"
+    },
+    {
+      "id": "atom-0.1.4",
+      "match": {
+        "min": "0.1.4",
+        "below": "0.1.5"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_4"
+    },
+    {
+      "id": "atom-0.1.5",
+      "match": {
+        "min": "0.1.5",
+        "below": "0.1.6"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_5"
+    },
+    {
+      "id": "atom-0.1.6",
+      "match": {
+        "min": "0.1.6",
+        "below": "0.1.7"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_6rc"
+    }
+  ]
+}
