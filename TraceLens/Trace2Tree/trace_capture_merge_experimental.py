@@ -28,6 +28,7 @@ from .trace_to_tree import TraceToTree
 from ..util import GPU_KERNEL_CATEGORIES, extract_rank
 from ..TraceUtils.utils.annotation_utils import (
     SGLANG_RUNNER_BS_PATTERN,
+    SGLANG_STEP_DRAFT_PATTERN,
     SPEC_ROLE_DRAFTER,
     SPEC_ROLE_DRAFTER_EXTEND,
     SPEC_ROLE_TARGET,
@@ -560,11 +561,48 @@ def find_capture_roots(capture_tree):
     return capture_roots
 
 
+def _spans(outer, inner) -> bool:
+    """Whether *inner* falls entirely within *outer*'s time range."""
+    start = outer.get("ts", 0)
+    inner_ts = inner.get("ts", 0)
+    return start <= inner_ts and inner_ts + inner.get("dur", 0) <= start + outer.get(
+        "dur", 0
+    )
+
+
+def _expand_containers(roots, promotable):
+    """Replace roots that cannot name a capture with the ones they contain.
+
+    ``scheduler.run_batch`` and friends mark where an iteration begins but carry
+    no batch size, so they can never look up a capture.  They wrap the
+    ``step[...]`` annotations that can, one per phase, so stand those in for the
+    container instead of abandoning every replay underneath it.  A container
+    holding nothing usable is kept, so its diagnostic still fires.
+    """
+    for uid, root in list(roots.items()):
+        if spec_decode_role(root.get("name", "")) or find_execution_details(root):
+            continue
+        contained = [
+            e
+            for e in promotable
+            if e[UID] != uid
+            and _spans(root, e)
+            and (spec_decode_role(e["name"]) or find_execution_details(e))
+        ]
+        if not contained:
+            continue
+        roots.pop(uid)
+        for e in contained:
+            roots[e[UID]] = e
+
+
 def find_execution_roots(graph_tree):
     """Find iteration-annotation root events (vLLM / SGLang / ATOM) in the graph tree.
 
     Primary (detailed) patterns are tried first, and native (backup) patterns are used only when no primary root is found.
     Spec-decode roots (verify, draft, draft_extend) are always added.
+    Roots that carry no batch size of their own are expanded into the
+    annotations they contain.
     """
     roots = {
         e[UID]: e
@@ -585,6 +623,24 @@ def find_execution_roots(graph_tree):
             roots.pop(uid, None)
         for e in extends:
             roots[e[UID]] = e
+    innermost = {e[UID] for e in extends}
+    _expand_containers(
+        roots,
+        [
+            e
+            for e in find_step_annotations(graph_tree.events)
+            if not e.get("name", "").startswith("step[EXTEND") or e[UID] in innermost
+        ],
+    )
+    # Builds that emit the step[DRAFT ...] label as well as the bare draft stage
+    # span would merge the drafter replay under both; keep the stage span, which
+    # carries the extend-vs-decode distinction the label does not.
+    stages = [e for e in roots.values() if e.get("name") in ("draft", "draft_extend")]
+    for uid, root in list(roots.items()):
+        if SGLANG_STEP_DRAFT_PATTERN.match(root.get("name", "")) and any(
+            _spans(e, root) or _spans(root, e) for e in stages
+        ):
+            roots.pop(uid)
     return sorted(roots.values(), key=lambda e: e.get("ts", 0))
 
 

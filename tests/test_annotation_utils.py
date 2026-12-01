@@ -952,7 +952,8 @@ def test_spec_decode_role():
     assert spec_decode_role("step[TARGET_VERIFY bs=7]") == SPEC_ROLE_TARGET
     assert spec_decode_role("draft") == SPEC_ROLE_DRAFTER
     assert spec_decode_role("draft_extend") == SPEC_ROLE_DRAFTER_EXTEND
-    assert spec_decode_role("step[DRAFT bs=32]") is None
+    assert spec_decode_role("step[DRAFT bs=32]") == SPEC_ROLE_DRAFTER
+    assert spec_decode_role("step[DRAFT bs=32 forward_id=1]") == SPEC_ROLE_DRAFTER
     assert spec_decode_role("step[DECODE bs=32]") is None
 
 
@@ -967,7 +968,12 @@ def test_find_spec_decode_annotations_coexists_with_detailed_tier():
     ]
     assert [e["name"] for e in find_known_annotations(events)] == [DETAILED_EXTEND]
     roots = find_spec_decode_annotations(events)
-    assert [e["name"] for e in roots] == ["draft", "step[VERIFY bs=32]", "draft_extend"]
+    assert [e["name"] for e in roots] == [
+        "draft",
+        "step[VERIFY bs=32]",
+        "draft_extend",
+        "step[DRAFT bs=32]",
+    ]
 
 
 VLLM_SAMPLE = (
