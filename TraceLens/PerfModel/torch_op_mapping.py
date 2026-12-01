@@ -66,7 +66,6 @@ OP_CATEGORY_PATTERNS: List[Tuple[Pattern, str]] = [
     # gsplat 3DGS kernels; ".*" matches the symbol behind a launcher/synthetic prefix (re.match).
     (re.compile(r".*gsplat::projection_ewa_3dgs_packed_fwd"), "GaussianSplat"),
     (re.compile(r".*gsplat::intersect_(tile|offset)_kernel"), "GaussianSplat"),
-    (re.compile(r".*mfma_moe1_silu_mul"), "MoE_unfused"),
     (
         re.compile(
             r".*->(fused_compress_attn|hca_compress_forward)_\w+ \(Synthetic Op\)"
@@ -511,23 +510,6 @@ def _match_gsplat(name):
 
 
 register_perf_model_matcher(_match_gsplat)
-
-
-def _match_mfma_moe1(name):
-    """Resolve the Muse-Spark MXFP4 MoE stage-1 (gate+up + SwiGLU) kernel row by
-    substring: the kernel name embeds tile/variant params, and
-    ``launcher_shapes::run_a4w4`` launches the whole MoE, so the stage-1 kernel
-    row (which inherits run_a4w4's Input Dims) is what gets modeled."""
-    if "mfma_moe1_silu_mul" in name:
-        from TraceLens.PerfModel.extensions import (
-            moe_perf_model_extensions as _m,
-        )
-
-        return _m.mfma_moe1_silu_mul
-    return None
-
-
-register_perf_model_matcher(_match_mfma_moe1)
 
 OP_CATEGORY_REGISTRY = build_op_category_registry(
     op_to_perf_model_class_map,

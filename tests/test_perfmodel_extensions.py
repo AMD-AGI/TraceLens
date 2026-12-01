@@ -295,21 +295,28 @@ class TestMoeExtensions:
         assert 185e6 < m.bytes() < 200e6
 
     def test_mfma_moe1_silu_mul(self):
-        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
-
-        # Stage-1 kernel row under the run_a4w4 cpu_op, inheriting its shapes:
-        # x(num_tokens,hidden), scores/ids(num_tokens,top_k), norm_weight(hidden).
-        name = (
-            "launcher_shapes::run_a4w4->"
-            "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1_fp4q_sort_async_v33"
-            " (Synthetic Op)"
+        from TraceLens.PerfModel.torch_op_mapping import (
+            categorize_torch_op,
+            resolve_perf_model_class,
         )
-        assert resolve_perf_model_class(name).__name__ == "mfma_moe1_silu_mul"
-        from TraceLens.PerfModel.torch_op_mapping import categorize_torch_op
 
+        # The stage-1 kernel is isolated under pseudo_op::mfma_moe1_silu_mul,
+        # which inherits run_a4w4's shapes: x(num_tokens,hidden),
+        # scores/ids(num_tokens,top_k), norm_weight(hidden).
+        name = "pseudo_op::mfma_moe1_silu_mul"
+        assert resolve_perf_model_class(name).__name__ == "mfma_moe1_silu_mul"
         assert categorize_torch_op({"name": name}) == "MoE_unfused"
-        # run_a4w4 itself is the whole MoE, so it must not take the stage-1 model.
+        # run_a4w4 itself is the whole MoE, so it must not take the stage-1 model,
+        # and the raw kernel row is no longer matched.
         assert resolve_perf_model_class("launcher_shapes::run_a4w4") is None
+        assert (
+            resolve_perf_model_class(
+                "launcher_shapes::run_a4w4->"
+                "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1_fp4q_sort_async_v33"
+                " (Synthetic Op)"
+            )
+            is None
+        )
         event = {
             "name": name,
             "args": {
@@ -318,14 +325,63 @@ class TestMoeExtensions:
             },
         }
         m = moe_ext.mfma_moe1_silu_mul(event)
+        assert isinstance(m, moe_ext.MoEStage1)
         pd = m.param_details
         assert pd["num_tokens"] == 1362 * 8  # routed rows
         assert pd["hidden_dim"] == 4096
         assert pd["inter_dim"] == 4096
         # stage-1 gate+up (gated): 2 * rows * hidden * (2*inter)
         assert m.flops() == 2 * (1362 * 8) * 4096 * (2 * 4096)
+        # UnfusedMoE_Up bytes (fp4 act/weights, bf16 out) + e8m0 scales on the
+        # activations and the active experts' gate+up weights.
+        rows, K, N, E = 1362 * 8, 4096, 4096, 32
+        e_active = E * (1 - ((E - 1) / E) ** rows)
+        base = moe_ext.UnfusedMoE_Up.bytes_func(rows, K, N, E, 1, True, 0.5, 0.5, 2)
+        scales = (rows * K + e_active * 2 * K * N) / 32
+        assert m.bytes() == pytest.approx(base + scales)
         assert m.get_compute_precision() == "fp4"
         assert m.get_maf_type() == "matrix"
+        with pytest.raises(NotImplementedError):
+            m.flops_bwd()
+
+    def test_mfma_moe1_silu_mul_no_dims_abstains(self):
+        m = moe_ext.mfma_moe1_silu_mul({"args": {"Input Dims": None}})
+        assert m.flops() is None
+        assert m.bytes() is None
+        assert m.get_compute_precision() is None
+
+    def test_moe_stage1_base(self):
+        # Both stage-1 models share MoEStage1's FLOPs / bytes; only the arg
+        # parsing differs. The base itself has no arg layout.
+        assert issubclass(moe_ext.moe_flydsl_stage1, moe_ext.MoEStage1)
+        assert issubclass(moe_ext.mfma_moe1_silu_mul, moe_ext.MoEStage1)
+        with pytest.raises(NotImplementedError):
+            moe_ext.MoEStage1({"args": {}})
+
+        class _Stage1(moe_ext.MoEStage1):
+            @staticmethod
+            def get_param_details(event):
+                return dict(
+                    num_tokens=16,
+                    hidden_dim=2048,
+                    inter_dim=1024,
+                    num_experts=4,
+                    topk=2,
+                    gated=False,
+                    input_bpe=2,
+                    weight_bpe=2,
+                    output_bpe=2,
+                    compute_dtype="c10::BFloat16",
+                )
+
+        m = _Stage1({})
+        assert m.flops() == 2 * 16 * 2048 * 1024 * 2  # not gated
+        assert m.bytes() == moe_ext.UnfusedMoE_Up.bytes_func(
+            16, 2048, 1024, 4, 2, False, 2, 2, 2
+        )  # no scale_block -> no scale bytes
+        assert m.get_compute_precision() == "bf16"
+        with pytest.raises(NotImplementedError):
+            m.bytes_bwd()
 
     def test_moe_aiter_fused_1stage_constructs_and_estimates(self):
         model = moe_aiter_fused_1stage(MOE_FUSED_EVENT)
@@ -7437,6 +7493,11 @@ class TestPerfModelDeepCoverage2:
             "GEMM",
         ),
         ("launcher_shapes::compact_a4_experts", "compact_a4_experts", "MoE_unfused"),
+        (
+            "pseudo_op::mfma_moe1_silu_mul",
+            "mfma_moe1_silu_mul",
+            "MoE_unfused",
+        ),
     ],
 )
 def test_muse_spark_launcher_mappings(name, cls_name, category):

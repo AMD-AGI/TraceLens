@@ -13,6 +13,7 @@ from .moe_perf_model_extensions import (
     moe_aiter_fused_1stage,
     UnfusedMoE_Up,
     UnfusedMoE_Down,
+    MoEStage1,
     moe_triton_unfused_up,
     moe_triton_unfused_down,
     moe_gptq_awq_up,
@@ -76,6 +77,7 @@ __all__ = [
     "FusedMoE",
     "UnfusedMoE_Up",
     "UnfusedMoE_Down",
+    "MoEStage1",
     "InferenceAttention",
     # Concrete classes
     "moe_aiter_fused_1stage",
