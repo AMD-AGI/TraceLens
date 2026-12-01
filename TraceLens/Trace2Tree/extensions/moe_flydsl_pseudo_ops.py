@@ -6,7 +6,7 @@
 
 import logging
 
-from .pseudo_ops_utils import inject_pseudo_op_above_event
+from .pseudo_ops_utils import inject_pseudo_op_above_cpu_op
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ def create_pseudo_ops_moe_flydsl(trace_tree):
                 seq_num = fused_moe_evt.get("args", {}).get(
                     "Sequence number", fused_moe_evt["UID"]
                 )
-                inject_pseudo_op_above_event(
+                inject_pseudo_op_above_cpu_op(
                     trace_tree,
                     stage_evt,
                     pseudo_name,
@@ -124,7 +124,7 @@ def create_pseudo_ops_mfma_moe1(trace_tree):
         run_evt = _find_ancestor(trace_tree, launch_evt, RUN_A4W4_PARENT)
         if run_evt is None:
             continue
-        inject_pseudo_op_above_event(
+        inject_pseudo_op_above_cpu_op(
             trace_tree, launch_evt, MFMA_MOE1_PSEUDO_OP, shape_donor_evt=run_evt
         )
         injected += 1
