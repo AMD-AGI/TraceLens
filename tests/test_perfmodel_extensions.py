@@ -7461,7 +7461,7 @@ class TestGlm52DsaPerfModels:
             self._sparse_mla_event(annotation=_sglang_step(4, 6))
         )
         p = model.param_details
-        assert (p["pairs"], p["kv_rows"], p["keys_source"]) == (18, 6, "annotation")
+        assert (p["pairs"], p["kv_rows"]) == (18, 6)
         assert (p["d_h_qk"], p["d_h_v"], p["index_bytes"]) == (576, 512, 4 * 8 * 4)
         assert model.flops() == 18 * 16 * 2 * (576 + 512)
         assert model.bytes() == (
@@ -7511,21 +7511,22 @@ class TestGlm52DsaPerfModels:
         )
         assert decode.param_details["pairs"] == 4 * 3
 
-    def test_sparse_mla_without_annotation_uses_topk_bound(self):
+    def test_sparse_mla_without_annotation_is_no_perf(self):
         model = aext.sglang_triton_sparse_mla_fwd(self._sparse_mla_event())
-        p = model.param_details
-        assert (p["pairs"], p["kv_rows"], p["keys_source"]) == (32, 32, "topk_bound")
-        assert model.bytes() == (4 * 16 * 576 + 32 * 576 + 4 * 8 * 4 + 4 * 16 * 512 * 2)
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
 
     def test_sparse_mla_unknown_kv_dtype_gives_no_bytes(self):
+        # 4 rows over a 100-token context: every row sees >= topk (8) keys.
         model = aext.sglang_triton_sparse_mla_fwd(
-            self._sparse_mla_event(kv="c10::Unknown")
+            self._sparse_mla_event(kv="c10::Unknown", annotation=_sglang_step(4, 100))
         )
         assert model.flops() == 32 * 16 * 2 * (576 + 512)
         assert model.bytes() is None
 
     def test_sparse_mla_unknown_index_dtype_keeps_flops(self):
-        event = self._sparse_mla_event()
+        event = self._sparse_mla_event(annotation=_sglang_step(4, 100))
         event["args"]["Input type"][3] = ""
         model = aext.sglang_triton_sparse_mla_fwd(event)
         assert model.param_details["index_bytes"] is None
@@ -7744,10 +7745,9 @@ class TestGlm52DsaPerfModels:
         with pytest.raises(NotImplementedError):
             model.flops()
 
-    def test_sparse_mla_zero_annotation_uses_topk_bound(self):
+    def test_sparse_mla_zero_annotation_is_no_perf(self):
         model = aext.sglang_triton_sparse_mla_fwd(
             self._sparse_mla_event(annotation=self._ZERO_STEP)
         )
-        p = model.param_details
-        assert (p["pairs"], p["kv_rows"], p["keys_source"]) == (32, 32, "topk_bound")
-        assert model.flops() == 32 * 16 * 2 * (576 + 512)
+        assert model.flops() is None
+        assert model.bytes() is None

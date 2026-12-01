@@ -741,9 +741,9 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
     Expected Input type from trace:
         [Float8_e4m3fn, Float8_e4m3fn, Float8_e4m3fn, int]
 
-    Annotation: optional. With a step annotation, each query row attends
-        min(topk, keys it can see) slots (_causal_kv_pairs with topk). Without
-        it, each row attends topk keys. param_details["keys_source"] says which.
+    Annotation: required. Each query row attends min(topk, keys it can see)
+        slots (_causal_kv_pairs with topk). Without a step annotation, or with one
+        that has no query tokens, the model reports no perf.
 
     Roofline -- FLOPs:
         inherited from SparseMLAAttention:
@@ -759,10 +759,9 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
         Total              = sum of the above
 
     Notes:
-        pairs = attended (query, slot) pairs. kv_rows = distinct latent rows read:
-        min(keys, KV tokens of the step) with the annotation (rows of one request
-        select from a shared pool, so each KV row is read at most once), else
-        keys (per-row gather, the bound for rows of different requests).
+        pairs = attended (query, slot) pairs. kv_rows = min(pairs, KV tokens of
+        the step): rows of one request select from a shared pool, so each KV row
+        is read at most once.
     """
 
     @staticmethod
@@ -772,17 +771,11 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
             types = event["args"]["Input type"]
             rows, heads, d_nope = dims[0]
             topk = dims[3][-1]
-            pairs = kv_rows = rows * topk
-            try:
-                stats = InferenceAttention._parse_chunk_stats(
-                    str(event.get("annotation"))
-                )
-                if stats["c_sq"] == 0 and stats["g_sq"] == 0:
-                    raise ValueError("annotation has no query tokens")
-                pairs = min(pairs, InferenceAttention._causal_kv_pairs(stats, topk))
-                kv_rows = min(pairs, stats["c_sk"] + stats["g_sk"])
-            except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
-                stats = {}
+            stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
+            if stats["c_sq"] == 0 and stats["g_sq"] == 0:
+                raise ValueError("annotation has no query tokens")
+            pairs = min(rows * topk, InferenceAttention._causal_kv_pairs(stats, topk))
+            kv_rows = min(pairs, stats["c_sk"] + stats["g_sk"])
             return {
                 "B": 1,
                 "N_Q": rows,
@@ -793,7 +786,6 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 "d_h_v": d_nope,
                 "topk": topk,
                 "pairs": pairs,
-                "keys_source": "annotation" if stats else "topk_bound",
                 "kv_rows": kv_rows,
                 "index_bytes": (
                     rows * topk * name2bpe(types[3]) if name2bpe(types[3]) else None
@@ -803,7 +795,7 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 "dtype_out": "c10::BFloat16",
                 **stats,
             }
-        except (ValueError, IndexError, KeyError, TypeError):
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
 
 
