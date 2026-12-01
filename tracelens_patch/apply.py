@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``prepare``: decide what this install needs and do it."""
+"""``apply``: patch what this install needs and report its capabilities."""
 
 from __future__ import annotations
 
@@ -12,11 +12,13 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import SCHEMA, frameworks, laying, versions
+from . import SCHEMA, capabilities, laying, manifest as manifests, versions
 from .detect import Install
 from .fixups import FIXUPS
 from .receipt import PATCH_ROOT, TOOLS_ROOT, sha256_file, tracelens_commit, write_json
-from .unidiff import FilePatch, PatchError, Tree, parse
+from .unidiff import FilePatch, PatchError, Tree, parse, relative_path
+
+PATCHED = ("applied", "already_applied")
 
 TOOL_SOURCES = {"generic_shape_profiler": TOOLS_ROOT / "generic_shape_profiler"}
 
@@ -65,6 +67,19 @@ def _patch_record(patches) -> List[Dict[str, str]]:
             name = str(path)
         records.append({"file": name, "sha256": sha256_file(path)})
     return records
+
+
+def _patched_files(record: Dict[str, Any], package: str) -> List[str]:
+    """Package-relative files the applied patches change."""
+    files = set()
+    for item in [record] + record.get("optional", []):
+        if item.get("status") not in PATCHED:
+            continue
+        for patch in item.get("patches", []):
+            path = Path(patch["file"])
+            for file_patch in parse((PATCH_ROOT / path).read_text()):
+                files.add(relative_path(file_patch.path, package))
+    return sorted(files)
 
 
 def decide(
@@ -186,7 +201,36 @@ def _install_tools(names: List[str], tools_dir: Path, dry_run: bool) -> Dict[str
     return installed
 
 
-def prepare(
+def inspect(install: Install, tools: Dict[str, str]) -> Dict[str, Any]:
+    """Patch status and capabilities of the install as it is, without writing."""
+    manifest = manifests.load(install.framework)
+    root = Path(install.package_dir).parent
+    record, _, _ = decide(manifest, install, root)
+    status = record["status"]
+    if status == "applied":
+        status = "not_applied"
+    patch = {"status": status, "entry": record["entry"]}
+    patched = _patched_files(record, manifest["package"]) if status in PATCHED else []
+    available, unavailable = capabilities.evaluate(
+        manifest, capabilities.Source(root), tools, patched
+    )
+    return {
+        "schema": SCHEMA,
+        "kind": "tracelens_patch.detect",
+        "tracelens_commit": tracelens_commit(),
+        "framework": install.to_dict(),
+        "patch": patch,
+        "available": available,
+        "unavailable": unavailable,
+        "matching_entries": [
+            entry["id"]
+            for entry in manifest["entries"]
+            if versions.matches(install.version, entry["match"])
+        ],
+    }
+
+
+def apply(
     install: Install,
     mode: str,
     receipt_path: Path,
@@ -194,7 +238,7 @@ def prepare(
     tools_dir: Optional[Path] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    manifest = frameworks.manifest(install.framework)
+    manifest = manifests.load(install.framework)
     package = manifest["package"]
     package_dir = Path(install.package_dir)
     root = package_dir.parent
@@ -229,6 +273,12 @@ def prepare(
         except (OSError, RuntimeError) as exc:
             fixups[name] = f"failed: {exc}"
 
+    available, unavailable = capabilities.evaluate(
+        manifest,
+        capabilities.Source(root, pending),
+        tools,
+        _patched_files(record, package),
+    )
     receipt = {
         "schema": SCHEMA,
         "kind": "tracelens_patch.receipt",
@@ -240,6 +290,8 @@ def prepare(
         "patch": record,
         "tools": tools,
         "fixups": fixups,
+        "available": available,
+        "unavailable": unavailable,
         "summary": summarize(install, record),
     }
     if not dry_run:

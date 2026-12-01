@@ -36,5 +36,43 @@
       ],
       "note": "xDiT images share one package version; the set that applies cleanly is used"
     }
-  ]
+  ],
+  "capabilities": {
+    "graph_capture_trace": [
+      {
+        "requires": [
+          {
+            "files": [
+              "xfuser/config/args.py",
+              "xfuser/config/config.py"
+            ],
+            "contains": "--profile_capture_phase"
+          }
+        ],
+        "enable": {
+          "server_args": [
+            "--profile_capture_phase"
+          ]
+        }
+      }
+    ],
+    "with_stack": [
+      {
+        "requires": [
+          {
+            "files": [
+              "xfuser/config/args.py",
+              "xfuser/config/config.py"
+            ],
+            "contains": "--profile_with_stack"
+          }
+        ],
+        "enable": {
+          "server_args": [
+            "--profile_with_stack"
+          ]
+        }
+      }
+    ]
+  }
 }
