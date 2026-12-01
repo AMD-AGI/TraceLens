@@ -19,6 +19,7 @@ from TraceLens import NcclAnalyser, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.IdleTimeAnalyser import IdleThresholds, IdleTimeAnalyser
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
+from TraceLens.PerfModel.trace_constants import TraceConstants
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,
     resolve_gpu_arch,
@@ -479,6 +480,8 @@ def generate_perf_report_pytorch(
     gpu_arch_platform: Optional[str] = None,
     gpu_arch: Optional[dict] = None,
     inductor_cache_dir: Optional[str] = None,
+    # Hugging Face model id, checkpoint directory or config.json for model constants
+    model: Optional[str] = None,
     group_by_num_kernels: bool = False,
     enable_origami_gemm: bool = False,
     enable_origami_sdpa_tile: bool = False,
@@ -506,6 +509,7 @@ def generate_perf_report_pytorch(
         enable_origami_gemm=enable_origami_gemm,
         inductor_cache_dir=inductor_cache_dir,
         enable_origami_sdpa_tile=enable_origami_sdpa_tile,
+        trace_constants=TraceConstants.from_model(model) if model else None,
     )
 
     ## Apply annotation for vLLM eager and replay phase
@@ -1108,7 +1112,11 @@ def generate_perf_report_pytorch(
         base_path = profile_json_path.rsplit(".json", 1)[0]
         output_xlsx_path = base_path + "_perf_report.xlsx"
     trace_check.run_trace_checks(
-        pre_report=False, tree=perf_analyzer.tree, dfs=dict_name2df, framework="pytorch"
+        pre_report=False,
+        tree=perf_analyzer.tree,
+        dfs=dict_name2df,
+        framework="pytorch",
+        trace_constants=perf_analyzer.trace_constants,
     ).log_findings()
 
     write_report_outputs(
@@ -1295,6 +1303,14 @@ def main():
         "Defaults to $TORCHINDUCTOR_CACHE_DIR, ~/.cache/torchinductor, or /tmp/torchinductor_<user>.",
     )
     parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Hugging Face model id, local checkpoint directory or config.json of the traced "
+        "model. Perf models read model constants (head dim, sliding window, index top-k, ...) "
+        "from its config; without it, ops that need them report no perf.",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1360,6 +1376,7 @@ def main():
         enable_origami_sdpa_tile=args.enable_origami_sdpa_tile,
         detect_recompute=args.detect_recompute,
         inductor_cache_dir=args.inductor_cache_dir,
+        model=args.model,
         include_call_stack=args.include_call_stack,
         enable_idle_analysis=args.enable_idle_analysis,
         enable_augmented_trace=args.enable_augmented_trace,

@@ -29,6 +29,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from ...PerfModel.torch_op_mapping import resolve_perf_model_class
+from ...PerfModel.trace_constants import TraceConstants
 from ...util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
@@ -55,6 +57,8 @@ class TraceCheck:
     message: str
     check_name: str = ""
     metrics: Dict[str, Any] = field(default_factory=dict)
+    # Appended to ``message`` in trace_checks.json only, not in the logged warning.
+    details: str = ""
 
 
 @dataclass
@@ -82,9 +86,12 @@ class TraceCheckReport:
     def to_json_dict(self) -> Dict[str, Dict[str, str]]:
         failed = {}
         for f in self.findings:
+            message = f.message
+            if f.details:
+                message = f"{message.rstrip('.')}. {f.details}"
             failed[f.check_name] = {
                 "status": f.status.value.upper(),
-                "message": f.message,
+                "message": message,
             }
         result = {}
         for name in self.ran_checks:
@@ -434,6 +441,45 @@ def _check_kernels_dropped_correlation(ctx) -> List[TraceCheck]:
     ]
 
 
+def _check_trace_constants_available(ctx) -> List[TraceCheck]:
+    """Warn when ops use perf models whose model constants the run does not have."""
+    tree = ctx.get("tree")
+    if tree is None:
+        return []
+    constants = ctx.get("trace_constants") or TraceConstants()
+    missing_by_op: Dict[str, List[str]] = {}
+    for name in sorted({e.get("name", "") for e in tree.events}):
+        cls = resolve_perf_model_class(name)
+        missing = [
+            c.CONFIG_KEY
+            for c in getattr(cls, "TRACE_CONSTANTS", ())
+            if constants.get(c) is None
+        ]
+        if missing:
+            missing_by_op[name] = missing
+    if not missing_by_op:
+        return []
+    if constants.source:
+        message = (
+            "Performance models need model constants missing from "
+            f"{constants.source}."
+        )
+    else:
+        message = (
+            "Performance models need model constants. Pass --model with the "
+            "model's HF id, checkpoint directory, or config.json"
+        )
+    return [
+        TraceCheck(
+            Status.WARN,
+            message,
+            details="Affected performance models and their model constants: "
+            f"{missing_by_op}",
+            metrics={"missing_by_op": missing_by_op},
+        )
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Post-report checks (run on generated perf report DataFrames)
 # ---------------------------------------------------------------------------
@@ -753,6 +799,7 @@ CHECK_REGISTRY = [
     (_check_jax_metadata_richness, True, True, "jax"),
     # Post-report, basic
     (_check_kernels_dropped_correlation, False, False, None),
+    (_check_trace_constants_available, False, False, "pytorch"),
     (_check_kernel_time_coverage, False, False, None),
     (_check_kernel_count_alignment, False, False, None),
     # Post-report, detailed
@@ -771,6 +818,7 @@ def run_trace_checks(
     tree=None,
     dfs: Optional[Dict] = None,
     attn_cfg: Optional[AttnCountConfig] = None,
+    trace_constants: Optional[TraceConstants] = None,
 ) -> TraceCheckReport:
     """Run trace checks.
 
@@ -779,6 +827,7 @@ def run_trace_checks(
             checks (including post-tree checks that need the built tree).
         tree: A built TraceToTree (for post-report correlation-ID kernel drop check).
         dfs: Report DataFrames (required for post-report DataFrame checks).
+        trace_constants: The model constants the perf models read (``--model``).
 
     Basic checks always run. Detailed checks run when
     ``TRACELENS_DETAILED_QUALITY_CHECKS=1`` is set. Checks are filtered
@@ -798,6 +847,7 @@ def run_trace_checks(
         "dfs": dfs,
         "sheets": sheets,
         "attn_cfg": attn_cfg or AttnCountConfig(),
+        "trace_constants": trace_constants,
     }
 
     for fn, is_pre_report, is_detailed, check_fw in CHECK_REGISTRY:

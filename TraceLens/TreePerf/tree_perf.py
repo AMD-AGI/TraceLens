@@ -175,10 +175,13 @@ def get_max_achievable_tflops(perf_model, arch):
     return maf_specs.get(compute_spec)
 
 
-def _perf_model_init_kwargs(perf_model_class, event, arch, inductor_cache_dir=None):
+def _perf_model_init_kwargs(
+    perf_model_class, event, arch, inductor_cache_dir=None, trace_constants=None
+):
     """
     Build keyword args for perf model construction. Only passes
-    inductor_cache_dir when the model's __init__ declares it or accepts **kwargs.
+    inductor_cache_dir when the model's __init__ declares it or accepts **kwargs,
+    and trace_constants only when the model's __init__ declares it.
     """
     kwargs = {
         "event": event,
@@ -193,6 +196,8 @@ def _perf_model_init_kwargs(perf_model_class, event, arch, inductor_cache_dir=No
     )
     if "inductor_cache_dir" in sig.parameters or has_var_keyword:
         kwargs["inductor_cache_dir"] = inductor_cache_dir
+    if "trace_constants" in sig.parameters:
+        kwargs["trace_constants"] = trace_constants
     return kwargs
 
 
@@ -315,6 +320,7 @@ class TreePerfAnalyzer:
         metadata_events=None,
         kernel_metadata_keyword_filters=None,
         enable_origami_sdpa_tile=False,
+        trace_constants=None,
     ):
         self.jax = jax
         self.GPUEventAnalyser = GPUEventAnalyser if not jax else JaxGPUEventAnalyser
@@ -344,6 +350,7 @@ class TreePerfAnalyzer:
         )
         self.kernel_filters = {}
         self.inductor_cache_dir = inductor_cache_dir
+        self.trace_constants = trace_constants
         self.event_to_category = event_to_category
         self.include_unlinked_kernels = include_unlinked_kernels
         self.with_python_stack = any(
@@ -546,6 +553,7 @@ class TreePerfAnalyzer:
                 event,
                 self.arch,
                 self.inductor_cache_dir,
+                self.trace_constants,
             )
         )
 
@@ -3605,6 +3613,7 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
                 event,
                 self.arch,
                 self.inductor_cache_dir,
+                self.trace_constants,
             )
         )
 

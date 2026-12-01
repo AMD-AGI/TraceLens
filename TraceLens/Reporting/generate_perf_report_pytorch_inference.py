@@ -24,6 +24,7 @@ from TraceLens import NcclAnalyser, TraceToTree, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.util import DataLoader, most_common_first_dim
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
+from TraceLens.PerfModel.trace_constants import TraceConstants
 from TraceLens.Reporting.generate_perf_report_pytorch import _find_entry_point
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,
@@ -481,12 +482,15 @@ def generate_perf_report_pytorch(
     group_by_parent_module: bool = False,
     group_by_num_kernels: bool = False,
     include_call_stack: bool = False,
+    # Hugging Face model id, checkpoint directory or config.json for model constants
+    model: Optional[str] = None,
 ) -> Dict[str, pd.DataFrame]:
     gpu_arch_json = resolve_gpu_arch(
         gpu_arch_json_path=gpu_arch_json_path,
         gpu_arch_platform=gpu_arch_platform,
         gpu_arch=gpu_arch,
     )
+    trace_constants = TraceConstants.from_model(model) if model else None
     add_python_func = (
         True
         if (
@@ -507,6 +511,7 @@ def generate_perf_report_pytorch(
             rebuild_tree=False,
             enable_origami_gemm=enable_origami_gemm,
             enable_origami_sdpa_tile=enable_origami_sdpa_tile,
+            trace_constants=trace_constants,
         )
     else:
         perf_analyzer = TreePerfAnalyzer.from_file(
@@ -517,6 +522,7 @@ def generate_perf_report_pytorch(
             enable_pseudo_ops=enable_pseudo_ops,
             enable_origami_gemm=enable_origami_gemm,
             enable_origami_sdpa_tile=enable_origami_sdpa_tile,
+            trace_constants=trace_constants,
         )
 
         graph_launch_events = [
@@ -1090,7 +1096,11 @@ def generate_perf_report_pytorch(
         base_path = profile_json_path.rsplit(".json", 1)[0]
         output_xlsx_path = base_path + "_perf_report.xlsx"
     trace_check.run_trace_checks(
-        pre_report=False, tree=perf_analyzer.tree, dfs=dict_name2df, framework="pytorch"
+        pre_report=False,
+        tree=perf_analyzer.tree,
+        dfs=dict_name2df,
+        framework="pytorch",
+        trace_constants=perf_analyzer.trace_constants,
     ).log_findings()
     write_report_outputs(
         dict_name2df, xlsx_path=output_xlsx_path, csvs_dir=output_csvs_dir
@@ -1272,6 +1282,14 @@ def main():
         help="Include callstack in the report.",
     )
     parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Hugging Face model id, local checkpoint directory or config.json of the traced "
+        "model. Perf models read model constants (head dim, sliding window, index top-k, ...) "
+        "from its config; without it, ops that need them report no perf.",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1340,6 +1358,7 @@ def main():
         group_by_parent_module=args.group_by_parent_module,
         group_by_num_kernels=args.group_by_num_kernels,
         include_call_stack=args.include_call_stack,
+        model=args.model,
     )
 
 

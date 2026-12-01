@@ -158,12 +158,45 @@ from TraceLens.PerfModel.utils import (
     torch_dtype_map,
 )
 from TraceLens.PerfModel import origami_helper, sdpa_tile
+from TraceLens.PerfModel.trace_constants import TraceConstants
 from TraceLens.TreePerf import tree_perf
 
 _GDN_ANNOTATION = (
     "execute_64_context_0(sq0sk0sqsq0sqsk0)"
     "_generation_64(sq64sk131072sqsq64sqsk131072)"
 )
+
+# Text-config values of the models whose perf models read TraceConstants.
+DSV4_PRO_CONSTANTS = TraceConstants.from_config(
+    {
+        "head_dim": 512,
+        "qk_rope_head_dim": 64,
+        "num_attention_heads": 128,
+        "sliding_window": 128,
+        "index_topk": 1024,
+    }
+)
+DSV4_FLASH_CONFIG = {
+    "head_dim": 512,
+    "qk_rope_head_dim": 64,
+    "num_attention_heads": 64,
+    "sliding_window": 128,
+    "index_topk": 512,
+}
+DSV4_FLASH_CONSTANTS = TraceConstants.from_config(DSV4_FLASH_CONFIG)
+MLA_CONSTANTS = TraceConstants.from_config({"kv_lora_rank": 512})
+QWEN3_NEXT_CONSTANTS = TraceConstants.from_config(
+    {"linear_num_key_heads": 16, "linear_num_value_heads": 32}
+)
+
+
+def _mla_decode_v4_asm(event, trace_constants=DSV4_PRO_CONSTANTS):
+    return aext.mla_decode_v4_asm(event, trace_constants=trace_constants)
+
+
+def _vllm_sparse_attn_decode(event):
+    return aext.vllm_sparse_attn_decode(event, trace_constants=DSV4_PRO_CONSTANTS)
+
 
 MOE_FUSED_EVENT = {
     "args": {
@@ -397,13 +430,27 @@ class TestAttentionExtensions:
                 ],
             },
         }
-        model = gdn_attention_core(event)
+        model = gdn_attention_core(event, trace_constants=QWEN3_NEXT_CONSTANTS)
         assert model.H_V == 8
+        assert model.param_details["H_K"] == 4
         assert model.d_k == 64
         assert model.d_v == 128
         expected_flops = 64 * 8 * 7 * 128 * 64
         assert model.flops() == expected_flops
         assert model.bytes() > 0
+        no_config = gdn_attention_core(event)
+        assert no_config.param_details["_no_perf"] is True
+        assert no_config.flops() is None
+        assert no_config.bytes() is None
+        # Four v-heads per k-head: the key width splits over half as many heads.
+        ratio_4 = gdn_attention_core(
+            event,
+            trace_constants=TraceConstants.from_config(
+                {"linear_num_key_heads": 8, "linear_num_value_heads": 32}
+            ),
+        )
+        assert ratio_4.param_details["H_K"] == 2
+        assert ratio_4.d_k == 128
 
 
 class TestPerfModelExtensions:
@@ -802,7 +849,7 @@ class TestPerfModelExtensions:
                 ],
             },
         }
-        model = aext.mla_decode_v4_asm(event)
+        model = _mla_decode_v4_asm(event)
         assert model.param_details["kv_mode"] is None
         assert model.param_details["kv_capacity"] == num_kv
         assert model.param_details["g_sqsk"] == num_kv
@@ -884,7 +931,7 @@ class TestPerfModelExtensions:
     def test_mla_decode_v4_hca_kv_from_annotation(self):
         # Capacity 8 * (1M / 128 + 128 + 64): only the 32K live range is read.
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
-        model = aext.mla_decode_v4_asm(event)
+        model = _mla_decode_v4_asm(event)
         p = model.param_details
         assert p["kv_mode"] == "hca"
         assert p["kv_capacity"] == 67072
@@ -905,41 +952,60 @@ class TestPerfModelExtensions:
 
     def test_mla_decode_v4_logical_batch_below_capture(self):
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(5, 32768))
-        p = aext.mla_decode_v4_asm(event).param_details
+        p = _mla_decode_v4_asm(event).param_details
         assert p["num_kv"] == 5 * (128 + 32768 // 128)
 
     def test_mla_decode_v4_csa_capped_by_index_topk(self):
         capacity = 8 * (1024 + 128)
-        long_ctx = aext.mla_decode_v4_asm(
+        long_ctx = _mla_decode_v4_asm(
             self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 32768))
         ).param_details
         assert long_ctx["kv_mode"] == "csa"
         assert long_ctx["num_kv"] == capacity
-        short_ctx = aext.mla_decode_v4_asm(
+        short_ctx = _mla_decode_v4_asm(
             self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 1000))
         ).param_details
         assert short_ctx["num_kv"] == 8 * (128 + 250)
 
-    def test_mla_decode_v4_window_and_topk_overrides(self):
+    def test_mla_decode_v4_window_and_topk_from_config(self):
         capacity = 8 * (512 + 128)
         event = self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 1000))
-        default = aext.mla_decode_v4_asm(event).param_details
-        assert default["kv_mode"] == "csa"
-        assert default["num_kv"] == 8 * (128 + 250)
-        event["args"]["v4_window"] = 64
-        event["args"]["v4_index_topk"] = 256
-        overridden = aext.mla_decode_v4_asm(event).param_details
-        assert overridden["kv_mode"] == "hca"
-        assert overridden["num_kv"] == 8 * (64 + 8)
+        pro = _mla_decode_v4_asm(event).param_details
+        assert pro["kv_mode"] == "csa"
+        assert pro["num_kv"] == 8 * (128 + 250)
+        smaller = TraceConstants.from_config(
+            {
+                "head_dim": 512,
+                "qk_rope_head_dim": 64,
+                "sliding_window": 64,
+                "index_topk": 256,
+            }
+        )
+        p = _mla_decode_v4_asm(event, smaller).param_details
+        assert p["kv_mode"] == "hca"
+        assert p["num_kv"] == 8 * (64 + 8)
+
+    def test_mla_decode_v4_needs_model_config(self):
+        event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
+        assert aext.mla_decode_v4_asm(event).param_details["_no_perf"] is True
+        # Without window / index_topk the attended KV stays at the buffer capacity.
+        no_window = TraceConstants.from_config({"head_dim": 512})
+        p = _mla_decode_v4_asm(event, no_window).param_details
+        assert p["kv_mode"] is None
+        assert p["num_kv"] == 67072
+        wrong_head_dim = TraceConstants.from_config(
+            {"head_dim": 576, "qk_rope_head_dim": 64}
+        )
+        assert _mla_decode_v4_asm(event, wrong_head_dim).param_details["_no_perf"]
 
     def test_mla_decode_v4_swa_window_only(self):
         capacity = 8 * (128 + 64)
-        full = aext.mla_decode_v4_asm(
+        full = _mla_decode_v4_asm(
             self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 1000))
         ).param_details
         assert full["kv_mode"] == "swa"
         assert full["num_kv"] == 8 * 128
-        short = aext.mla_decode_v4_asm(
+        short = _mla_decode_v4_asm(
             self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 50))
         ).param_details
         assert short["num_kv"] == 8 * 50
@@ -950,7 +1016,7 @@ class TestPerfModelExtensions:
             "step[MIXED bs=2 c=1 g=1 c_sq=5 c_sk=8 c_sqsq=25 c_sqsk=40 "
             "g_sq=0 g_sk=0 g_sqsq=0 g_sqsk=0]",
         ):
-            p = aext.mla_decode_v4_asm(
+            p = _mla_decode_v4_asm(
                 self._mla_v4_capacity_event(67072, annotation)
             ).param_details
             assert p["kv_mode"] is None
@@ -959,7 +1025,7 @@ class TestPerfModelExtensions:
     def test_mla_decode_v4_rejects_paged_kv(self):
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
         event["args"]["Input Dims"][2] = [98534, 2, 1, 512]
-        model = aext.mla_decode_v4_asm(event)
+        model = _mla_decode_v4_asm(event)
         assert model.param_details["_no_perf"] is True
         assert model.bytes() is None
 
@@ -970,8 +1036,8 @@ class TestPerfModelExtensions:
         for key in ("Input Dims", "Input type"):
             args[key] = args[key][:9] + args[key][13:17] + args[key][9:13]
         args["Concrete Inputs"] = [""] * 13 + ["1", "0.", "0", "16"]
-        old = aext.mla_decode_v4_asm(legacy)
-        new = aext.mla_decode_v4_asm(current)
+        old = _mla_decode_v4_asm(legacy)
+        new = _mla_decode_v4_asm(current)
         assert old.param_details["buffer_base"] == 13
         assert new.param_details["buffer_base"] == 9
         assert new.param_details["num_kv_splits"] == 16
@@ -981,7 +1047,7 @@ class TestPerfModelExtensions:
     def test_mla_decode_v4_unknown_layout_is_no_perf(self):
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
         event["args"]["Input Dims"] = event["args"]["Input Dims"][:13]
-        model = aext.mla_decode_v4_asm(event)
+        model = _mla_decode_v4_asm(event)
         assert model.param_details["_no_perf"] is True
         assert model.flops() is None
         assert model.bytes() is None
@@ -1126,7 +1192,7 @@ class TestPerfModelExtensions:
                 ],
             },
         }
-        assert aext.mla_decode_v4_asm(event).bytes() is None
+        assert _mla_decode_v4_asm(event).bytes() is None
 
     def test_stage2_launch_receives_mla_shapes(self):
         from TraceLens.Trace2Tree.extensions.mla_v4_stage2_shapes import (
@@ -1361,7 +1427,7 @@ class TestPerfModelExtensions:
                 "Concrete Inputs": ["1", "0", "1"],
             },
         }
-        model = aext.mla_decode_v4_asm(event)
+        model = _mla_decode_v4_asm(event)
         assert model.param_details["num_kv_splits"] == 1
         assert model.flops() == 4 * 2 * 512 * num_kv
         assert model.bytes() == (
@@ -1823,7 +1889,7 @@ class TestPerfModelExtensions:
                 "v4_mode": "csa",
             },
         }
-        sparse = aext.vllm_sparse_attn_decode(sparse_event)
+        sparse = _vllm_sparse_attn_decode(sparse_event)
         # 8K context: 128 window rows + min(8192 // 4, 1024) CSA rows.
         attended = 128 + 1024
         assert sparse.param_details["attended_kv"] == attended
@@ -1844,9 +1910,9 @@ class TestPerfModelExtensions:
                 del event["annotation"]
             else:
                 event["args"]["v4_mode"] = None
-            assert aext.vllm_sparse_attn_decode(event).flops() is None
+            assert _vllm_sparse_attn_decode(event).flops() is None
         assert (
-            aext.vllm_sparse_attn_decode(
+            _vllm_sparse_attn_decode(
                 {"args": {"Input Dims": [[1, 16, 512]], "v4_block_k": 32}}
             ).flops()
             is None
@@ -2028,7 +2094,7 @@ class TestPerfModelExtensions:
 
     def test_vllm_sparse_attn_decode_partial_layouts(self):
         def model(partial, block_k=32, annotation=self._decode_annotation(2, 1000)):
-            return aext.vllm_sparse_attn_decode(
+            return _vllm_sparse_attn_decode(
                 {
                     "annotation": annotation,
                     "args": {
@@ -3768,7 +3834,6 @@ class TestAttentionExtensionsCoverage:
             "args": {
                 "Input Dims": [[1, 8, 512]],
                 "Input type": ["c10::BFloat16"],
-                "v4_model_name": "DeepSeek-V4-Flash",
             },
         }
         for cls in (
@@ -3776,8 +3841,30 @@ class TestAttentionExtensionsCoverage:
             pseudo_v4_paged_decode_csa,
             pseudo_v4_paged_decode_hca,
         ):
-            model = cls(base)
+            model = cls(base, trace_constants=DSV4_FLASH_CONSTANTS)
             assert model.flops() > 0
+            assert model.param_details["H_Q"] == 64
+            assert model.param_details["d_h_qk"] == 512
+            assert cls(base).param_details["_no_perf"] is True
+
+    def test_v4_paged_decode_index_topk_from_config(self):
+        event = {
+            "annotation": self._decode_annotation_v4(1, 8192),
+            "args": {"Input Dims": [[1, 8, 512]], "v4_H_Q": 8, "v4_d_h": 512},
+        }
+        flash = pseudo_v4_paged_decode_csa(event, trace_constants=DSV4_FLASH_CONSTANTS)
+        pro = pseudo_v4_paged_decode_csa(event, trace_constants=DSV4_PRO_CONSTANTS)
+        # 8K context: window + min(8192 / 4, index_topk) compressed slots.
+        assert flash.param_details["sliding_window"] == 128 + 512
+        assert pro.param_details["sliding_window"] == 128 + 1024
+
+    @staticmethod
+    def _decode_annotation_v4(requests, ctx):
+        total = requests * ctx
+        return (
+            "execute_{0}_context_0(sq0sk0sqsq0sqsk0)_generation_{0}"
+            "(sq{0}sk{1}sqsq{0}sqsk{1})".format(requests, total)
+        )
 
     def test_pa_decode_gluon(self):
         event = {
@@ -3848,7 +3935,8 @@ class TestAttentionExtensionsCoverage:
                 "Input type": ["c10::Float8_e4m3fn", "c10::Float8_e4m3fn", "int"],
             },
         }
-        model = mla_tilelang_sparse_fwd(event)
+        assert mla_tilelang_sparse_fwd(event).param_details["_no_perf"] is True
+        model = mla_tilelang_sparse_fwd(event, trace_constants=MLA_CONSTANTS)
         assert model.param_details["sliding_window"] == 2048
         assert model.param_details["d_h_v"] == 512
         capped = 11 * 2048
@@ -6139,14 +6227,20 @@ class TestAttentionExtensionsBytes:
                     "args": {
                         "Input Dims": [[1, 8, 512]],
                         "Input type": ["c10::BFloat16"],
-                        "v4_model_name": "DeepSeek-V4-Flash",
                     },
                 },
             ),
         ],
     )
     def test_bytes_and_precision(self, cls, event):
-        model = cls(event)
+        constants = TraceConstants.from_config(
+            {**DSV4_FLASH_CONFIG, "kv_lora_rank": 512}
+        )
+        model = cls(
+            **tree_perf._perf_model_init_kwargs(
+                cls, event, None, trace_constants=constants
+            )
+        )
         b = model.bytes()
         if b is not None:
             assert b >= 0
@@ -7350,26 +7444,36 @@ class TestFlashDSv41PerfModels:
 
     def test_fused_k_norm_rope_q_flashmla(self):
         rope = fused_k_norm_rope_q_flashmla(
-            {"annotation": self._ANN, "args": {"d_h": 512, "rope_dim": 64}}
+            {"annotation": self._ANN, "args": {}},
+            trace_constants=DSV4_FLASH_CONSTANTS,
         )
+        assert rope.param_details["d_h"] == 512
+        assert rope.param_details["rope_dim"] == 64
         assert rope.flops() > 0
         assert rope.bytes() > 0
         assert rope.get_compute_precision() == "bf16"
         assert rope.get_maf_type() == "vector"
+        # Head dim and rope dim come only from the model config.
+        no_config = fused_k_norm_rope_q_flashmla({"annotation": self._ANN, "args": {}})
+        assert no_config.flops() is None
         # Fallback to stamped num_tokens when annotation is not parseable.
         stamped = fused_k_norm_rope_q_flashmla(
-            {"annotation": "NA", "args": {"num_tokens": 8, "d_h": 512, "rope_dim": 64}}
+            {"annotation": "NA", "args": {"num_tokens": 8}},
+            trace_constants=DSV4_FLASH_CONSTANTS,
         )
         assert stamped.flops() > 0
         assert stamped.bytes() > 0
         # No tokens → _no_perf path.
-        empty = fused_k_norm_rope_q_flashmla({"annotation": "NA", "args": {}})
+        empty = fused_k_norm_rope_q_flashmla(
+            {"annotation": "NA", "args": {}}, trace_constants=DSV4_FLASH_CONSTANTS
+        )
         assert empty.flops() is None
         assert empty.bytes() is None
         assert empty.get_compute_precision() is None
-        # Outer except: non-int geometry stamps.
+        # Outer except: non-int token stamp.
         bad = fused_k_norm_rope_q_flashmla(
-            {"annotation": "NA", "args": {"num_tokens": "x", "d_h": "y"}}
+            {"annotation": "NA", "args": {"num_tokens": "x"}},
+            trace_constants=DSV4_FLASH_CONSTANTS,
         )
         assert bad.param_details.get("_no_perf")
         assert bad.flops() is None
