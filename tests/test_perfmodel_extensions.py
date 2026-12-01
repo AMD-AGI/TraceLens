@@ -7433,22 +7433,24 @@ class TestGlm52DsaPerfModels:
     # -- sglang_triton_sparse_mla_fwd ------------------------------------------
 
     def _sparse_mla_event(
-        self, rows=4, heads=16, topk=8, annotation=None, kv="c10::Float8_e4m3fn"
+        self,
+        rows=4,
+        heads=16,
+        topk=8,
+        annotation=None,
+        kv="c10::Float8_e4m3fn",
+        kv_width=576,
+        q="c10::Float8_e4m3fn",
     ):
         event = {
             "args": {
                 "Input Dims": [
                     [rows, heads, 512],
                     [rows, heads, 64],
-                    [1000, 1, 576],
+                    [1000, 1, kv_width],
                     [rows, 1, topk],
                 ],
-                "Input type": [
-                    self.FP8,
-                    self.FP8,
-                    kv,
-                    "int",
-                ],
+                "Input type": [q, q, kv, "int"],
             }
         }
         if annotation is not None:
@@ -7510,6 +7512,38 @@ class TestGlm52DsaPerfModels:
             )
         )
         assert decode.param_details["pairs"] == 4 * 3
+
+    def test_sparse_mla_dot_type_follows_kv_cache(self):
+        # 4 rows over a 100-token context: 32 pairs, 32 distinct KV rows.
+        step = _sglang_step(4, 100)
+        q_out = 4 * 16 * 576 + 4 * 8 * 4 + 4 * 16 * 512 * 2  # q, indices, out
+
+        def model(**kw):
+            return aext.sglang_triton_sparse_mla_fwd(
+                self._sparse_mla_event(annotation=step, **kw)
+            )
+
+        raw = model()  # fp8 q, raw fp8 KV: FP8 dots
+        assert raw.get_compute_precision() == "fp8"
+        assert raw.bytes() == q_out + 32 * 576
+        # bf16 q with an fp8 FNUZ KV cache: q is cast to fp8, FP8 dots.
+        mi300 = model(q=self.BF16, kv="c10::Float8_e4m3fnuz")
+        assert mi300.get_compute_precision() == "fp8"
+        assert (
+            mi300.bytes() == 4 * 16 * 576 * 2 + 4 * 8 * 4 + 4 * 16 * 512 * 2 + 32 * 576
+        )
+        # Scaled fp8_ds_mla rows (656 B): dequantized, BF16 dots, 656 B per KV row.
+        scaled = model(kv="unsigned char", kv_width=656)
+        assert scaled.get_compute_precision() == "bf16"
+        assert scaled.bytes() == q_out + 32 * 656
+        assert scaled.flops() == raw.flops()
+        # bf16 q and KV: BF16 dots.
+        bf16 = model(q=self.BF16, kv=self.BF16)
+        assert bf16.get_compute_precision() == "bf16"
+        assert (
+            bf16.bytes()
+            == 4 * 16 * 576 * 2 + 4 * 8 * 4 + 4 * 16 * 512 * 2 + 32 * 576 * 2
+        )
 
     def test_sparse_mla_without_annotation_is_no_perf(self):
         model = aext.sglang_triton_sparse_mla_fwd(self._sparse_mla_event())

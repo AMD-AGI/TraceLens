@@ -732,7 +732,13 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
             (few rows: split-K kernel + reduce kernel). The split-K partials are a
             kernel artifact and are left out; both variants use the same formula.
         Allowed values: d_nope + d_rope == latent width of kv.
-        Dtypes: fp8 e4m3 q/kv (this model); bf16 output.
+        Dtypes (the kernel picks the dot type from the KV cache):
+            fp8 KV, raw (d_nope + d_rope)-wide rows: FP8 dots; bf16 q is cast
+                to fp8 (the MI300X FNUZ path).
+            fp8 KV, scaled fp8_ds_mla rows (656 B: fp8 NoPE, fp32 scales,
+                bf16 RoPE tail): dequantized, BF16 dots.
+            bf16 KV: BF16 dots.
+            Output bf16.
 
     Expected Input Dims from trace:
         [(rows, H, d_nope), (rows, H, d_rope), (slots, 1, d_nope + d_rope), (rows, 1, topk), ...]
@@ -754,7 +760,7 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
     and dtype_out set here):
         bytes_read_q       = rows * H * (d_nope + d_rope) * bpe_q
         bytes_read_indices = rows * topk * 4
-        bytes_read_kv      = kv_rows * (d_nope + d_rope) * bpe_kv
+        bytes_read_kv      = kv_rows * kv_row_width * bpe_kv   # 576 raw, 656 scaled
         bytes_write_out    = rows * H * d_nope * bpe_out     # bf16, output_bpe = 2
         Total              = sum of the above
 
@@ -771,6 +777,12 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
             types = event["args"]["Input type"]
             rows, heads, d_nope = dims[0]
             topk = dims[3][-1]
+            # Dot type as the kernel picks it (use_fp8_dot): FP8 only for an fp8 KV
+            # cache with raw rows; bf16 KV and scaled (fp8_ds_mla) rows run BF16.
+            kv_row_width = dims[2][-1]
+            kv_bf16 = name2bpe(types[2]) == 2
+            kv_scaled = not kv_bf16 and kv_row_width != d_nope + dims[1][2]
+            fp8_dot = not kv_bf16 and not kv_scaled
             stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
             if stats["c_sq"] == 0 and stats["g_sq"] == 0:
                 raise ValueError("annotation has no query tokens")
@@ -793,10 +805,26 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
                 "dtype_Q": types[0],
                 "dtype_KV": types[2],
                 "dtype_out": "c10::BFloat16",
+                "kv_row_width": kv_row_width,
+                "dtype_compute": "c10::Float8_e4m3fn" if fp8_dot else "c10::BFloat16",
                 **stats,
             }
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
+
+    def bytes(self, bytes_per_element=None):
+        total = super().bytes(bytes_per_element)
+        if total is None:
+            return None
+        # The base reads d_h_qk elements per KV row; a scaled row is wider.
+        p = self.param_details
+        extra = p["kv_row_width"] - self.d_h_qk
+        return total + p["kv_rows"] * extra * name2bpe(p["dtype_KV"])
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return torch_dtype_map(self.param_details["dtype_compute"])
 
 
 class vllm_unified_attention_with_output(InferenceAttention):
