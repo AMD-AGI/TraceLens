@@ -737,5 +737,14 @@ def main(args: argparse.Namespace | None = None) -> list[dict]:
     return execution_details
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Console-script entry point.
+
+    Console scripts call ``sys.exit(entry())``, so the entry must return None:
+    returning main()'s execution_details list would exit with status 1.
+    """
     main()
+
+
+if __name__ == "__main__":
+    cli()
