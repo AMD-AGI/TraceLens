@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from .. import versions
-from ._common import PATCHED, Context, Layer, first_field, has_field
+from ._common import PATCHED, Context, Layer, add_shape_profiler, first_field, has_field
 
 _CONFIG_SOURCES = (
     "vllm/config/profiler.py",
@@ -59,5 +59,6 @@ def layer(ctx: Context) -> Layer:
     else:
         out.degraded.append("graph capture: not supported by this vLLM")
 
+    add_shape_profiler(out, ctx)
     out.ready = "detailed_trace_annotation" in out.profiler_config
     return out

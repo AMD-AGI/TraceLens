@@ -247,5 +247,8 @@
       ],
       "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
     }
+  ],
+  "tools": [
+    "generic_shape_profiler"
   ]
 }

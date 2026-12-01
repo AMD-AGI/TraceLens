@@ -6,14 +6,14 @@
 
 """SGLang: environment variables, one server flag and profile-request fields.
 
-Kernel shapes come from ``kernel_shape_tool``, not from the patch-based
+Kernel shapes come from ``generic_shape_profiler``, not from the patch-based
 ``shape_discovery`` request field or ``--enable-shape-discovery-for-cuda-graph-profile``,
 so neither is ever set.
 """
 
 from __future__ import annotations
 
-from ._common import Context, Layer, add_kernel_shape_tool, first_field, has_field
+from ._common import Context, Layer, add_shape_profiler, first_field, has_field
 
 _SERVER_ARGS = ("sglang/srt/server_args.py", "sglang/srt/arg_groups/fields/*.py")
 _IO_STRUCT = "sglang/srt/managers/io_struct.py"
@@ -52,6 +52,6 @@ def layer(ctx: Context) -> Layer:
         if has_field(io_struct, name):
             out.profile_request[name] = True
 
-    add_kernel_shape_tool(out, ctx)
+    add_shape_profiler(out, ctx)
     out.ready = annotation is not None
     return out

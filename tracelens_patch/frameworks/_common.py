@@ -90,12 +90,13 @@ def first_field(source: str, names: Sequence[str]) -> Optional[str]:
     return None
 
 
-def add_kernel_shape_tool(layer: Layer, ctx: Context) -> None:
-    tool = ctx.tools.get("kernel_shape_tool")
+def add_shape_profiler(layer: Layer, ctx: Context) -> None:
+    """Shapes of JIT kernels (Triton, FlyDSL, TileLang, ...) that bypass the dispatcher."""
+    tool = ctx.tools.get("generic_shape_profiler")
     if tool:
         layer.prepend("PYTHONPATH", tool)
         layer.env["TRACELENS_SHAPE_DISCOVERY"] = "1"
     else:
         layer.degraded.append(
-            "kernel shapes: kernel_shape_tool is not installed (run prepare first)"
+            "kernel shapes: generic_shape_profiler is not installed (run prepare first)"
         )

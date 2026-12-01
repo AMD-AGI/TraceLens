@@ -263,6 +263,42 @@ def test_directory_fields_are_named_not_placed(tmp_path):
     assert "capture_torch_profiler_dir" not in out["layer"]["profiler_config"]
 
 
+@pytest.mark.parametrize("framework", ["vllm", "atom"])
+def test_prepare_installs_the_generic_shape_profiler(tmp_path, framework):
+    site = tmp_path / "site"
+    if framework == "vllm":
+        _fake_vllm(site, ("detailed_trace_annotation: bool = False",))
+    else:
+        _write(site, "atom/__init__.py", "")
+        _write(site, "atom/utils/envs.py", "ATOM_PROFILER_RECORD_SHAPES = 0\n")
+    receipt = tmp_path / "r.json"
+    code, out = _cli(
+        ["prepare", "--framework", framework, "--receipt", str(receipt)], site
+    )
+    assert code == 0
+    tool = Path(out["tools"]["generic_shape_profiler"])
+    assert (tool / "sitecustomize.py").is_file()
+
+    code, out = _cli(
+        ["launch", "--framework", framework, "--receipt", str(receipt), "--"], site
+    )
+    assert code == 0
+    assert out["layer"]["env_prepend"]["PYTHONPATH"][0] == str(tool)
+    assert out["layer"]["env"]["TRACELENS_SHAPE_DISCOVERY"] == "1"
+    if framework == "atom":
+        assert out["layer"]["env"]["ATOM_PROFILER_RECORD_SHAPES"] == "1"
+
+
+def test_launch_without_prepare_reports_missing_shape_profiler(tmp_path):
+    site = tmp_path / "site"
+    _fake_vllm(site, ("detailed_trace_annotation: bool = False",))
+    code, out = _cli(["launch", "--framework", "vllm", "--"], site)
+    assert code == 0
+    assert out["ready"] is True
+    assert "TRACELENS_SHAPE_DISCOVERY" not in out["layer"]["env"]
+    assert any("generic_shape_profiler" in item for item in out["degraded"])
+
+
 def test_prepare_copy_mode_patches_a_mirror(tmp_path, monkeypatch):
     site = tmp_path / "site"
     _fake_vllm(site)
@@ -341,6 +377,24 @@ def test_prepare_in_place_then_already_applied_then_verify(tmp_path, monkeypatch
     assert main(["verify", "--receipt", str(tmp_path / "r.json")]) == 0
     (site / "vllm/config/profiler.py").write_text("changed\n")
     assert main(["verify", "--receipt", str(tmp_path / "r.json")]) == 1
+
+
+def test_launch_takes_the_commit_from_the_receipt_without_git(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_vllm(site, ("detailed_trace_annotation: bool = False",))
+    receipt = tmp_path / "r.json"
+    code, _ = _cli(["prepare", "--framework", "vllm", "--receipt", str(receipt)], site)
+    assert code == 0
+    data = json.loads(receipt.read_text())
+    data["tracelens_commit"] = "c" * 40
+    receipt.write_text(json.dumps(data))
+
+    from tracelens_patch import launch as launch_module
+
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(launch_module, "tracelens_commit", lambda: "unknown")
+    out = launch_module.launch("vllm", str(receipt), None, [])
+    assert out["tracelens_commit"] == "c" * 40
 
 
 def test_dry_run_writes_nothing(tmp_path):
@@ -423,4 +477,6 @@ def test_sglang_layer_from_source(tmp_path):
     assert "shape_discovery" not in layer["profile_request"]
     assert layer["env"]["TRACELENS_SHAPE_DISCOVERY"] == "1"
     tool = Path(layer["env_prepend"]["PYTHONPATH"][0])
-    assert tool.name == "kernel_shape_tool" and (tool / "sitecustomize.py").is_file()
+    assert tool.name == "generic_shape_profiler"
+    assert (tool / "sitecustomize.py").is_file()
+    assert (tool / "generic_shape_profiler.py").is_file()

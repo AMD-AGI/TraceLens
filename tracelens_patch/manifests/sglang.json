@@ -157,7 +157,7 @@
     }
   ],
   "tools": [
-    "kernel_shape_tool"
+    "generic_shape_profiler"
   ],
   "fixups": [
     "rocm-7.2.4-torch-hip"

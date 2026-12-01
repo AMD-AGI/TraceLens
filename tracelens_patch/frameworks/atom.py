@@ -9,7 +9,7 @@ annotations are upstream from 2026-07-22 builds or come from the patch."""
 
 from __future__ import annotations
 
-from ._common import Context, Layer
+from ._common import Context, Layer, add_shape_profiler
 
 _ENVS = "atom/utils/envs.py"
 
@@ -18,7 +18,11 @@ def layer(ctx: Context) -> Layer:
     out = Layer()
     out.args.append("--mark-trace")
     out.env["ATOM_PROFILER_MORE"] = "1"
-    if "ATOM_ENABLE_DETAILED_ANNOTATION" in ctx.source(_ENVS):
+    envs = ctx.source(_ENVS)
+    if "ATOM_PROFILER_RECORD_SHAPES" in envs:
+        out.env["ATOM_PROFILER_RECORD_SHAPES"] = "1"
+    add_shape_profiler(out, ctx)
+    if "ATOM_ENABLE_DETAILED_ANNOTATION" in envs:
         out.env["ATOM_ENABLE_DETAILED_ANNOTATION"] = "1"
         out.ready = True
     else:

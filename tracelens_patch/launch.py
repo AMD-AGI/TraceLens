@@ -45,10 +45,14 @@ def launch(
     site = site or (receipt or {}).get("site")
     manifest = frameworks.manifest(framework)
     install = detect(framework, manifest["package"], manifest["dists"], site)
+    commit = tracelens_commit()
+    if commit == "unknown":
+        # The tool is often mounted without .git; the receipt knows the build.
+        commit = (receipt or {}).get("tracelens_commit") or commit
     out: Dict[str, Any] = {
         "schema": SCHEMA,
         "kind": "tracelens_patch.launch",
-        "tracelens_commit": tracelens_commit(),
+        "tracelens_commit": commit,
         "receipt_sha256": (
             hashlib.sha256(Path(receipt_path).read_bytes()).hexdigest()
             if receipt is not None

@@ -34,7 +34,7 @@ from .fixups import FIXUPS
 from .receipt import PATCH_ROOT, TOOLS_ROOT, sha256_file, tracelens_commit, write_json
 from .unidiff import FilePatch, PatchError, Tree, parse
 
-TOOL_SOURCES = {"kernel_shape_tool": TOOLS_ROOT / "kernel_shape_tool"}
+TOOL_SOURCES = {"generic_shape_profiler": TOOLS_ROOT / "generic_shape_profiler"}
 
 
 def entry_patch_files(entry: Dict[str, Any]) -> List[Path]:

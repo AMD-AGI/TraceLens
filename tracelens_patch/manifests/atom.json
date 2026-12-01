@@ -46,5 +46,8 @@
       },
       "patch_dir": "atom_roofline_patches/atom_0_1_6rc"
     }
+  ],
+  "tools": [
+    "generic_shape_profiler"
   ]
 }
