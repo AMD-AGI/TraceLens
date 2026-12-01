@@ -4,16 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""A strict unified-diff applier.
+"""A strict unified-diff applier: offsets but no fuzz, all or nothing.
 
-Hunks must match their context exactly. A hunk may move (an offset, as
-``git apply`` allows), but no context line may differ: there is no fuzz. Every
-patch of a set is applied in memory first and the files are written only when
-all of them apply, so a failure leaves the tree untouched.
-
-``git apply`` is not used: inside a git checkout (SGLang images install the
-package editable from its repository) it resolves paths against the
-repository top level and silently skips paths outside the working directory.
+Not ``git apply``: inside a git checkout (editable SGLang installs) it silently
+skips paths outside the working directory.
 """
 
 from __future__ import annotations
@@ -40,8 +34,6 @@ class Hunk:
     old_len: int
     new_start: int
     new_len: int
-    # (tag, text) with tag in " -+"; text carries its line terminator unless
-    # the line is the last one of a file without a final newline.
     lines: List[Tuple[str, str]] = field(default_factory=list)
     header: str = ""
 
@@ -74,8 +66,7 @@ class FilePatch:
 
 
 def split_lines(text: str) -> List[str]:
-    """Split on ``\\n`` only, keeping terminators (``str.splitlines`` also
-    splits on form feeds and Unicode separators, which source files contain)."""
+    """Split on ``\\n`` only; ``str.splitlines`` also splits on form feeds."""
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]]
     if parts[-1]:
@@ -141,8 +132,6 @@ def parse(text: str) -> List[FilePatch]:
             current.hunks.append(hunk)
             remaining = [old_len, new_len]
             continue
-        # "diff --git", "index", "new file mode" and similar lines carry
-        # nothing the ---/+++ headers do not.
     for file_patch in files:
         for each in file_patch.hunks:
             olds = sum(1 for tag, _ in each.lines if tag in (" ", "-"))
@@ -155,13 +144,7 @@ def parse(text: str) -> List[FilePatch]:
 
 
 def relative_path(path: str, package: str) -> str:
-    """Strip a patch path down to the part that starts at ``package``.
-
-    Patches are written against different roots (``a/vllm/...`` from
-    site-packages, ``a/python/sglang/...`` from a repository); anchoring on the
-    package name lets one patch apply to an editable or a regular install and
-    to a patched copy alike.
-    """
+    """Strip a patch path down to the part that starts at ``package``."""
     parts = [part for part in path.split("/") if part and part != "."]
     if package in parts:
         return "/".join(parts[parts.index(package) :])
@@ -268,11 +251,7 @@ class Tree:
         }
 
     def commit(self) -> Dict[str, Optional[str]]:
-        """Write every pending change; restore the originals if a write fails.
-
-        Returns ``{absolute path: sha256 of the new contents, or None if
-        deleted}``.
-        """
+        """Write every pending change; restore the originals if a write fails."""
         originals: Dict[Path, Optional[bytes]] = {}
         written: Dict[str, Optional[str]] = {}
         try:
@@ -310,8 +289,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
         with os.fdopen(handle, "wb") as stream:
             stream.write(data)
         os.chmod(temp, mode)
-        # Replaces a symlink itself (a patched copy's link to the original
-        # file), never the file it points to.
+        # Replaces a symlink itself, never the file it points to.
         os.replace(temp, path)
     except BaseException:
         if os.path.exists(temp):

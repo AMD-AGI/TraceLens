@@ -4,11 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Find the installed framework package and its version without importing it.
-
-Importing vLLM or SGLang pulls in torch and GPU initialisation; finding the
-package directory and reading distribution metadata does not.
-"""
+"""Find the installed framework package and its version without importing it."""
 
 from __future__ import annotations
 

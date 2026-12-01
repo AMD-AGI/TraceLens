@@ -24,11 +24,10 @@ def _torch_lib() -> Path:
 
 
 def rocm_724_torch_hip(dry_run: bool) -> str:
-    """Make torch load the image's ROCm 7.2.4 HIP and roctracer.
+    """Replace torch's vendored ROCm 7.2.0 HIP and roctracer with the image's 7.2.4.
 
-    The torch wheel vendors 7.2.0 copies and ``libtorch_hip.so`` carries
-    ``DT_RPATH $ORIGIN``, so ``LD_LIBRARY_PATH`` cannot redirect them; on 7.2.0
-    every kernel inside a HIP graph replay is missing from the trace.
+    ``libtorch_hip.so`` has ``DT_RPATH $ORIGIN``, so ``LD_LIBRARY_PATH`` cannot
+    redirect them; with 7.2.0, HIP graph replay kernels are missing from traces.
     """
     version_file = ROCM / ".info" / "version"
     version = version_file.read_text().strip() if version_file.is_file() else "unknown"

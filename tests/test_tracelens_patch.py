@@ -24,9 +24,6 @@ REPO = Path(__file__).resolve().parents[1]
 CORRUPT_PATCHES = {"xdit_patches/config_xdit_v26.6.patch"}
 
 
-# --- versions -----------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "version,spec,expected",
     [
@@ -49,9 +46,6 @@ def test_release_padding():
     release = versions.release
     assert versions.compare(release("0.5"), release("0.5.0")) == 0
     assert versions.compare(release("0.10.0"), release("0.9.9")) > 0
-
-
-# --- unified diff ---------------------------------------------------------------
 
 
 def _write(root, rel, text):
@@ -135,9 +129,6 @@ def test_commit_replaces_symlink_not_target(tmp_path):
     assert (mirror / "a.py").read_text() == "ONE\n"
 
 
-# --- manifests ------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("framework", frameworks.names())
 def test_manifest_patches_exist_and_parse(framework):
     manifest = frameworks.manifest(framework)
@@ -177,9 +168,6 @@ def test_sglang_after_0_5_18_needs_no_patch():
     for version in ("0.5.19", "0.5.21", "0.6.0"):
         matching = [e for e in entries if versions.matches(version, e["match"])]
         assert [e.get("upstream", False) for e in matching] == [True]
-
-
-# --- end to end through the command line ----------------------------------------
 
 
 def _fake_vllm(site, profiler_fields=("profiler: str = 'torch'",)):

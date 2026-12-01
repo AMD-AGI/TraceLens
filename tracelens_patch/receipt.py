@@ -21,10 +21,7 @@ TOOLS_ROOT = REPO_ROOT / "TraceLens" / "TraceUtils"
 
 
 def tracelens_commit() -> str:
-    """The TraceLens commit the tool runs from, without needing git installed.
-
-    ``TRACELENS_COMMIT`` wins, for build contexts copied without ``.git``.
-    """
+    """The TraceLens commit, read without git; ``TRACELENS_COMMIT`` overrides it."""
     override = os.environ.get("TRACELENS_COMMIT", "").strip()
     if override:
         return override

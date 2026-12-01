@@ -4,8 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""ATOM: ``--mark-trace`` and ``ATOM_PROFILER_MORE`` are stock; detailed
-annotations are upstream from 2026-07-22 builds or come from the patch."""
+"""ATOM: detailed annotations are upstream from 2026-07-22 builds."""
 
 from __future__ import annotations
 

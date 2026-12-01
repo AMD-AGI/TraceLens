@@ -4,14 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Patched-copy mode: patch a mirror of the package, never the shared install.
-
-The mirror is a tree of real directories whose files are symlinks to the
-installed package. Writing a patched file replaces its symlink with a real
-file, so only the files a patch touches are copied. Putting the site
-directory first on the server's ``PYTHONPATH`` makes the server import the
-mirror.
-"""
+"""Copy mode: patch a symlink mirror of the package, never the shared install."""
 
 from __future__ import annotations
 

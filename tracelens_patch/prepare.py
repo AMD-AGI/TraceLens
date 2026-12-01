@@ -4,23 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``prepare``: decide what this install needs and do it.
-
-Decision order for the installed version:
-
-1. A matching patch set that is already applied: nothing to do.
-2. The manifest's ``not_needed_if`` holds, or an ``upstream`` entry matches:
-   no patch is needed.
-3. The first matching patch set that applies cleanly is applied. Several sets
-   may match one version (a release and a release-branch variant); a set
-   written for the other source does not apply, so trying them in order is
-   deterministic.
-4. Otherwise nothing is patched and the receipt says why.
-
-Optional patches of the chosen entry are then applied one by one, each only
-if it applies cleanly. Tools and fix-ups follow. Nothing is written in
-``--dry-run``.
-"""
+"""``prepare``: decide what this install needs and do it."""
 
 from __future__ import annotations
 

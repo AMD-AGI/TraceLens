@@ -4,11 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Version parsing and range matching for manifest entries.
+"""Version range matching for manifest entries.
 
-Ranges compare release numbers only: ``0.1.6rc1`` and ``0.5.17.post1`` fall in
-the ranges of ``0.1.6`` and ``0.5.17``. An entry that must tell such builds
-apart uses ``exact``, which compares the full version string.
+Ranges compare release numbers only, so ``0.5.17.post1`` matches ``0.5.17``;
+use ``exact`` to tell such builds apart.
 """
 
 from __future__ import annotations
@@ -40,11 +39,7 @@ def compare(left: Tuple[int, ...], right: Tuple[int, ...]) -> int:
 
 
 def matches(version: Optional[str], spec: Mapping[str, str]) -> bool:
-    """Whether ``version`` satisfies a manifest ``match`` object.
-
-    Keys: ``exact`` (full string), ``min`` (inclusive) and ``below``
-    (exclusive). ``any: true`` matches every version, including an unknown one.
-    """
+    """Match ``exact``, ``min`` (inclusive), ``below`` (exclusive) or ``any``."""
     if spec.get("any"):
         return True
     if "exact" in spec:

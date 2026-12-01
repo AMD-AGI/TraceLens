@@ -6,9 +6,8 @@
 
 """SGLang: environment variables, one server flag and profile-request fields.
 
-Kernel shapes come from ``generic_shape_profiler``, not from the patch-based
-``shape_discovery`` request field or ``--enable-shape-discovery-for-cuda-graph-profile``,
-so neither is ever set.
+Kernel shapes come from ``generic_shape_profiler``; the patch's own
+``shape_discovery`` options are never set.
 """
 
 from __future__ import annotations

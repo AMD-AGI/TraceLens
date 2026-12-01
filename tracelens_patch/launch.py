@@ -6,14 +6,7 @@
 
 """``launch``: what to add to the server launch for TraceLens.
 
-Read-only and offline. The caller merges the layer into its launch:
-``args`` are server arguments, ``env`` variables to set, ``env_prepend``
-path entries to put first (in order), ``profiler_config`` vLLM
-``--profiler-config`` fields, ``profiler_config_dirs`` vLLM fields that take a
-directory (the value is a subdirectory name for the caller to place under its
-trace directory) and ``profile_request`` fields for the ``/start_profile``
-body. The layer never carries capture-window settings or absolute output
-paths; those belong to the caller.
+The layer never carries capture-window settings or absolute output paths.
 """
 
 from __future__ import annotations

@@ -6,11 +6,8 @@
 
 """Command line: ``detect``, ``prepare``, ``launch`` and ``verify``.
 
-Exit codes: 0 when the command finished (for ``prepare`` that includes
-"patched", "nothing needed" and "nothing applied", all recorded in the
-receipt); 1 when ``verify`` finds a changed file; 3 when writing failed and
-the changes were rolled back; 4 for bad usage or a framework that is not
-installed. JSON goes to stdout, diagnostics to stderr.
+Exit codes: 0 done, 1 ``verify`` found a changed file, 3 a write failed and was
+rolled back, 4 bad usage or the framework is not installed.
 """
 
 from __future__ import annotations
