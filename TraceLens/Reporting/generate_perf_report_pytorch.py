@@ -1307,8 +1307,7 @@ def main():
         type=str,
         default=None,
         help="Hugging Face model id, local checkpoint directory or config.json of the traced "
-        "model. Perf models read model constants (head dim, sliding window, index top-k, ...) "
-        "from its config; without it, ops that need them report no perf.",
+        "model. Used to populate model architecture constants in performance models.",
     )
     parser.add_argument(
         "--include_overlap_info",

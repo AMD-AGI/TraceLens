@@ -8,12 +8,15 @@
 
 A trace records the shapes each op ran with but not the model behind it, so an
 op whose own args lack a model dimension (window, index top-k, head dim, ...)
-reads it from here. Each constant is a class naming its ``config.json`` key; a
-perf model asks for the classes it needs and abstains when any is missing.
+reads it from here. Each constant is a ``TraceConstant`` subclass naming its
+``config.json`` key; a perf model asks for the classes it needs and abstains
+when any is missing.
 """
 
 import logging
 from typing import Any
+
+from TraceLens.ModelUtils.config_resolve import load_checkpoint_config
 
 logger = logging.getLogger(__name__)
 
@@ -56,53 +59,30 @@ class LinearNumValueHeads(TraceConstant):
     CONFIG_KEY = "linear_num_value_heads"
 
 
-CONSTANTS = (
-    HeadDim,
-    QkRopeHeadDim,
-    KvLoraRank,
-    NumAttentionHeads,
-    SlidingWindow,
-    IndexTopK,
-    LinearNumKeyHeads,
-    LinearNumValueHeads,
-)
-
-
 class TraceConstants:
-    """The model constants of one run, with the config they were read from."""
+    """The model constants of one run, read from a normalized config on demand."""
 
-    def __init__(self, values=None, source=""):
-        self._values = dict(values or {})
+    def __init__(self, config: dict[str, Any] | None = None, source: str = ""):
+        self._config = dict(config or {})
         self.source = source
-
-    @classmethod
-    def from_config(cls, config: dict[str, Any], source: str = "") -> "TraceConstants":
-        """Constants from a normalized config (``text_config`` already flattened)."""
-        values = {
-            constant: int(config[constant.CONFIG_KEY])
-            for constant in CONSTANTS
-            if config.get(constant.CONFIG_KEY) is not None
-        }
-        return cls(values, source)
 
     @classmethod
     def from_model(cls, model, revision=None) -> "TraceConstants":
         """Constants from a Hugging Face model id, checkpoint directory or ``config.json``."""
-        # Deferred: ModelUtils imports torch, which a perf report without a model never needs.
-        from TraceLens.ModelUtils.config_resolve import load_checkpoint_config
-
         config, source = load_checkpoint_config(model, revision=revision)
-        constants = cls.from_config(config, source)
+        constants = cls(config, source)
         logger.info(f"Model constants from {source}: {constants.as_dict()}")
         return constants
 
     def get(self, constant):
-        return self._values.get(constant)
-
-    def require(self, *constants):
-        """Values of ``constants`` in order, or None if any is missing."""
-        values = tuple(self._values.get(c) for c in constants)
-        return None if None in values else values
+        """Value of ``constant`` in the config, or None when it does not state it."""
+        value = self._config.get(constant.CONFIG_KEY)
+        return None if value is None else int(value)
 
     def as_dict(self):
-        return {c.__name__: v for c, v in self._values.items()}
+        """Every defined constant the config states, by class name."""
+        return {
+            c.__name__: value
+            for c in TraceConstant.__subclasses__()
+            if (value := self.get(c)) is not None
+        }

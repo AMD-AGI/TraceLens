@@ -169,7 +169,7 @@ _GDN_ANNOTATION = (
 )
 
 # Text-config values of the models whose perf models read TraceConstants.
-DSV4_PRO_CONSTANTS = TraceConstants.from_config(
+DSV4_PRO_CONSTANTS = TraceConstants(
     {
         "head_dim": 512,
         "qk_rope_head_dim": 64,
@@ -185,9 +185,9 @@ DSV4_FLASH_CONFIG = {
     "sliding_window": 128,
     "index_topk": 512,
 }
-DSV4_FLASH_CONSTANTS = TraceConstants.from_config(DSV4_FLASH_CONFIG)
-MLA_CONSTANTS = TraceConstants.from_config({"kv_lora_rank": 512})
-QWEN3_NEXT_CONSTANTS = TraceConstants.from_config(
+DSV4_FLASH_CONSTANTS = TraceConstants(DSV4_FLASH_CONFIG)
+MLA_CONSTANTS = TraceConstants({"kv_lora_rank": 512})
+QWEN3_NEXT_CONSTANTS = TraceConstants(
     {"linear_num_key_heads": 16, "linear_num_value_heads": 32}
 )
 
@@ -449,7 +449,7 @@ class TestAttentionExtensions:
         # Four v-heads per k-head: the key width splits over half as many heads.
         ratio_4 = gdn_attention_core(
             event,
-            trace_constants=TraceConstants.from_config(
+            trace_constants=TraceConstants(
                 {"linear_num_key_heads": 8, "linear_num_value_heads": 32}
             ),
         )
@@ -977,7 +977,7 @@ class TestPerfModelExtensions:
         pro = _mla_decode_v4_asm(event).param_details
         assert pro["kv_mode"] == "csa"
         assert pro["num_kv"] == 8 * (128 + 250)
-        smaller = TraceConstants.from_config(
+        smaller = TraceConstants(
             {
                 "head_dim": 512,
                 "qk_rope_head_dim": 64,
@@ -993,14 +993,52 @@ class TestPerfModelExtensions:
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
         assert aext.mla_decode_v4_asm(event).param_details["_no_perf"] is True
         # Without window / index_topk the attended KV stays at the buffer capacity.
-        no_window = TraceConstants.from_config({"head_dim": 512})
+        no_window = TraceConstants({"head_dim": 512})
         p = _mla_decode_v4_asm(event, no_window).param_details
         assert p["kv_mode"] is None
         assert p["num_kv"] == 67072
-        wrong_head_dim = TraceConstants.from_config(
-            {"head_dim": 576, "qk_rope_head_dim": 64}
-        )
+        wrong_head_dim = TraceConstants({"head_dim": 576, "qk_rope_head_dim": 64})
         assert _mla_decode_v4_asm(event, wrong_head_dim).param_details["_no_perf"]
+
+    def test_v4_window_and_topk_event_args_override_config(self):
+        capacity = 8 * (512 + 128)
+        event = self._mla_v4_capacity_event(capacity, self._decode_annotation(8, 1000))
+        event["args"]["v4_window"] = 64
+        event["args"]["v4_index_topk"] = 256
+        p = _mla_decode_v4_asm(event).param_details
+        assert p["kv_mode"] == "hca"
+        assert p["num_kv"] == 8 * (64 + 8)
+        # The args alone are enough; only the head dim still needs the config.
+        head_dim_only = TraceConstants({"head_dim": 512})
+        assert _mla_decode_v4_asm(event, head_dim_only).param_details == p
+
+        sparse = {
+            "annotation": self._decode_annotation(1, 8192),
+            "args": {
+                "Input Dims": [[1, 16, 512], [1, 32, 16]],
+                "Input type": ["c10::BFloat16", "float"],
+                "v4_block_k": 32,
+                "v4_mode": "csa",
+                "v4_window": 64,
+                "v4_index_topk": 512,
+            },
+        }
+        p = aext.vllm_sparse_attn_decode(sparse).param_details
+        assert (p["window"], p["index_topk"], p["attended_kv"]) == (64, 512, 576)
+        assert _vllm_sparse_attn_decode(sparse).param_details["attended_kv"] == 576
+
+        paged = {
+            "annotation": self._decode_annotation(1, 8192),
+            "args": {
+                "Input Dims": [[1, 8, 512]],
+                "v4_H_Q": 8,
+                "v4_d_h": 512,
+                "v4_window": 64,
+                "v4_index_topk": 256,
+            },
+        }
+        csa = aext.pseudo_v4_paged_decode_csa(paged)
+        assert csa.param_details["sliding_window"] == 64 + 256
 
     def test_mla_decode_v4_swa_window_only(self):
         capacity = 8 * (128 + 64)
@@ -6310,9 +6348,7 @@ class TestAttentionExtensionsBytes:
         ],
     )
     def test_bytes_and_precision(self, cls, event):
-        constants = TraceConstants.from_config(
-            {**DSV4_FLASH_CONFIG, "kv_lora_rank": 512}
-        )
+        constants = TraceConstants({**DSV4_FLASH_CONFIG, "kv_lora_rank": 512})
         model = cls(
             **tree_perf._perf_model_init_kwargs(
                 cls, event, None, trace_constants=constants
@@ -7530,9 +7566,22 @@ class TestFlashDSv41PerfModels:
         assert rope.bytes() > 0
         assert rope.get_compute_precision() == "bf16"
         assert rope.get_maf_type() == "vector"
-        # Head dim and rope dim come only from the model config.
+        # Without event args or a model config there is no head dim / rope dim.
         no_config = fused_k_norm_rope_q_flashmla({"annotation": self._ANN, "args": {}})
         assert no_config.flops() is None
+        # Stamped args win over the config and need no config at all.
+        stamped_dims = fused_k_norm_rope_q_flashmla(
+            {"annotation": self._ANN, "args": {"d_h": 256, "rope_dim": 32}},
+            trace_constants=DSV4_FLASH_CONSTANTS,
+        )
+        assert (
+            stamped_dims.param_details["d_h"],
+            stamped_dims.param_details["rope_dim"],
+        ) == (256, 32)
+        args_only = fused_k_norm_rope_q_flashmla(
+            {"annotation": self._ANN, "args": {"d_h": 512, "rope_dim": 64}}
+        )
+        assert args_only.flops() == rope.flops()
         # Fallback to stamped num_tokens when annotation is not parseable.
         stamped = fused_k_norm_rope_q_flashmla(
             {"annotation": "NA", "args": {"num_tokens": 8}},

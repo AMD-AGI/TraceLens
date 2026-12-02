@@ -10,11 +10,11 @@ import json
 
 from TraceLens.PerfModel.extensions import attention_perf_model_extensions as aext
 from TraceLens.PerfModel.trace_constants import (
-    CONSTANTS,
     HeadDim,
     IndexTopK,
     KvLoraRank,
     SlidingWindow,
+    TraceConstant,
     TraceConstants,
 )
 from TraceLens.TreePerf import tree_perf
@@ -36,26 +36,31 @@ _DSV4_CONFIG = {
 
 
 def test_every_constant_names_a_config_key():
-    assert all(c.CONFIG_KEY for c in CONSTANTS)
-    assert len({c.CONFIG_KEY for c in CONSTANTS}) == len(CONSTANTS)
+    constants = TraceConstant.__subclasses__()
+    assert all(c.CONFIG_KEY for c in constants)
+    assert len({c.CONFIG_KEY for c in constants}) == len(constants)
 
 
-def test_from_config_reads_declared_keys():
-    constants = TraceConstants.from_config(
+def test_get_reads_declared_keys():
+    constants = TraceConstants(
         {"head_dim": 512, "index_topk": "1024", "sliding_window": None}, "cfg"
     )
     assert constants.get(HeadDim) == 512
     assert constants.get(IndexTopK) == 1024
     assert constants.get(SlidingWindow) is None
+    assert constants.get(KvLoraRank) is None
+    assert TraceConstants().get(HeadDim) is None
     assert constants.source == "cfg"
     assert constants.as_dict() == {"HeadDim": 512, "IndexTopK": 1024}
 
 
-def test_require_is_all_or_nothing():
-    constants = TraceConstants.from_config({"head_dim": 512, "index_topk": 512})
-    assert constants.require(HeadDim, IndexTopK) == (512, 512)
-    assert constants.require(HeadDim, KvLoraRank) is None
-    assert TraceConstants().require(HeadDim) is None
+def test_new_constant_needs_only_its_class():
+    class Vocab(TraceConstant):
+        CONFIG_KEY = "vocab_size"
+
+    constants = TraceConstants({"vocab_size": 129280})
+    assert constants.get(Vocab) == 129280
+    assert constants.as_dict()["Vocab"] == 129280
 
 
 def test_from_model_reads_text_config_of_local_checkpoint(tmp_path):
@@ -73,7 +78,7 @@ def test_from_model_reads_text_config_of_local_checkpoint(tmp_path):
 
 
 def test_init_kwargs_pass_constants_only_to_declaring_models():
-    constants = TraceConstants.from_config({"head_dim": 512})
+    constants = TraceConstants({"head_dim": 512})
 
     class Plain:
         def __init__(self, event, arch=None, **kwargs):
@@ -90,7 +95,7 @@ def test_init_kwargs_pass_constants_only_to_declaring_models():
 
 
 def test_analyzer_builds_models_with_its_constants():
-    constants = TraceConstants.from_config({"head_dim": 512, "qk_rope_head_dim": 64})
+    constants = TraceConstants({"head_dim": 512, "qk_rope_head_dim": 64})
     analyzer = tree_perf.TreePerfAnalyzer.__new__(tree_perf.TreePerfAnalyzer)
     analyzer.arch = None
     analyzer.inductor_cache_dir = None

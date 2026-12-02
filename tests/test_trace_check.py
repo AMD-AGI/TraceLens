@@ -1065,7 +1065,7 @@ class TestTraceConstantsAvailable:
         assert "Affected" not in str(warning.message)
 
     def test_no_warning_when_model_config_has_constants(self):
-        constants = TraceConstants.from_config(
+        constants = TraceConstants(
             {
                 "head_dim": 512,
                 "qk_rope_head_dim": 64,
@@ -1079,7 +1079,7 @@ class TestTraceConstantsAvailable:
         assert self._findings(tree, constants) == []
 
     def test_names_config_missing_a_key(self):
-        constants = TraceConstants.from_config(
+        constants = TraceConstants(
             {"head_dim": 512, "qk_rope_head_dim": 64}, "hf://org/model/config.json"
         )
         tree = self._tree("fused_k_norm_rope_q_flashmla", "aiter::mla_decode_v4_asm")
