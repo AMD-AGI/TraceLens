@@ -67,7 +67,9 @@ def _kernels_for_evidence():
 
 def test_symbol_evidence_ranks_and_aggregates():
     kernels = _kernels_for_evidence()
-    cats, dims, top = kernel_coherence._symbol_evidence(kernels, [0, 1, 2], 5)
+    cats, dims, _cpu_op, _nn_module, top = kernel_coherence._symbol_evidence(
+        kernels, [0, 1, 2], 5
+    )
     assert cats == ["Elementwise", "GEMM"]
     assert dims == "[[1,2]]"  # first non-empty input_dims
     assert top[0] == {"kernel_name": "gemm", "total_us": 15.0, "kernel_count": 2}
@@ -76,7 +78,7 @@ def test_symbol_evidence_ranks_and_aggregates():
 
 def test_symbol_evidence_top_kernels_limit():
     kernels = _kernels_for_evidence()
-    _, _, top = kernel_coherence._symbol_evidence(kernels, [0, 1, 2], 1)
+    _, _, _, _, top = kernel_coherence._symbol_evidence(kernels, [0, 1, 2], 1)
     assert [t["kernel_name"] for t in top] == ["gemm"]
 
 
@@ -229,3 +231,21 @@ def test_residual_one_sided():
     res_a, res_b = kernel_coherence._residual_one_sided(labels_a, labels_b)
     assert res_a == ["X"]
     assert res_b == ["Y"]
+
+
+def test_symbol_evidence_surfaces_provenance():
+    kernels = [
+        {
+            "name": "gemm",
+            "dur": 10.0,
+            "perf_category": "GEMM",
+            "cpu_op": "aten::mm",
+            "nn_module": "LlamaMLP",
+            "input_dims": [[1, 2]],
+        }
+    ]
+    _cats, _dims, cpu_op, nn_module, _top = kernel_coherence._symbol_evidence(
+        kernels, [0], 5
+    )
+    assert cpu_op == "aten::mm"
+    assert nn_module == "LlamaMLP"

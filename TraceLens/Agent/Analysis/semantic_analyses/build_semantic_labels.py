@@ -84,10 +84,11 @@ def _build_region_block_names(index_set, cls_by_idx, cat_counter):
     return result
 
 
-def build_labels(extracted, classified, pattern):
+def build_labels(extracted, classified, pattern, provenance=None):
     """Build semantic_labels.json from breakdown artifacts."""
     kernels = extracted["kernels"]
     total_kernels = len(kernels)
+    provenance = provenance or {}
 
     cls_by_idx = {c["index"]: c for c in classified["classified_kernels"]}
 
@@ -121,21 +122,28 @@ def build_labels(extracted, classified, pattern):
         k = kernels[i]
         c = cls_by_idx.get(i, {})
 
+        uid = k.get("gpu_op_uid")
+        prov = provenance.get(str(uid), {}) if uid is not None else {}
+
         entry = {
             "index": i,
             "name": k["name"],
             "dur": k["dur"],
             # Raw-index UID stamped by extract_trace_data.py; aligns with
             # the perf report's kernel_details gpu_op_uid.
-            "gpu_op_uid": k.get("gpu_op_uid"),
+            "gpu_op_uid": uid,
             "perf_category": c.get("perf_category", "Others"),
-            # nn_module / cpu_op / input_dims need cpu_op ancestry from a
-            # trace tree, unavailable for graph-mode / no-capture traces.
-            # Left empty; downstream falls back to semantic_block.
-            "nn_module": "",
-            "cpu_op": "",
-            "input_dims": [],
+            # nn_module / cpu_op / input_dims are joined by gpu_op_uid from
+            # the perf report's kernel_provenance.json (cpu_op ancestry via
+            # the trace tree). Empty when unavailable (graph-mode with no
+            # capture, or no --kernel-provenance); downstream then falls
+            # back to semantic_block.
+            "nn_module": prov.get("nn_module", ""),
+            "cpu_op": prov.get("cpu_op", ""),
+            "input_dims": prov.get("input_dims", []),
         }
+        if prov.get("kernel_file"):
+            entry["kernel_file"] = prov["kernel_file"]
 
         if i in body_index_to_rle_group:
             g_idx = body_index_to_rle_group[i]
@@ -184,6 +192,11 @@ def main():  # pragma: no cover
     parser.add_argument("classified_json", help="Path to classified.json")
     parser.add_argument("pattern_json", help="Path to pattern.json")
     parser.add_argument("-o", "--output", help="Output JSON path (default: stdout)")
+    parser.add_argument(
+        "--kernel-provenance",
+        help="Path to kernel_provenance.json (gpu_op_uid -> host provenance) "
+        "emitted by the perf report; joined to fill cpu_op/nn_module/input_dims",
+    )
     args = parser.parse_args()
 
     with open(args.extracted_json) as f:
@@ -193,7 +206,15 @@ def main():  # pragma: no cover
     with open(args.pattern_json) as f:
         pattern = json.load(f)
 
-    result = build_labels(extracted, classified, pattern)
+    provenance = None
+    if args.kernel_provenance:
+        try:
+            with open(args.kernel_provenance) as f:
+                provenance = json.load(f)
+        except FileNotFoundError:
+            provenance = None
+
+    result = build_labels(extracted, classified, pattern, provenance=provenance)
 
     output = json.dumps(result, indent=2)
     if args.output:

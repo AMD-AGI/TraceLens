@@ -120,6 +120,8 @@ def aggregate_names(labels, key_fn=None):
                 "total_dur_us": 0.0,
                 "perf_categories": set(),
                 "sample_input_dims": "",
+                "sample_cpu_op": "",
+                "sample_nn_module": "",
                 "sample_raw_names": set(),
             }
         entry["kernel_count"] += 1
@@ -129,6 +131,10 @@ def aggregate_names(labels, key_fn=None):
             entry["perf_categories"].add(pc)
         if not entry["sample_input_dims"]:
             entry["sample_input_dims"] = _dims_repr(k.get("input_dims"))
+        if not entry["sample_cpu_op"]:
+            entry["sample_cpu_op"] = k.get("cpu_op", "") or ""
+        if not entry["sample_nn_module"]:
+            entry["sample_nn_module"] = k.get("nn_module", "") or ""
         if key_fn and len(entry["sample_raw_names"]) < 5 and name != key:
             entry["sample_raw_names"].add(name)
 
@@ -140,6 +146,10 @@ def aggregate_names(labels, key_fn=None):
         e["sample_raw_names"] = sorted(e["sample_raw_names"])
         if not e["sample_raw_names"]:
             del e["sample_raw_names"]
+        if not e["sample_cpu_op"]:
+            del e["sample_cpu_op"]
+        if not e["sample_nn_module"]:
+            del e["sample_nn_module"]
         out[e["name"]] = e
     return out
 

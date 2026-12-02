@@ -17,6 +17,7 @@ import yaml
 
 from TraceLens.Agent.Analysis.utils.config_utils import (
     add_diff_stats,
+    add_semantic_category,
     check_config,
     main,
 )
@@ -393,6 +394,32 @@ def test_add_diff_stats(root, tmp_path, monkeypatch, capsys):
     standalone = check_config(_load(CASES["standalone_named"][1], root)).run_config
     with pytest.raises(ConfigError, match="semantic takes exactly 2 jobs"):
         add_diff_stats(standalone, stats)
+
+
+def test_set_diff_stats_and_semantic_category_order_independent(root, tmp_path):
+    """set-diff-stats and set-semantic-category compose in either order.
+
+    add_semantic_category re-validates the whole config, and the semantic shape
+    check rejects precomputed_diff_stats; the setter sets that field aside while
+    validating, so a prior set-diff-stats no longer makes it raise.
+    """
+    scope, text, _, _ = CASES["semantic"]
+    completed = check_config(_load(text, root), scope).run_config
+    stats = str(tmp_path / "diff_stats.csv")
+    cat1 = str(tmp_path / "cat1.json")
+    cat2 = str(tmp_path / "cat2.json")
+    for name in ("diff_stats.csv", "cat1.json", "cat2.json"):
+        (tmp_path / name).touch()
+
+    with_stats, _ = add_diff_stats(completed, stats)
+    both, _ = add_semantic_category(with_stats, cat1, cat2)
+    assert both["jobs"][0]["precomputed_diff_stats"] == stats
+    assert both["jobs"][0]["semantic_category_json"] == cat1
+    assert both["jobs"][1]["semantic_category_json"] == cat2
+
+    with_cat, _ = add_semantic_category(completed, cat1, cat2)
+    both_reverse, _ = add_diff_stats(with_cat, stats)
+    assert both_reverse == both
 
 
 @pytest.mark.parametrize(

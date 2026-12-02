@@ -24,7 +24,11 @@ from TraceLens import NcclAnalyser, TraceToTree, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.util import DataLoader, most_common_first_dim
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
-from TraceLens.Reporting.generate_perf_report_pytorch import _find_entry_point
+from TraceLens.Reporting.generate_perf_report_pytorch import (
+    _build_semantic_category_summary,
+    _find_entry_point,
+    _load_semantic_category_map,
+)
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,
     resolve_gpu_arch,
@@ -443,6 +447,75 @@ def add_truncated_kernel_details(
     return df[cols]
 
 
+# --- semantic enrichment: per-kernel provenance emit (reuses the built tree) ---
+def _emit_kernel_provenance(perf_analyzer, output_csvs_dir):
+    # Emit {gpu_op_uid: {cpu_op, nn_module, input_dims, kernel_file}} for the
+    # comparative semantic join. gpu_op_uid == TreePerfAnalyzer kernel UID ==
+    # index into the raw traceEvents array, so build_semantic_labels can join by
+    # gpu_op_uid. Reuses the already-built analyzer tree (no extra tree build).
+    # Best-effort: any failure leaves the fields empty and the semantic path
+    # falls back to positional labels.
+    def _str_or_empty(v):
+        if v is None:
+            return ""
+        try:
+            if pd.isna(v):
+                return ""
+        except (TypeError, ValueError):
+            pass
+        return str(v)
+
+    def _jsonable(v):
+        if isinstance(v, (list, tuple)):
+            return [_jsonable(x) for x in v]
+        try:
+            if pd.isna(v):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return v
+
+    def _leaf_module(name):
+        s = _str_or_empty(name)
+        if not s:
+            return ""
+        s = s.split("nn.Module:")[-1].strip()
+        return s.split(".")[-1] if s else ""
+
+    try:
+        df = perf_analyzer.get_df_kernels(launcher_detail=True)
+    except Exception:
+        return
+    if df is None or df.empty or "UID" not in df.columns:
+        return
+
+    provenance = {}
+    for rec in df.to_dict(orient="records"):
+        uid = rec.get("UID")
+        if uid is None or (isinstance(uid, float) and pd.isna(uid)):
+            continue
+        cpu_op = _str_or_empty(rec.get("Parent cpu_op"))
+        nn_module = _leaf_module(rec.get("Parent nn.Module"))
+        input_dims = _jsonable(rec.get("Input dims"))
+        if input_dims is None:
+            input_dims = []
+        kernel_file = _str_or_empty(rec.get("kernel_file"))
+        if not (cpu_op or nn_module or input_dims):
+            continue
+        entry = {"cpu_op": cpu_op, "nn_module": nn_module, "input_dims": input_dims}
+        if kernel_file:
+            entry["kernel_file"] = kernel_file
+        provenance[str(int(uid))] = entry
+
+    if provenance:
+        out_path = os.path.join(output_csvs_dir, "kernel_provenance.json")
+        try:
+            with open(out_path, "w") as fh:
+                json.dump(provenance, fh)
+        except OSError:
+            return
+
+
 def generate_perf_report_pytorch(
     profile_json_path: str,
     augmented_tree: TraceToTree = None,
@@ -471,6 +544,10 @@ def generate_perf_report_pytorch(
     # set, the internal TraceDiff is skipped and this CSV is used as-is to
     # enrich the report. Mutually exclusive with comparison_json_path.
     precomputed_diff_stats: Optional[str] = None,
+    # {gpu_op_uid: semantic_category} map (e.g. semantic_category_trace1.json from
+    # the semantic comparison path); adds an additive ops_summary_by_semantic_category
+    # sheet joined per GPU kernel by UID. None -> report unchanged.
+    semantic_category_json: Optional[str] = None,
     comparison_augmented_tree: Optional[TraceToTree] = None,
     extension_file: Optional[str] = None,
     gpu_arch_json_path: Optional[str] = None,
@@ -1056,6 +1133,18 @@ def generate_perf_report_pytorch(
             df_kernel_summary.reset_index(drop=True, inplace=True)
             dict_name2df["kernel_summary"] = df_kernel_summary
 
+    # Optional position-aware semantic categories, joined per GPU kernel by UID
+    # (see --semantic-category-json). Additive: absent map -> no sheet.
+    semantic_category_map = _load_semantic_category_map(semantic_category_json)
+    if semantic_category_map:
+        try:
+            df_kernels_sc = perf_analyzer.get_df_kernels(launcher_detail=True)
+        except Exception:
+            df_kernels_sc = pd.DataFrame()
+        df_sc = _build_semantic_category_summary(df_kernels_sc, semantic_category_map)
+        if not df_sc.empty:
+            dict_name2df["ops_summary_by_semantic_category"] = df_sc
+
     if short_kernel_study:
         dict_name2df["short_kernel_histogram"] = df_hist
         dict_name2df["short_kernels_summary"] = df_short_kernels
@@ -1095,6 +1184,9 @@ def generate_perf_report_pytorch(
     write_report_outputs(
         dict_name2df, xlsx_path=output_xlsx_path, csvs_dir=output_csvs_dir
     )
+
+    if output_csvs_dir:
+        _emit_kernel_provenance(perf_analyzer, output_csvs_dir)
 
     return dict_name2df
 
@@ -1225,6 +1317,18 @@ def main():
     )
 
     parser.add_argument(
+        "--semantic_category_json",
+        type=str,
+        default=None,
+        help=(
+            "Path to a {gpu_op_uid: semantic_category} JSON map (e.g. "
+            "semantic_category_trace1.json from the semantic comparison path). "
+            "When set, adds an ops_summary_by_semantic_category sheet joined per "
+            "GPU kernel by UID (position-aware categories)."
+        ),
+    )
+
+    parser.add_argument(
         "--extension_file",
         type=str,
         default=None,
@@ -1331,6 +1435,7 @@ def main():
         topk_roofline_ops=args.topk_roofline_ops,
         comparison_json_path=args.comparison_json_path,
         precomputed_diff_stats=args.precomputed_diff_stats,
+        semantic_category_json=args.semantic_category_json,
         comparison_augmented_tree=comparison_graph_tree,
         extension_file=args.extension_file,
         gpu_arch_json_path=args.gpu_arch_json_path,

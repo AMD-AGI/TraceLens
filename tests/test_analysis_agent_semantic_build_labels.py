@@ -187,3 +187,54 @@ def test_build_labels_no_body_period_zero():
     # No tree context and no raw uid -> gpu_op_uid is None.
     assert kernels[0]["gpu_op_uid"] is None
     assert kernels[0]["nn_module"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# build_labels provenance join
+# --------------------------------------------------------------------------- #
+def test_build_labels_joins_provenance():
+    extracted = _extracted(2)
+    classified = _classified(["GEMM", "Normalization"])
+    pattern = {
+        "preamble_indices": [],
+        "epilogue_indices": [],
+        "secondary_stream_indices": [],
+    }
+    provenance = {
+        "raw0": {
+            "cpu_op": "aten::mm",
+            "nn_module": "LlamaMLP",
+            "input_dims": [[4, 4]],
+            "kernel_file": "/x/y.py",
+        },
+        # raw1 intentionally absent -> stays empty
+    }
+    result = build_semantic_labels.build_labels(
+        extracted, classified, pattern, provenance=provenance
+    )
+    k = result["labeled_kernels"]
+    assert k[0]["cpu_op"] == "aten::mm"
+    assert k[0]["nn_module"] == "LlamaMLP"
+    assert k[0]["input_dims"] == [[4, 4]]
+    assert k[0]["kernel_file"] == "/x/y.py"
+    # kernel absent from provenance -> fallback empties, no kernel_file key
+    assert k[1]["cpu_op"] == ""
+    assert k[1]["nn_module"] == ""
+    assert k[1]["input_dims"] == []
+    assert "kernel_file" not in k[1]
+
+
+def test_build_labels_no_provenance_leaves_fields_empty():
+    extracted = _extracted(2)
+    classified = _classified(["GEMM", "Normalization"])
+    pattern = {
+        "preamble_indices": [],
+        "epilogue_indices": [],
+        "secondary_stream_indices": [],
+    }
+    result = build_semantic_labels.build_labels(extracted, classified, pattern)
+    for entry in result["labeled_kernels"]:
+        assert entry["cpu_op"] == ""
+        assert entry["nn_module"] == ""
+        assert entry["input_dims"] == []
+        assert "kernel_file" not in entry

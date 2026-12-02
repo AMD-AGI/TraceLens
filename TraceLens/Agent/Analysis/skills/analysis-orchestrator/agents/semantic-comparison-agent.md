@@ -84,7 +84,14 @@ DIR_B=<output_dir>/work/<name_b>
 <prefix> mkdir -p $DIR_A $DIR_B
 
 run_breakdown() {
-    local TRACE=$1 DIR=$2
+    local TRACE=$1 DIR=$2 PROV=$3
+
+    # Optional host-side enrichment: the per-trace perf report emits
+    # kernel_provenance.json (gpu_op_uid -> cpu_op/nn_module/input_dims),
+    # which build_semantic_labels joins below. build_semantic_labels no-ops
+    # gracefully if the file is absent, so no existence check is needed.
+    local PROV_ARG=""
+    [ -n "$PROV" ] && PROV_ARG="--kernel-provenance $PROV"
 
     # Extract (auto-splits vLLM traces into region subdirs)
     <prefix> python3 $SCRIPTS/extract_trace_data.py $TRACE -o $DIR/
@@ -101,6 +108,7 @@ run_breakdown() {
         for REGION in $DIR/*/; do
             <prefix> python3 $SCRIPTS/build_semantic_labels.py \
                 $REGION/extracted.json $REGION/classified.json $REGION/pattern.json \
+                $PROV_ARG \
                 -o $REGION/semantic_labels.json
         done
     else
@@ -109,12 +117,13 @@ run_breakdown() {
         wait
         <prefix> python3 $SCRIPTS/build_semantic_labels.py \
             $DIR/extracted.json $DIR/classified.json $DIR/pattern.json \
+            $PROV_ARG \
             -o $DIR/semantic_labels.json
     fi
 }
 
-run_breakdown <trace_a_path> $DIR_A &
-run_breakdown <trace_b_path> $DIR_B &
+run_breakdown <trace_a_path> $DIR_A <output_dir>/perf_report_trace1_csvs/kernel_provenance.json &
+run_breakdown <trace_b_path> $DIR_B <output_dir>/perf_report_trace2_csvs/kernel_provenance.json &
 wait
 ```
 

@@ -102,6 +102,8 @@ def _symbol_evidence(kernels, indices, top_kernels):
     by_name_cnt = defaultdict(int)
     cats = set()
     sample_dims = ""
+    sample_cpu_op = ""
+    sample_nn_module = ""
     for ki in indices:
         k = kernels[ki]
         nm = k.get("name", "")
@@ -112,12 +114,16 @@ def _symbol_evidence(kernels, indices, top_kernels):
             cats.add(pc)
         if not sample_dims:
             sample_dims = _dims_repr(k.get("input_dims"))
+        if not sample_cpu_op:
+            sample_cpu_op = k.get("cpu_op", "") or ""
+        if not sample_nn_module:
+            sample_nn_module = k.get("nn_module", "") or ""
     ranked = sorted(by_name_dur.items(), key=lambda x: -x[1])[:top_kernels]
     top = [
         {"kernel_name": n, "total_us": round(d, 3), "kernel_count": by_name_cnt[n]}
         for n, d in ranked
     ]
-    return sorted(cats), sample_dims, top
+    return sorted(cats), sample_dims, sample_cpu_op, sample_nn_module, top
 
 
 def _collect_contexts(
@@ -141,19 +147,26 @@ def _collect_contexts(
                 continue
             seen.add(key)
             indices = run_to_k.get(j, [])
-            cats, dims, top = _symbol_evidence(kernels, indices, top_kernels)
-            contexts.append(
-                OrderedDict(
-                    id=f"{name}:{ctr}",
-                    first_pass_block=sym,
-                    left_window=list(left),
-                    right_window=list(right),
-                    kernels_in_run=len(indices),
-                    perf_categories=cats,
-                    sample_input_dims=dims,
-                    top_kernel_names_by_dur=top,
-                )
+            cats, dims, cpu_op, nn_module, top = _symbol_evidence(
+                kernels, indices, top_kernels
             )
+            ctx = OrderedDict(
+                id=f"{name}:{ctr}",
+                first_pass_block=sym,
+                left_window=list(left),
+                right_window=list(right),
+                kernels_in_run=len(indices),
+                perf_categories=cats,
+                sample_input_dims=dims,
+                sample_cpu_op=cpu_op,
+                sample_nn_module=nn_module,
+                top_kernel_names_by_dur=top,
+            )
+            if not cpu_op:
+                del ctx["sample_cpu_op"]
+            if not nn_module:
+                del ctx["sample_nn_module"]
+            contexts.append(ctx)
             ctr += 1
         out[sym] = {"contexts": contexts, "context_count": len(contexts)}
     return out

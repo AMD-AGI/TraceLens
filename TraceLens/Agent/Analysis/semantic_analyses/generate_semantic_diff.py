@@ -117,6 +117,32 @@ def build_diff_stats(labeled_a, labeled_b):
 
 
 # ---------------------------------------------------------------------------
+# gpu_op_uid -> semantic category map
+# ---------------------------------------------------------------------------
+
+
+def build_semantic_category_map(labeled):
+    """Map each kernel's ``gpu_op_uid`` to its ``semantic_block``.
+
+    This is the position-aware semantic category (the same value used for the
+    ``lowest_common_ancestor_name`` column), keyed by ``gpu_op_uid`` so that a
+    perf report built from the same trace can join it per GPU kernel by UID --
+    the same key scheme used by ``kernel_provenance.json``. A name-keyed map
+    cannot represent this, because one kernel name maps to different blocks by
+    position. Kernels without a joinable integer uid are skipped.
+    """
+    out = {}
+    for k in labeled:
+        uid = k.get("gpu_op_uid")
+        try:
+            key = str(int(uid))
+        except (TypeError, ValueError):
+            continue
+        out[key] = k["semantic_block"]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # diff_stats_unique_args_summary.csv generation
 # ---------------------------------------------------------------------------
 
@@ -414,6 +440,16 @@ def main():  # pragma: no cover
         merged_tree_text,
     )
 
+    # Per-trace gpu_op_uid -> semantic category maps, for joining the semantic
+    # category into a perf report built from the same trace (see
+    # generate_perf_report_pytorch --semantic-category-json).
+    cat_map_a = build_semantic_category_map(labeled_a)
+    cat_map_b = build_semantic_category_map(labeled_b)
+    with open(os.path.join(args.output, "semantic_category_trace1.json"), "w") as f:
+        json.dump(cat_map_a, f)
+    with open(os.path.join(args.output, "semantic_category_trace2.json"), "w") as f:
+        json.dump(cat_map_b, f)
+
     blocks_a = set(k["semantic_block"] for k in labeled_a)
     blocks_b = set(k["semantic_block"] for k in labeled_b)
     matched = blocks_a & blocks_b
@@ -438,6 +474,11 @@ def main():  # pragma: no cover
         file=sys.stderr,
     )
     print(f"  merged_tree_output.txt", file=sys.stderr)
+    print(
+        f"  semantic_category_trace1.json ({len(cat_map_a)} kernels), "
+        f"semantic_category_trace2.json ({len(cat_map_b)} kernels)",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

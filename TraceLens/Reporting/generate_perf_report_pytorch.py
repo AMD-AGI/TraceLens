@@ -7,6 +7,7 @@
 import argparse
 import ast
 import importlib.util
+import json
 import os
 import re
 import warnings
@@ -445,6 +446,63 @@ def _idle_analysis_sheets(
     return idle_dfs
 
 
+def _load_semantic_category_map(path):
+    """Load a ``{str(gpu_op_uid): semantic_category}`` map.
+
+    Returns ``None`` when no path is given or the file is absent, so the report
+    behaves exactly as before (no extra sheet).
+    """
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def _build_semantic_category_summary(df_kernels, semantic_category_map):
+    """By-semantic-category rollup of GPU-kernel time, joined per kernel by UID.
+
+    Each GPU kernel is attributed to ``semantic_category_map[str(UID)]`` when
+    present, otherwise its existing name-based ``Parent op category`` (and
+    ``other`` as a last resort). This is the position-aware equivalent of the
+    name-keyed ``ops_summary_by_category`` sheet. Returns an empty frame when the
+    kernels frame lacks the needed columns.
+    """
+    dur_col = "Kernel duration (µs)"
+    if (
+        df_kernels is None
+        or df_kernels.empty
+        or "UID" not in df_kernels.columns
+        or dur_col not in df_kernels.columns
+    ):
+        return pd.DataFrame()
+
+    keep = [c for c in ("UID", dur_col, "Parent op category") if c in df_kernels.columns]
+    df = df_kernels[keep].copy()
+
+    uid_key = df["UID"].map(lambda u: str(int(u)) if pd.notna(u) else None)
+    cat = uid_key.map(semantic_category_map)
+    if "Parent op category" in df.columns:
+        cat = cat.fillna(df["Parent op category"])
+    df["semantic category"] = cat.fillna("other")
+
+    df_agg = df.groupby("semantic category", dropna=False)[dur_col].agg(["sum", "count"])
+    df_agg.columns = ["total_direct_kernel_time_ms", "Count"]
+    df_agg["total_direct_kernel_time_ms"] = df_agg["total_direct_kernel_time_ms"] / 1000
+    df_agg.reset_index(inplace=True)
+    df_agg.sort_values(
+        by="total_direct_kernel_time_ms", ascending=False, inplace=True, ignore_index=True
+    )
+    total_ms = df_agg["total_direct_kernel_time_ms"].sum()
+    df_agg["Percentage (%)"] = (
+        (df_agg["total_direct_kernel_time_ms"] / total_ms * 100) if total_ms else 0.0
+    )
+    df_agg["Cumulative Percentage (%)"] = df_agg["Percentage (%)"].cumsum()
+    return df_agg
+
+
 def generate_perf_report_pytorch(
     profile_json_path: str,
     output_xlsx_path: Optional[str] = None,
@@ -474,6 +532,10 @@ def generate_perf_report_pytorch(
     # set, the internal TraceDiff is skipped and this CSV is used as-is to
     # enrich the report. Mutually exclusive with comparison_json_path.
     precomputed_diff_stats: Optional[str] = None,
+    # {gpu_op_uid: semantic_category} map (e.g. semantic_category_trace1.json from
+    # the semantic comparison path); adds an additive ops_summary_by_semantic_category
+    # sheet joined per GPU kernel by UID. None -> report unchanged.
+    semantic_category_json: Optional[str] = None,
     extension_file: Optional[str] = None,
     gpu_arch_json_path: Optional[str] = None,
     gpu_arch_platform: Optional[str] = None,
@@ -1058,6 +1120,18 @@ def generate_perf_report_pytorch(
             df_kernel_summary.reset_index(drop=True, inplace=True)
             dict_name2df["kernel_summary"] = df_kernel_summary
 
+    # Optional position-aware semantic categories, joined per GPU kernel by UID
+    # (see --semantic-category-json). Additive: absent map -> no sheet.
+    semantic_category_map = _load_semantic_category_map(semantic_category_json)
+    if semantic_category_map:
+        try:
+            df_kernels_sc = perf_analyzer.get_df_kernels(launcher_detail=True)
+        except Exception:
+            df_kernels_sc = pd.DataFrame()
+        df_sc = _build_semantic_category_summary(df_kernels_sc, semantic_category_map)
+        if not df_sc.empty:
+            dict_name2df["ops_summary_by_semantic_category"] = df_sc
+
     if short_kernel_study:
         dict_name2df["short_kernel_histogram"] = df_hist
         dict_name2df["short_kernels_summary"] = df_short_kernels
@@ -1260,6 +1334,18 @@ def main():
     )
 
     parser.add_argument(
+        "--semantic_category_json",
+        type=str,
+        default=None,
+        help=(
+            "Path to a {gpu_op_uid: semantic_category} JSON map (e.g. "
+            "semantic_category_trace1.json from the semantic comparison path). "
+            "When set, adds an ops_summary_by_semantic_category sheet joined per "
+            "GPU kernel by UID (position-aware categories)."
+        ),
+    )
+
+    parser.add_argument(
         "--extension_file",
         type=str,
         default=None,
@@ -1352,6 +1438,7 @@ def main():
         topk_roofline_ops=args.topk_roofline_ops,
         comparison_json_path=args.comparison_json_path,
         precomputed_diff_stats=args.precomputed_diff_stats,
+        semantic_category_json=args.semantic_category_json,
         extension_file=args.extension_file,
         gpu_arch_json_path=args.gpu_arch_json_path,
         gpu_arch_platform=args.gpu_arch_platform,

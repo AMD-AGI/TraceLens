@@ -11,6 +11,10 @@ perf report wrapper.
     python3 -m TraceLens.Agent.Analysis.utils.config_utils check --config run.yaml
     python3 -m TraceLens.Agent.Analysis.utils.config_utils set-diff-stats \\
         --config <output_dir>/cache/run_config.yaml --path <output_dir>/semantic/tracediff_output/diff_stats.csv
+    python3 -m TraceLens.Agent.Analysis.utils.config_utils set-semantic-category \\
+        --config <output_dir>/cache/run_config.yaml \\
+        --path1 <output_dir>/semantic/tracediff_output/semantic_category_trace1.json \\
+        --path2 <output_dir>/semantic/tracediff_output/semantic_category_trace2.json
 
 Every front end (interactive answers, a user YAML, Hyperloom) produces a dict in
 the wrapper's schema. ``check_config`` rejects a wrong shape for the scope,
@@ -243,6 +247,52 @@ def add_diff_stats(config: dict, path: str) -> tuple[dict, tuple[str, str]]:
     return updated, ("set", f"jobs[0].precomputed_diff_stats: {path}   (was {old})")
 
 
+def add_semantic_category(
+    config: dict, path1: str, path2: str
+) -> tuple[dict, list[tuple[str, str]]]:
+    """Return ``config`` with job 1 and job 2 reading ``path1`` and ``path2`` as
+    their semantic category maps, and the changes. An existing map path on a job
+    is replaced. Semantic scope keeps two independent full-report jobs, so each
+    gets its own map; a job that does not exist is skipped. Raises
+    ``ConfigError`` unless ``config`` is semantic-shaped, each path is absolute
+    and the wrapper accepts the result."""
+    updated = copy.deepcopy(config)
+    jobs = updated["jobs"]
+    paths = [path1, path2]
+    old = [job.pop("semantic_category_json", None) for job in jobs]
+    # precomputed_diff_stats is a legitimate augmentation field that the
+    # semantic shape check rejects; set it aside so validation and the
+    # planned result are independent of whether set-diff-stats ran first.
+    diff_stats = [job.pop("precomputed_diff_stats", None) for job in jobs]
+    errors = _shape_errors(SCOPE_SEMANTIC, updated)
+    for index in range(min(len(jobs), len(paths))):
+        if not os.path.isabs(paths[index]):
+            errors.append(f"path must be an absolute path: {paths[index]}")
+    if errors:
+        raise ConfigError("\n".join(errors))
+    for index, value in enumerate(diff_stats):
+        if value is not None:
+            jobs[index]["precomputed_diff_stats"] = value
+    changes = []
+    for index in range(min(len(jobs), len(paths))):
+        path = paths[index]
+        jobs[index]["semantic_category_json"] = path
+        if old[index] in (None, path):
+            changes.append(
+                ("added", f"jobs[{index}].semantic_category_json: {path}")
+            )
+        else:
+            changes.append(
+                (
+                    "set",
+                    f"jobs[{index}].semantic_category_json: {path}   "
+                    f"(was {old[index]})",
+                )
+            )
+    plan_reports(updated)
+    return updated, changes
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
         description="Complete and check the analysis agent's run config."
@@ -279,11 +329,24 @@ def main(argv=None) -> None:
     stats.add_argument("--config", required=True)
     stats.add_argument("--path", required=True)
 
+    category = commands.add_parser(
+        "set-semantic-category",
+        help="Point jobs 1 and 2 at their semantic category map JSONs.",
+    )
+    category.add_argument("--config", required=True)
+    category.add_argument("--path1", required=True)
+    category.add_argument("--path2", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "set-diff-stats":
             config, change = add_diff_stats(load_run_config(args.config), args.path)
             path, rows = args.config, [change]
+        elif args.command == "set-semantic-category":
+            config, rows = add_semantic_category(
+                load_run_config(args.config), args.path1, args.path2
+            )
+            path = args.config
         else:
             if args.command == "build":
                 config = {

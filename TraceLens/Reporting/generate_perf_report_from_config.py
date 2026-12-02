@@ -69,6 +69,7 @@ _JOB_KEYS = frozenset(
         "capture_folder",
         "compare_to",
         "precomputed_diff_stats",
+        "semantic_category_json",
     }
 )
 _COMPARE_KEYS = frozenset({"trace_path", "capture_folder"})
@@ -92,6 +93,7 @@ _WRAPPER_KWARGS = frozenset(
         "comparison_json_path",
         "comparison_augmented_tree",
         "precomputed_diff_stats",
+        "semantic_category_json",
     }
 )
 _NAME_CHARS = frozenset(
@@ -119,6 +121,7 @@ class PlannedJob:
     compare_trace_path: Optional[str]
     compare_capture_folder: Optional[str]
     precomputed_diff_stats: Optional[str]
+    semantic_category_json: Optional[str]
     output_xlsx_path: str
     output_csvs_dir: str
     kwargs: Dict[str, Any] = field(default_factory=dict)
@@ -249,6 +252,8 @@ def run_config(
             )
         if plan.precomputed_diff_stats is not None:
             call["precomputed_diff_stats"] = plan.precomputed_diff_stats
+        if plan.semantic_category_json is not None:
+            call["semantic_category_json"] = plan.semantic_category_json
         results.append(selected[plan.analysis_mode](**call))
     if policy is not None:
         aggregate_perf_report_csvs(
@@ -301,6 +306,8 @@ def _resolved_from_plans(plans: List[PlannedJob], policy: Optional[str]) -> dict
                 job["compare_to"]["capture_folder"] = plan.compare_capture_folder
         if plan.precomputed_diff_stats is not None:
             job["precomputed_diff_stats"] = plan.precomputed_diff_stats
+        if plan.semantic_category_json is not None:
+            job["semantic_category_json"] = plan.semantic_category_json
         jobs.append(job)
     resolved = {
         "analysis_mode": mode,
@@ -506,6 +513,12 @@ def _validate_job(
             )
         diff_stats = _existing_file(diff_stats, f"{where}.precomputed_diff_stats")
 
+    semantic_category_json = job.get("semantic_category_json")
+    if semantic_category_json is not None:
+        semantic_category_json = _existing_file(
+            semantic_category_json, f"{where}.semantic_category_json"
+        )
+
     return {
         "name": name,
         "phase": phase,
@@ -517,6 +530,7 @@ def _validate_job(
         "compare_trace_path": compare_trace,
         "compare_capture_folder": compare_capture,
         "precomputed_diff_stats": diff_stats,
+        "semantic_category_json": semantic_category_json,
     }
 
 

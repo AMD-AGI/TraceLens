@@ -255,6 +255,17 @@ Run the full semantic comparison through "Generate TraceDiff Output" so that
 
    It rewrites `<output_dir>/cache/run_config.yaml` and prints one `added` line; show it. If it fails, stop and report.
 
+3. **Record the semantic category maps**: point each trace's job at its map, written alongside the diff stats by the semantic diff subagent:
+
+   ```bash
+   <prefix> python3 -m TraceLens.Agent.Analysis.utils.config_utils set-semantic-category \
+     --config <output_dir>/cache/run_config.yaml \
+     --path1 <output_dir>/semantic/tracediff_output/semantic_category_trace1.json \
+     --path2 <output_dir>/semantic/tracediff_output/semantic_category_trace2.json
+   ```
+
+   It rewrites `<output_dir>/cache/run_config.yaml` and prints one `added` line per job; show them. If it fails, stop and report.
+
 ### Generate Report
 
 One wrapper call runs every report the config describes, in order:

@@ -192,3 +192,37 @@ def test_build_merged_tree_text():
     assert "attn" in text
     assert "Compute" in text
     assert "Others" in text
+
+
+# --------------------------------------------------------------------------- #
+# build_semantic_category_map (gpu_op_uid -> semantic category producer)
+# --------------------------------------------------------------------------- #
+def test_build_semantic_category_map_keys_by_uid():
+    labeled_a, labeled_b = _labeled()
+    cat_a = generate_semantic_diff.build_semantic_category_map(labeled_a)
+    cat_b = generate_semantic_diff.build_semantic_category_map(labeled_b)
+    # Keyed by stringified gpu_op_uid; value is the position-aware semantic_block.
+    assert cat_a == {"100": "QKV", "101": "MLP", "102": "OnlyA"}
+    assert cat_b == {"200": "QKV", "201": "MLP", "202": "OnlyB"}
+
+
+def test_build_semantic_category_map_same_name_different_block():
+    # Same kernel name at different positions -> different category, which a
+    # name-keyed map cannot represent but a uid-keyed one can.
+    labeled = [
+        {"name": "gemm", "gpu_op_uid": 1, "semantic_block": "QKV Projection"},
+        {"name": "gemm", "gpu_op_uid": 2, "semantic_block": "MLP Down"},
+    ]
+    assert generate_semantic_diff.build_semantic_category_map(labeled) == {
+        "1": "QKV Projection",
+        "2": "MLP Down",
+    }
+
+
+def test_build_semantic_category_map_skips_missing_uid():
+    labeled = [
+        {"name": "a", "gpu_op_uid": None, "semantic_block": "X"},
+        {"name": "b", "semantic_block": "Y"},  # no uid key at all
+        {"name": "c", "gpu_op_uid": 7, "semantic_block": "Z"},
+    ]
+    assert generate_semantic_diff.build_semantic_category_map(labeled) == {"7": "Z"}

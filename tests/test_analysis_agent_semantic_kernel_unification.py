@@ -400,3 +400,29 @@ def test_expand_map_unknown_id_raises():
         kernel_unification.expand_unification_map(
             {"pairs": [{"a": "a9", "b": "b0", "label": "x"}]}, ctx
         )
+
+
+def test_aggregate_names_surfaces_provenance():
+    labels = _labels(
+        [
+            {
+                "name": "mm",
+                "dur": 2.0,
+                "perf_category": "GEMM",
+                "cpu_op": "aten::mm",
+                "nn_module": "LlamaMLP",
+                "input_dims": [[4, 4]],
+            }
+        ]
+    )
+    e = kernel_unification.aggregate_names(labels)["mm"]
+    assert e["sample_cpu_op"] == "aten::mm"
+    assert e["sample_nn_module"] == "LlamaMLP"
+    assert e["sample_input_dims"] == "[[4,4]]"
+
+
+def test_aggregate_names_omits_empty_provenance():
+    labels = _labels([{"name": "mm", "dur": 2.0, "perf_category": "GEMM"}])
+    e = kernel_unification.aggregate_names(labels)["mm"]
+    assert "sample_cpu_op" not in e
+    assert "sample_nn_module" not in e
