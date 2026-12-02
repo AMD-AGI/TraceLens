@@ -28,6 +28,7 @@ for a cpu_op that fully owns its kernels (C).
 
 from copy import deepcopy
 
+import pandas as pd
 import pytest
 
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
@@ -387,3 +388,116 @@ def test_perf_model_op_owns_whole_subtree():
     assert not any(
         "(Synthetic Op)" in n for n in rows
     ), f"unexpected synthetic rows: {list(rows)}"
+
+
+# ---------------------------------------------------------------------------
+# Sole-backward exit (Exit 2): a backward op that borrows its forward's perf
+# model owns that model as ONE row unless a descendant cpu_op has its own perf
+# model of the same op family.
+#
+#   FlashAttnFunc (fwd, SDPA perf model)               tid 100 -> k_fwd
+#   autograd::engine::evaluate_function: FlashAttnFuncBackward   tid 200
+#   |__ FlashAttnFuncBackward (no perf model of its own)
+#       |__ runtime -> k_bwd_a                         (own kernel)
+#       |__ <nested cpu_op>   -> runtime -> k_nested
+#       |__ runtime -> k_bwd_b                         (own kernel)
+# ---------------------------------------------------------------------------
+
+_FWD_NAME = "FlashAttnFunc"
+_BWD_NAME = "FlashAttnFuncBackward"
+_WRAPPER_NAME = f"autograd::engine::evaluate_function: {_BWD_NAME}"
+_SDPA_ARGS = {
+    "Input Dims": [[2, 128, 4, 64]] * 3,
+    "Input type": ["c10::BFloat16"] * 3,
+    "Input Strides": [[32768, 256, 64, 1]] * 3,
+    "Concrete Inputs": ["", "", "", "0.0", "", "True"],
+}
+_BWD_TID = 200
+
+
+def _launcher_and_kernel_on(corr, kernel_name, rt_ts, k_ts, tid):
+    events = _launcher_and_kernel(corr, kernel_name, rt_ts, k_ts)
+    events[0]["tid"] = tid
+    return events
+
+
+def _build_sole_bwd_rows(nested_name, nested_args):
+    events = [
+        _ev("F", 1000, 100, "cpu_op", _FWD_NAME, args=_SDPA_ARGS),
+        _ev("W", 2000, 1000, "cpu_op", _WRAPPER_NAME, tid=_BWD_TID),
+        _ev("BW", 2010, 900, "cpu_op", _BWD_NAME, tid=_BWD_TID),
+        _ev("N", 2300, 100, "cpu_op", nested_name, tid=_BWD_TID, args=nested_args),
+    ]
+    events += _launcher_and_kernel(1, "k_fwd", rt_ts=1010, k_ts=1500)
+    events += _launcher_and_kernel_on(2, "k_bwd_a", 2100, 3500, _BWD_TID)
+    events += _launcher_and_kernel_on(3, "k_nested", 2310, 3600, _BWD_TID)
+    events += _launcher_and_kernel_on(4, "k_bwd_b", 2500, 3700, _BWD_TID)
+
+    tree = TraceToTree(deepcopy(events), prune_nongpu_paths=False)
+    tree.build_tree(add_python_func=False)
+    # Link fwd <-> autograd wrapper the way link_all_fwd_bwd_events() does.
+    by_name = {e["name"]: e for e in tree.events}
+    fwd, wrapper = by_name[_FWD_NAME], by_name[_WRAPPER_NAME]
+    fwd["bwd_events"] = [wrapper["UID"]]
+    wrapper["fwd_event"] = fwd["UID"]
+
+    analyzer = TreePerfAnalyzer(tree, add_python_func=False, rebuild_tree=False)
+    df = analyzer.build_df_unified_perf_table(include_perf_metrics=True)
+    return df, analyzer
+
+
+def test_sole_bwd_folds_unrelated_perf_modeled_helper():
+    # The nested helper (aten::copy_) has a perf model, but an elementwise one,
+    # not SDPA: it cannot own the backward work, so the backward is a single
+    # row carrying the borrowed SDPA backward model -- no synthetic op split.
+    copy_args = {
+        "Input Dims": [[2, 128, 4, 64], [2, 128, 4, 64]],
+        "Input type": ["c10::BFloat16"] * 2,
+        "Input Strides": [[32768, 256, 64, 1]] * 2,
+        "Concrete Inputs": ["", "", ""],
+    }
+    df, analyzer = _build_sole_bwd_rows("aten::copy_", copy_args)
+    _assert_every_kernel_accounted_once(df, analyzer)
+    rows = {r["name"]: r for _, r in df.iterrows()}
+
+    assert set(rows) == {_FWD_NAME, _BWD_NAME}, f"unexpected rows: {list(rows)}"
+    bwd = rows[_BWD_NAME]
+    assert bwd["has_perf_model"] is True
+    assert bwd["op category"] == "SDPA_bwd"
+    assert sorted(_kernel_names(bwd)) == ["k_bwd_a", "k_bwd_b", "k_nested"]
+    assert bwd["GFLOPS"] > rows[_FWD_NAME]["GFLOPS"]
+
+
+def test_sole_bwd_recurses_to_same_family_owner():
+    # The nested op has its own SDPA backward perf model: it owns the backward
+    # work (cf. ConvolutionBackward0 -> aten::convolution_backward, #566), so the
+    # wrapper op recurses and its leftover kernels become synthetic ops.
+    # flash_attn::_flash_attn_backward arg order: dout, q, k, v, ...
+    fa_bwd_args = {
+        "Input Dims": [[2, 128, 4, 64]] * 4,
+        "Input type": ["c10::BFloat16"] * 4,
+        "Input Strides": [[32768, 256, 64, 1]] * 4,
+        "Concrete Inputs": [],  # dropout/causal fall back to defaults
+    }
+    df, analyzer = _build_sole_bwd_rows("flash_attn::_flash_attn_backward", fa_bwd_args)
+    _assert_every_kernel_accounted_once(df, analyzer)
+    rows = {r["name"]: r for _, r in df.iterrows()}
+
+    syn_a = f"{_BWD_NAME}->k_bwd_a (Synthetic Op)"
+    syn_b = f"{_BWD_NAME}->k_bwd_b (Synthetic Op)"
+    assert set(rows) == {
+        _FWD_NAME,
+        "flash_attn::_flash_attn_backward",
+        syn_a,
+        syn_b,
+    }, f"unexpected rows: {list(rows)}"
+    assert _kernel_names(rows["flash_attn::_flash_attn_backward"]) == ["k_nested"]
+
+    # Synthetic ops must NOT inherit the backward link: each one reports only its
+    # own kernel, with no borrowed perf model or FLOPs.
+    for syn in (syn_a, syn_b):
+        row = rows[syn]
+        assert row["has_perf_model"] is False
+        assert len(_kernel_names(row)) == 1
+        assert pd.isna(row.get("GFLOPS"))
+        assert row["Kernel Time (µs)"] == pytest.approx(30)
