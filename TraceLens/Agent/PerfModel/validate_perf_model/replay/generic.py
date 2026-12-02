@@ -250,6 +250,24 @@ def _call_biased_grouped_topk(t, c):
     )
 
 
+def _call_aiter_topk_softmax(t, c):
+    from aiter.ops.moe_op import _topk_softmax
+
+    # (topk_weights, topk_indices, token_expert_indices, gating_output,
+    #  softmax_workspace, need_renorm, num_shared_experts, scoring_func)
+    num_shared = c.get(6, 0)
+    return _topk_softmax(
+        t[0],
+        t[1],
+        t[2],
+        t[3],
+        t[4],
+        c.get(5, True),
+        num_shared,
+        c.get(7, "sigmoid" if num_shared else ""),
+    )
+
+
 def _call_moe_sorting_fwd(t, c):
     from aiter.ops.moe_sorting import moe_sorting_fwd
 
@@ -397,6 +415,11 @@ OP_CALL_SPEC = {
     "biased_grouped_topk_hip": {
         "call": _call_biased_grouped_topk,
         "output_indices": [2, 3],
+        "skip_indices": [],
+    },
+    "aiter_topk_softmax": {
+        "call": _call_aiter_topk_softmax,
+        "output_indices": [0, 1, 2],
         "skip_indices": [],
     },
     "moe_sorting_fwd": {
