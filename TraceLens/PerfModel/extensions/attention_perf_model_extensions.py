@@ -12,12 +12,14 @@ from TraceLens.PerfModel import perf_model
 from TraceLens.PerfModel.trace_constants import (
     HeadDim,
     IndexTopK,
+    KVCacheDtype,
     KvLoraRank,
     LinearNumKeyHeads,
     LinearNumValueHeads,
     NumAttentionHeads,
     QkRopeHeadDim,
     SlidingWindow,
+    TensorParallel,
     TraceConstants,
 )
 from TraceLens.PerfModel.utils import (
@@ -339,7 +341,9 @@ class _V4PagedDecodeBase(InferenceAttention):
     """Base perf model for the DeepSeek-V4 sparse paged-decode pseudo ops.
 
     Decode-only kernel: context aggregates (``c_*``) are zeroed so only the
-    generation (``g_*``) terms remain, and KV cache is modeled as bf16. Per-mode KV span (``sliding_window``) is set by ``MODE``:
+    generation (``g_*``) terms remain. The KV cache dtype is the run's
+    ``--kv-cache-dtype`` (``KVCacheDtype`` from the benchmark config), bf16 when
+    unset or ``auto``. Per-mode KV span (``sliding_window``) is set by ``MODE``:
     ``swa`` = window, ``csa`` = window + min(ctx / CSA stride, index_topk)
     compressed slots, ``hca`` = window + hierarchical-compressed history.
 
@@ -347,11 +351,19 @@ class _V4PagedDecodeBase(InferenceAttention):
     ``v4_index_topk`` event args when stamped, else the model config
     (``SlidingWindow``, ``IndexTopK``). The head count and head dim the
     injector could not read from the kernel name come from the model config
-    (``NumAttentionHeads``, ``HeadDim``). Without them the op is no-perf.
+    (``NumAttentionHeads``, ``HeadDim``); the per-rank head count divides the
+    heads by ``TensorParallel`` from the benchmark config. Without them the op
+    is no-perf.
     """
 
     MODE = "swa"
-    TRACE_CONSTANTS = (NumAttentionHeads, HeadDim, SlidingWindow, IndexTopK)
+    TRACE_CONSTANTS = (
+        NumAttentionHeads,
+        TensorParallel,
+        HeadDim,
+        SlidingWindow,
+        IndexTopK,
+    )
 
     CSA_COMPRESS_STRIDE = 4
     HCA_COMPRESS_STRIDE = 128
@@ -368,9 +380,8 @@ class _V4PagedDecodeBase(InferenceAttention):
             constants = self.trace_constants
             H_Q = args.get("v4_H_Q")
             if not H_Q:
-                n_heads = constants.get(NumAttentionHeads)
-                tp = args.get("v4_tp") or 1
-                H_Q = max(1, n_heads // int(tp))
+                # Per-rank query heads: the model's head count split over TP ranks.
+                H_Q = constants.get(NumAttentionHeads) // constants.get(TensorParallel)
             d_h = args.get("v4_d_h") or constants.get(HeadDim)
             H_Q = int(H_Q)
             d_h = int(d_h)
@@ -382,6 +393,10 @@ class _V4PagedDecodeBase(InferenceAttention):
 
             window = args.get("v4_window") or constants.get(SlidingWindow)
             index_topk = args.get("v4_index_topk") or constants.get(IndexTopK)
+            kv_cache_dtype = constants.get(KVCacheDtype)
+            if kv_cache_dtype in (None, "auto"):
+                # The engine default: the KV cache in the model's bf16 activation dtype.
+                kv_cache_dtype = "c10::bfloat16"
             if window is None or (self.MODE == "csa" and index_topk is None):
                 raise ValueError(
                     "sliding_window / index_topk missing from event and model config"
@@ -405,7 +420,7 @@ class _V4PagedDecodeBase(InferenceAttention):
                 "flash_impl": True,
                 **stats,
                 "dtype_Q": "c10::bfloat16",
-                "dtype_KV": "c10::bfloat16",  # V4 KV cache modeled as bf16
+                "dtype_KV": kv_cache_dtype,
                 "sliding_window": sliding_window,
             }
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):

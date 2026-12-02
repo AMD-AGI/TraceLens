@@ -482,6 +482,8 @@ def generate_perf_report_pytorch(
     inductor_cache_dir: Optional[str] = None,
     # Hugging Face model id, checkpoint directory or config.json for model constants
     model: Optional[str] = None,
+    # Magpie / InferenceX config.yaml of the run, for runtime (and model) constants
+    benchmark_config: Optional[str] = None,
     group_by_num_kernels: bool = False,
     enable_origami_gemm: bool = False,
     enable_origami_sdpa_tile: bool = False,
@@ -509,7 +511,7 @@ def generate_perf_report_pytorch(
         enable_origami_gemm=enable_origami_gemm,
         inductor_cache_dir=inductor_cache_dir,
         enable_origami_sdpa_tile=enable_origami_sdpa_tile,
-        trace_constants=TraceConstants.from_model(model) if model else None,
+        trace_constants=TraceConstants.load(model, benchmark_config),
     )
 
     ## Apply annotation for vLLM eager and replay phase
@@ -1310,6 +1312,14 @@ def main():
         "model. Used to populate model architecture constants in performance models.",
     )
     parser.add_argument(
+        "--benchmark_config",
+        type=str,
+        default=None,
+        help="Magpie / InferenceX config.yaml of the run. Used to populate runtime "
+        "constants (tensor and expert parallel size, KV cache dtype) and, without "
+        "--model, model architecture constants from the model it names.",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1376,6 +1386,7 @@ def main():
         detect_recompute=args.detect_recompute,
         inductor_cache_dir=args.inductor_cache_dir,
         model=args.model,
+        benchmark_config=args.benchmark_config,
         include_call_stack=args.include_call_stack,
         enable_idle_analysis=args.enable_idle_analysis,
         enable_augmented_trace=args.enable_augmented_trace,

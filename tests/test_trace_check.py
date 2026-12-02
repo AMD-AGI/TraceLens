@@ -9,6 +9,7 @@ import warnings
 import pytest
 
 from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.TraceUtils.utils.trace_check import Status
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
@@ -1024,8 +1025,7 @@ class TestTraceConstantsAvailable:
 
     def test_warns_without_model(self):
         tree = self._tree(
-            "pseudo_v4_paged_decode_csa",
-            "pseudo_v4_paged_decode_csa",
+            "fused_k_norm_rope_q_flashmla",
             "fused_k_norm_rope_q_flashmla",
             "aten::mm",
         )
@@ -1035,15 +1035,7 @@ class TestTraceConstantsAvailable:
             "Performance models need model constants. Pass --model with the "
             "model's HF id, checkpoint directory, or config.json"
         )
-        missing = {
-            "fused_k_norm_rope_q_flashmla": ["head_dim", "qk_rope_head_dim"],
-            "pseudo_v4_paged_decode_csa": [
-                "num_attention_heads",
-                "head_dim",
-                "sliding_window",
-                "index_topk",
-            ],
-        }
+        missing = {"fused_k_norm_rope_q_flashmla": ["head_dim", "qk_rope_head_dim"]}
         assert finding.metrics["missing_by_op"] == missing
         report = trace_check.TraceCheckReport(
             findings=[finding], ran_checks=[finding.check_name]
@@ -1064,6 +1056,47 @@ class TestTraceConstantsAvailable:
         assert str(warning.message) == f"[trace_check] {finding.message}"
         assert "Affected" not in str(warning.message)
 
+    def test_warns_for_model_and_runtime_constants(self):
+        tree = self._tree("pseudo_v4_paged_decode_csa", "fused_k_norm_rope_q_flashmla")
+        (finding,) = self._findings(tree)
+        assert finding.message == (
+            "Performance models need model constants. Pass --model with the "
+            "model's HF id, checkpoint directory, or config.json. "
+            "Performance models need runtime constants. Pass --benchmark_config "
+            "with the run's Magpie/InferenceX config.yaml."
+        )
+        assert finding.metrics["missing_by_op"]["pseudo_v4_paged_decode_csa"] == [
+            "num_attention_heads",
+            "tp",
+            "head_dim",
+            "sliding_window",
+            "index_topk",
+        ]
+        assert "model and runtime constants" in finding.details
+
+    def test_runtime_only_warning_names_the_benchmark_config(self):
+        model_config = {
+            "head_dim": 512,
+            "num_attention_heads": 64,
+            "sliding_window": 128,
+            "index_topk": 512,
+        }
+        tree = self._tree("pseudo_v4_paged_decode_csa")
+        (finding,) = self._findings(tree, TraceConstants(model_config, "config.json"))
+        assert finding.message == (
+            "Performance models need runtime constants. Pass --benchmark_config "
+            "with the run's Magpie/InferenceX config.yaml"
+        )
+        run = BenchmarkConfig("envs: {EP_SIZE: 1}")
+        constants = TraceConstants(model_config, "config.json", run, "bench.yaml")
+        (finding,) = self._findings(tree, constants)
+        assert finding.message == (
+            "Performance models need runtime constants missing from bench.yaml."
+        )
+        assert finding.metrics["missing_by_op"] == {
+            "pseudo_v4_paged_decode_csa": ["tp"]
+        }
+
     def test_no_warning_when_model_config_has_constants(self):
         constants = TraceConstants(
             {
@@ -1074,6 +1107,8 @@ class TestTraceConstantsAvailable:
                 "index_topk": 512,
             },
             "config.json",
+            BenchmarkConfig("envs: {TP: 1}"),
+            "bench.yaml",
         )
         tree = self._tree("pseudo_v4_paged_decode_csa", "fused_k_norm_rope_q_flashmla")
         assert self._findings(tree, constants) == []

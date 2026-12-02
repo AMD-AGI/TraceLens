@@ -74,7 +74,6 @@ from TraceLens.Trace2Tree.extensions.moe_flydsl_pseudo_ops import (
 from TraceLens.Trace2Tree.extensions.v4_paged_decode_pseudo_ops import (
     _detect_v4_mode,
     _parse_geometry,
-    _safe_int,
     create_pseudo_ops_v4_paged_decode,
 )
 from TraceLens.Trace2Tree import trace_to_tree as ttt
@@ -512,8 +511,6 @@ class TestExtensionHelpers:
         assert _detect_v4_mode(["fused_compress_attn_kernel"]) == "csa"
         assert _detect_v4_mode(["qk_norm_rope_H8_D128_RD64"]) == "swa"
         assert _parse_geometry(["qk_norm_rope_H8_D128_RD64"]) == (8, 128)
-        assert _safe_int("4", default=1) == 4
-        assert _safe_int(None, default=1) == 1
 
 
 class TestTraceCaptureMergeExperimental:
@@ -1302,8 +1299,7 @@ class TestPseudoOpsExtensionsExtended:
         ]
         assert len(pseudo_ops) == 2
 
-    def test_apply_v4_paged_decode_extension(self, monkeypatch):
-        monkeypatch.setenv("TL_TP", "4")
+    def test_apply_v4_paged_decode_extension(self):
         events = [
             _mk_event(
                 "cpu_op",
