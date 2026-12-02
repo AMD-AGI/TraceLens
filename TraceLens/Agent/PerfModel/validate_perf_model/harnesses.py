@@ -114,6 +114,12 @@ _CSV_ONLY_OPS = (
         "aiter::mxfp4_moe_sort_hip",
     ),
     (
+        "sglang_gemma_fused_add_rmsnorm",
+        "norm",
+        "SGLang Triton fused residual add + Gemma RMSNorm (needs an SGLang runtime)",
+        "sglang_profiler::minimax_m3_rmsnorm_gemma_fused_add_rmsnorm",
+    ),
+    (
         "sgl_kernel_silu_and_mul",
         "activation",
         "SGLang sgl_kernel SiLU-and-mul (needs an SGLang runtime)",

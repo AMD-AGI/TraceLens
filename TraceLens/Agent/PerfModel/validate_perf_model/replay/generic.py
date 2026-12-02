@@ -98,6 +98,14 @@ def _call_sgl_kernel_silu_and_mul(t):
     return sgl_kernel.silu_and_mul(inp, out)
 
 
+def _call_sglang_gemma_fused_add_rmsnorm(t):
+    from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
+        gemma_fused_add_rmsnorm,
+    )
+
+    return gemma_fused_add_rmsnorm(t[0], t[1], t[2], 1e-06)
+
+
 def _call_aiter_gelu_and_mul(t):
     import aiter
 
@@ -437,6 +445,11 @@ OP_CALL_SPEC = {
     "sgl_kernel_silu_and_mul": {
         "call": _call_sgl_kernel_silu_and_mul,
         "output_indices": [0],
+        "skip_indices": [],
+    },
+    "sglang_gemma_fused_add_rmsnorm": {
+        "call": _call_sglang_gemma_fused_add_rmsnorm,
+        "output_indices": [],
         "skip_indices": [],
     },
     "gelu_and_mul": {
