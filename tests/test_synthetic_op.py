@@ -421,27 +421,36 @@ def _launcher_and_kernel_on(corr, kernel_name, rt_ts, k_ts, tid):
     return events
 
 
-def _build_sole_bwd_rows(nested_name, nested_args):
+def _build_sole_bwd_rows(nested_name, nested_args, python_frame=False):
+    """``python_frame`` wraps the nested cpu_op in a python_function frame (as
+    in real traces where kernels are launched from Python), so it is only
+    reachable through a transparent python frame."""
     events = [
         _ev("F", 1000, 100, "cpu_op", _FWD_NAME, args=_SDPA_ARGS),
         _ev("W", 2000, 1000, "cpu_op", _WRAPPER_NAME, tid=_BWD_TID),
         _ev("BW", 2010, 900, "cpu_op", _BWD_NAME, tid=_BWD_TID),
         _ev("N", 2300, 100, "cpu_op", nested_name, tid=_BWD_TID, args=nested_args),
     ]
+    if python_frame:
+        events.append(
+            _ev(
+                "P", 2250, 200, "python_function", "pkg/bwd.py(1): launch", tid=_BWD_TID
+            )
+        )
     events += _launcher_and_kernel(1, "k_fwd", rt_ts=1010, k_ts=1500)
     events += _launcher_and_kernel_on(2, "k_bwd_a", 2100, 3500, _BWD_TID)
     events += _launcher_and_kernel_on(3, "k_nested", 2310, 3600, _BWD_TID)
     events += _launcher_and_kernel_on(4, "k_bwd_b", 2500, 3700, _BWD_TID)
 
     tree = TraceToTree(deepcopy(events), prune_nongpu_paths=False)
-    tree.build_tree(add_python_func=False)
+    tree.build_tree(add_python_func=python_frame)
     # Link fwd <-> autograd wrapper the way link_all_fwd_bwd_events() does.
     by_name = {e["name"]: e for e in tree.events}
     fwd, wrapper = by_name[_FWD_NAME], by_name[_WRAPPER_NAME]
     fwd["bwd_events"] = [wrapper["UID"]]
     wrapper["fwd_event"] = fwd["UID"]
 
-    analyzer = TreePerfAnalyzer(tree, add_python_func=False, rebuild_tree=False)
+    analyzer = TreePerfAnalyzer(tree, add_python_func=python_frame, rebuild_tree=False)
     df = analyzer.build_df_unified_perf_table(include_perf_metrics=True)
     return df, analyzer
 
@@ -468,7 +477,8 @@ def test_sole_bwd_folds_unrelated_perf_modeled_helper():
     assert bwd["GFLOPS"] > rows[_FWD_NAME]["GFLOPS"]
 
 
-def test_sole_bwd_recurses_to_same_family_owner():
+@pytest.mark.parametrize("python_frame", [False, True])
+def test_sole_bwd_recurses_to_same_family_owner(python_frame):
     # The nested op has its own SDPA backward perf model: it owns the backward
     # work (cf. ConvolutionBackward0 -> aten::convolution_backward, #566), so the
     # wrapper op recurses and its leftover kernels become synthetic ops.
@@ -479,7 +489,9 @@ def test_sole_bwd_recurses_to_same_family_owner():
         "Input Strides": [[32768, 256, 64, 1]] * 4,
         "Concrete Inputs": [],  # dropout/causal fall back to defaults
     }
-    df, analyzer = _build_sole_bwd_rows("flash_attn::_flash_attn_backward", fa_bwd_args)
+    df, analyzer = _build_sole_bwd_rows(
+        "flash_attn::_flash_attn_backward", fa_bwd_args, python_frame=python_frame
+    )
     _assert_every_kernel_accounted_once(df, analyzer)
     rows = {r["name"]: r for _, r in df.iterrows()}
 
