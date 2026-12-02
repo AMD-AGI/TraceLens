@@ -11,8 +11,10 @@ from math import prod
 from .kernel_name_parser import gemm_name_parser
 from .op_flops import OP_FLOPS_PER_ELEM, op_flops_per_elem, pow_flops_per_elem
 from .utils import (
+    MXFP4_GROUP_SIZE,
     name2bpe,
     optional_float,
+    optional_tensor_passed,
     parse_bool,
     scalar_type_bpe,
     torch_dtype_map,
@@ -823,7 +825,8 @@ class CONV:
             out_shape, x_shape, w_shape, False, bytes_per_element
         )
         # for bias we read the output gradient and write the bias gradient
-        bytes_bias_grad = prod(out_shape) + out_shape[1] if bias else 0
+        elems_bias_grad = prod(out_shape) + out_shape[1] if bias else 0
+        bytes_bias_grad = elems_bias_grad * bytes_per_element
         return bytes_input_grad + bytes_weight_grad + bytes_bias_grad
 
     def bytes_bwd(self, bytes_per_element):
@@ -970,8 +973,12 @@ class aten_conv_bwd(CONV):
         ndims = len(input_shape) - 2
         filter_shape = tuple(input_dims[2])
 
-        # Check if bias gradient is computed (from output_mask)
-        bias = len(input_dims) > 3 and input_dims[3] and len(input_dims[3]) > 0
+        # Check if bias gradient is computed (from output_mask).
+        # bias_sizes and output_mask are int/bool lists, so the profiler
+        # records them in Concrete Inputs and leaves Input Dims empty.
+        output_mask_arg = concrete_inputs[10] if len(concrete_inputs) > 10 else ""
+        output_mask = [x.strip() for x in output_mask_arg.strip("[]").split(",")]
+        bias = len(output_mask) == 3 and output_mask[2] == "True"
 
         stride_arg = concrete_inputs[4]
         stride = (
@@ -4450,6 +4457,243 @@ class primus_turbo_grouped_gemm_variable_k(GroupedGemm):
         )
 
 
+def _mxfp4_act_buffer_bytes(M, I):
+    """Bytes written for the row-wise and col-wise MXFP4 copies (+ E8M0 scales)
+    of an [M, I] activation, as emitted by the fused GLU / dGLU quantisation
+    epilogues (primus_turbo ``_alloc_act_buffers``):
+
+        2 copies x ( M*I/2   fp4 data,  two values per byte
+                   + M*I/32  e8m0 scales, one per 32-element block )
+
+    Kernel tile-alignment padding of the buffers is not modelled.
+    """
+    return 2 * (M * I // 2 + M * I // MXFP4_GROUP_SIZE)
+
+
+class primus_turbo_grouped_gemm_fp4(primus_turbo_grouped_gemm):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Fixed-K grouped MXFP4 GEMM, NT: C[g] = A[g] @ B[g]^T. Used for the MoE-MLP
+    fc2 forward (down) and the fc1 dgrad.
+
+    Signature: grouped_gemm_fp4_impl(a, b, a_scales, b_scales, group_lens,
+                                     group_offs, trans_a, trans_b, out_dtype, ...)
+        a         -- [M, K/2]     Float4_e2m1fn_x2 (two FP4 values per byte)
+        b         -- [G, N, K/2]  Float4_e2m1fn_x2
+        a_scales  -- [M, K/32]    Float8_e8m0fnu
+        b_scales  -- [G, N, K/32] Float8_e8m0fnu
+        group_lens [G], group_offs [G+1] -- long
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), (131072, 92), (32, 2880, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N, with K = 2 * dims[0][1] (unpacked). K is the padded K the
+        kernel runs on (hidden 2880 is stored padded to 2944).
+
+    Roofline -- bytes moved:
+        GroupedGemm.bytes_func with bpe_in = 0.5 (FP4, per unpacked element):
+            (M*K + G*N*K) * 0.5          read A, B
+          + M * N * 2                    write out[M, N] BF16
+        + (M + G*N) * K/32               read A, B E8M0 scales
+
+    Notes:
+        Parsing reuses primus_turbo_grouped_gemm._extract_impl_dims, which matches
+        [[M, K/2], [G, N, K/2]] since both operands store K packed. out_dtype is a
+        scalar arg (not in Input Dims); the kernel only supports BF16/FP16, so BF16
+        is assumed. The group tables (a few hundred bytes) are ignored, as in the
+        BF16 parent.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm.get_param_details(event)
+        pd["K"] *= 2  # Float4_e2m1fn_x2 packs two FP4 values per byte
+        # bytes per unpacked element = bytes per packed element / 2
+        pd["bpe_in"] = name2bpe(event["args"]["Input type"][0]) / 2
+        pd["bpe_out"] = name2bpe("c10::BFloat16")
+        return pd
+
+    def _scale_bytes(self):
+        return (self.M + self.G * self.N) * (self.K // MXFP4_GROUP_SIZE)
+
+    def bytes(self):
+        # GroupedGemm.bytes(): (M*K + G*N*K) * bpe_in + M*N * bpe_out
+        return super().bytes() + self._scale_bytes()
+
+
+class primus_turbo_grouped_gemm_fp4_glu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_glu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc1 forward: grouped MXFP4 GEMM X @ W1^T (W1 = gate||up, N = 2*I)
+    with the GLU activation and its MXFP4 quantisation fused into the epilogue.
+    The GEMM output is written as the BF16 ``intermediate`` [M, N] (kept for the
+    backward), so the parent output term M*N*2 covers it.
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ..., (M,) probs, ...]
+        e.g. [(131072, 1472), (32, 5760, 1472), (131072, 92), (32, 5760, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N  (GLU elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes (operands, scales, intermediate write)
+        + M * 4                            read probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, N/2)        write activation, row + col MXFP4
+    """
+
+    def bytes(self):
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, self.N // 2)  # write activation
+        )
+
+
+class primus_turbo_grouped_gemm_fp4_dglu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_dglu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc2 dgrad: grouped MXFP4 GEMM dY @ W2 giving the gradient wrt the
+    activation [M, I] (here N = I), fused with the GLU backward (against the saved
+    intermediate [M, 2I]) and the MXFP4 quantisation of grad_l1 [M, 2I]. The GEMM
+    output never leaves registers, so bpe_out = 0 and the real outputs are
+    added in bytes().
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, I, K/2), (M, K/32), (G, I, K/32), (G,), (G+1,), ...,
+         (M,) probs, (M, 2I) intermediate, ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), ..., (131072,), (131072, 5760)]
+
+    Roofline -- FLOPs:
+        2 * M * K * I  (GLU backward elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes with bpe_out = 0 (operands, scales)
+        + M * 4                            read probs[M] fp32
+        + M * 2I * 2                       read intermediate[M, 2I] BF16
+        + M * 4                            write grad_probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, 2I)         write grad_l1, row + col MXFP4
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm_fp4.get_param_details(event)
+        pd["bpe_out"] = 0  # d_act is consumed in registers by the fused epilogue
+        return pd
+
+    def bytes(self):
+        # here N = I (the activation width); grad_l1 / intermediate are [M, 2N]
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + self.M * 2 * self.N * 2  # read intermediate[M, 2N] BF16
+            + self.M * 4  # write grad_probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, 2 * self.N)  # write grad_l1
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_fp4(primus_turbo_grouped_gemm_variable_k):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP weight gradient: C[g][out, in] = lhs[:, g] @ rhs[:, g]^T, contracting
+    over the tokens routed to expert g (the variable K). Returns grad_W[G, out, in].
+
+    Signature: grouped_gemm_fp4_variable_k_impl(a, b, a_scales, b_scales,
+               group_lens, group_offs, trans_a, trans_b, trans_c, out_dtype, ...)
+        a  -- [out, T/2]  Float4_e2m1fn_x2 (feature-major, tokens packed)
+        b  -- [in,  T/2]  Float4_e2m1fn_x2
+        a_scales [out, T/32], b_scales [in, T/32] -- Float8_e8m0fnu
+
+    Expected Input Dims from trace:
+        [(out, T/2), (in, T/2), (out, T/32), (in, T/32), (G,), (G+1,), ...]
+        e.g. [(2880, 69632), (2880, 69632), (2880, 4352), (2880, 4352), (32,), (33,), ...]
+
+    Roofline -- FLOPs:
+        2 * M * K * N with M = out = dims[0][0], N = in = dims[1][0],
+        K = T = 2 * dims[0][1] (tokens, including the per-expert 256-row padding
+        of the col-wise layout).
+
+    Roofline -- bytes moved:
+            (M + N) * K * 0.5            read lhs, rhs (FP4)
+          + (M + N) * K/32               read lhs, rhs E8M0 scales
+          + G * M * N * 2                write grad_W[G, M, N] BF16
+
+    Notes:
+        GroupedGemm.bytes_func does not fit: it assumes one shared activation, G
+        per-expert weights and an [M, N] output, whereas the wgrad reads two
+        token-major operands and writes G per-expert outputs.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        return {
+            "M": dims[0][0],  # out-features
+            "N": dims[1][0],  # in-features
+            "K": dims[0][1] * 2,  # tokens (contract), FP4-packed
+            "G": dims[4][0],  # group_lens
+            "bpe_in": name2bpe(types[0]) / 2,  # per unpacked FP4 element
+            "bpe_out": name2bpe("c10::BFloat16"),
+        }
+
+    def flops(self):
+        return 2 * self.M * self.K * self.N
+
+    def bytes(self):
+        M, N, K, G = self.M, self.N, self.K, self.G
+        return (
+            (M + N) * K * self.bpe_in
+            + (M + N) * (K // MXFP4_GROUP_SIZE)
+            + G * M * N * self.bpe_out
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_accum_fp4(
+    primus_turbo_grouped_gemm_variable_k_fp4
+):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_accum_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Same wgrad as grouped_gemm_fp4_variable_k_impl, but accumulates into an
+    existing grad_W buffer (``out += ...``, beta = 1, mutates_args={"out"}), so
+    grad_W is read as well as written.
+
+    Expected Input Dims from trace:
+        as grouped_gemm_fp4_variable_k_impl, plus (G, out, in) BF16 ``out``
+        e.g. [..., (32, 2880, 2880), ...]
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_variable_k_fp4 bytes
+        + G * M * N * 2                  read grad_W[G, M, N] BF16 (accumulate)
+    """
+
+    def bytes(self):
+        # accumulate: grad_W is read as well as written
+        return super().bytes() + self.G * self.M * self.N * self.bpe_out
+
+
 # Jax Perf Models
 def jax_dtype2bpe(name):
     """
@@ -4973,8 +5217,8 @@ class BatchNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
-        is_training = bool(event["args"]["Concrete Inputs"][5])
+        is_affine = optional_tensor_passed(args_input_dims[2])
+        is_training = parse_bool(event["args"]["Concrete Inputs"][5])
         dtype_out = None
         stride_output = None
         # batch norm is defined to have exactly 1 batch dimension and the num_channels is dimension 1
@@ -5022,14 +5266,14 @@ class BatchNormBwd(Normalization):
             has_output = True
             is_training = False  # by assertion
         else:
-            is_training = bool(event["args"]["Concrete Inputs"][7])
+            is_training = parse_bool(event["args"]["Concrete Inputs"][7])
         op_shape = tuple(args_input_dims[input_index])
         # batch norm is defined to have exactly 1 batch dimension and the num_channels is dimension 1
         num_channels = op_shape[1]
         dtype_in = event["args"]["Input type"][input_index]
         stride_input = tuple(event["args"]["Input Strides"][input_index])
         output_mask = [has_output]
-        is_affine = args_input_dims[is_affine_index] is not None
+        is_affine = optional_tensor_passed(args_input_dims[is_affine_index])
         dtype_out = None
         stride_output = None
         return {
@@ -5083,10 +5327,10 @@ class LayerNorm(Normalization):
         # concrete_inputs[2] is a string containg [a, b, c, d]... where a,b,c,d are ints
         # could use ast or json.reads but this is simpler
         num_channels = prod(parse_list(concrete_inputs[1], int))
-        has_bias = args_input_dims[3] is not None
+        has_bias = optional_tensor_passed(args_input_dims[3])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5185,7 +5429,7 @@ class GroupNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5222,7 +5466,7 @@ class GroupNormBwd(Normalization):
         op_shape = tuple(args_input_dims[1])
         dtype_in = event["args"]["Input type"][1]
         stride_input = tuple(event["args"]["Input Strides"][1])
-        is_affine = args_input_dims[5] is not None
+        is_affine = optional_tensor_passed(args_input_dims[4])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5275,11 +5519,11 @@ class InstanceNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         # The "use_input_stats" argument means that we need to calculate stats from the batch,
         # effectively the same as how we use training in other cases
         # layernorm actually calls batchnorm and sets is_training to use_input_stats
-        is_training = bool(concrete_inputs[5])
+        is_training = parse_bool(concrete_inputs[5])
         dtype_out = None
         stride_output = None
         return {
@@ -5332,7 +5576,7 @@ class RMSNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         dtype_out = None
         stride_output = None
         num_channels = prod(parse_list(concrete_inputs[1], int))
@@ -5394,7 +5638,7 @@ class RMSNormBwd(Normalization):
         op_shape = tuple(args_input_dims[1])
         dtype_in = event["args"]["Input type"][1]
         stride_input = tuple(event["args"]["Input Strides"][1])
-        is_affine = args_input_dims[4] is not None
+        is_affine = optional_tensor_passed(args_input_dims[4])
         dtype_out = None
         stride_output = None
         num_channels = prod(parse_list(concrete_inputs[2], int))
@@ -6374,13 +6618,6 @@ class aiter_gemm_a4w4(GEMM):
     The internal `aiter::_gemm_a4w4_asm` cpu_op (the leaf launching the GPU
     kernel) uses the same first 4 slots plus an output tensor at slot 4;
     both events share this class. See `op_to_perf_model_class_map`.
-
-    `primus_turbo::gemm_fp4_impl` (the dispatcher wrapper around either this
-    op or `hipblaslt_gemm_fp4`) is intentionally NOT registered: it is a
-    pass-through that never launches a kernel of its own, so the tree-perf
-    leaf-walker attributes all GPU time to the inner cpu_op (this class or
-    `hipblaslt_gemm_fp4`) and the dispatcher contributes 0 GPU time to any
-    category breakdown.
     """
 
     @staticmethod
@@ -6435,6 +6672,98 @@ class aiter_gemm_a4w4(GEMM):
         # param_details (dtype_A_B, dtype_scaleA, dtype_scaleB), all of which
         # this class populates identically.
         return hipblaslt_gemm_fp4.bytes(self)
+
+
+class gemm_fp4_impl(GEMM):
+    """
+    primus_turbo::gemm_fp4_impl — MXFP4 GEMM dispatcher.
+
+    When this op appears as the leaf cpu_op (no inner ``hipblaslt_gemm_fp4``
+    or ``aiter_gemm_a4w4`` children), it dispatches directly to the
+    MFMA_F32_32x32x64_F4 matrix instruction on gfx950.
+
+    Dual MXFP4 GEMM: Y[M, N] = dequant(A[M, K]) @ dequant(B[N, K]).T
+    where A and B are FP4 E2M1 packed as Float4_e2m1fn_x2 (two values per byte)
+    with per-32-element E8M0 block scales.
+
+    Roofline calculation -- FLOPs:
+        FLOPs = 2 * M * N * K   (standard GEMM)
+
+    Roofline calculation -- Bytes:
+        bytes_A      = M * K * 0.5                # FP4 packed
+        bytes_B      = N * K * 0.5                # FP4 packed
+        bytes_output = M * N * bpe(output)         # BF16 -> 2 bytes
+        bytes_bias   = N * bpe(bias) if bias
+        bytes_A_scale = dims[1] elems * bpe(types[1])   # E8M0 per-group scales
+        bytes_B_scale = dims[4] elems * bpe(types[4])   # E8M0 per-group scales
+
+    Expected Input Dims from trace:
+        [[M, K//2], [M, K//32], [], [N, K//2], [N, K//32],
+         [], [], [], [], [], [], [N]_or_[], []_or_[M,K//32], []_or_[N,K//32]]
+
+    Expected Input type from trace:
+        [Float4_e2m1fn_x2, Float8_e8m0fnu, Scalar, Float4_e2m1fn_x2,
+         Float8_e8m0fnu, Scalar, ...]
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"].get("Input type", []) or []
+        concrete = event["args"].get("Concrete Inputs", []) or []
+        M = dims[0][0]
+        K_packed = dims[0][1]
+        K = K_packed * 2  # Float4_e2m1fn_x2 packs two FP4 values per byte
+        N = dims[3][0]
+        has_bias = len(dims) > 11 and len(dims[11]) > 0
+        return {
+            "B": 1,
+            "M": M,
+            "N": N,
+            "K": K,
+            "bias": has_bias,
+            "dtype_A_B": (
+                types[0],
+                types[3],
+                concrete[6] if len(concrete) > 6 else None,
+            ),
+            "bias_dtype": types[11] if has_bias else None,
+            "a_scale_shape": tuple(dims[1]),
+            "b_scale_shape": tuple(dims[4]),
+            "scale_dtype": types[1],
+            "has_out_scales": (len(dims) > 12 and dims[12] and len(dims[12]) > 0),
+        }
+
+    def bytes(self, bpe_mat1=None, bpe_mat2=None, bpe_bias=None, bpe_output=None):
+        dtype_A_B = self.param_details["dtype_A_B"]
+        M, N, K = self.M, self.N, self.K
+        bpe_A = name2bpe(dtype_A_B[0])
+        bpe_B = name2bpe(dtype_A_B[1])
+        bpe_output = scalar_type_bpe(dtype_A_B[2])
+        bytes_A = M * (K // 2) * bpe_A
+        bytes_B = N * (K // 2) * bpe_B
+        bytes_output = M * N * bpe_output
+        bytes_bias = (
+            N * name2bpe(self.param_details["bias_dtype"])
+            if self.param_details["bias"]
+            else 0
+        )
+        bpe_scale = name2bpe(self.param_details["scale_dtype"])
+        bytes_a_scale = prod(self.param_details["a_scale_shape"]) * bpe_scale
+        bytes_b_scale = prod(self.param_details["b_scale_shape"]) * bpe_scale
+        return (
+            bytes_A
+            + bytes_B
+            + bytes_output
+            + bytes_bias
+            + bytes_a_scale
+            + bytes_b_scale
+        )
+
+    def get_compute_precision(self):
+        return torch_dtype_map(
+            "mxfp4"
+        )  # Compute precision not in trace; determined by GPU MFMA instruction selection.
 
 
 __all__ = [name for name in globals() if not name.startswith("_")]
