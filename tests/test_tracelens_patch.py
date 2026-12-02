@@ -20,8 +20,6 @@ from tracelens_patch.receipt import PATCH_ROOT
 from tracelens_patch.unidiff import PatchError, Tree, parse, relative_path
 
 REPO = Path(__file__).resolve().parents[1]
-# Hunk line counts in this file are wrong; git apply rejects it too.
-CORRUPT_PATCHES = {"xdit_patches/config_xdit_v26.6.patch"}
 
 
 @pytest.mark.parametrize(
@@ -139,9 +137,6 @@ def test_manifest_patches_exist_and_parse(framework):
         for option in [entry] + entry.get("optional", []):
             for path in entry_patch_files(option):
                 assert path.is_file(), path
-                rel = str(path.relative_to(PATCH_ROOT))
-                if rel in CORRUPT_PATCHES:
-                    continue
                 for file_patch in parse(path.read_text()):
                     relative_path(file_patch.path, spec["package"])
 
@@ -157,7 +152,6 @@ def test_every_patch_in_the_repo_is_in_a_manifest():
         "sglang_roofline_patches",
         "sglang_gc_patch",
         "atom_roofline_patches",
-        "xdit_patches",
     ]
     on_disk = {path for root in roots for path in (PATCH_ROOT / root).rglob("*.patch")}
     assert on_disk - referenced == set()
@@ -240,11 +234,36 @@ def test_detect_reports_capabilities_from_source(tmp_path):
         "source": "upstream",
         "profiler_config": {"detailed_trace_annotation": True},
     }
-    assert out["available"]["graph_capture_trace"]["profiler_config"] == {
-        "capture_torch_profiler": True
+    assert set(out["unavailable"]) == {
+        "graph_capture_trace",
+        "with_stack",
+        "kernel_shapes",
     }
-    assert set(out["unavailable"]) == {"with_stack", "kernel_shapes"}
     assert "generic_shape_profiler" in out["unavailable"]["kernel_shapes"]
+
+
+@pytest.mark.parametrize(
+    "runner,source",
+    [
+        (None, None),
+        ("vllm/v1/worker/gpu_model_runner.py", "upstream"),
+        ("vllm/profiler/graph_capture.py", "upstream"),
+    ],
+)
+def test_vllm_graph_capture_needs_code_that_captures(tmp_path, runner, source):
+    site = tmp_path / "site"
+    _fake_vllm(site, ("capture_torch_profiler: bool = False",))
+    if runner:
+        _write(site, runner, "if config.capture_torch_profiler:\n    pass\n")
+    code, out = _cli(["detect", "--framework", "vllm"], site)
+    assert code == 0
+    if source is None:
+        assert "capture_torch_profiler" in out["unavailable"]["graph_capture_trace"]
+    else:
+        assert out["available"]["graph_capture_trace"] == {
+            "source": source,
+            "profiler_config": {"capture_torch_profiler": True},
+        }
 
 
 def test_directory_fields_are_named_not_placed(tmp_path):
@@ -256,6 +275,7 @@ def test_directory_fields_are_named_not_placed(tmp_path):
             "capture_torch_profiler_dir: str = ''",
         ),
     )
+    _write(site, "vllm/v1/worker/gpu_worker.py", "x = c.capture_torch_profiler_dir\n")
     code, out = _cli(["detect", "--framework", "vllm"], site)
     assert code == 0
     assert out["available"]["graph_capture_trace"] == {
@@ -356,9 +376,12 @@ def test_apply_in_place_then_already_applied_then_verify(tmp_path, monkeypatch):
     assert second["available"]["detailed_annotations"]["source"] == "patch"
     detected = apply_module.inspect(install, {})
     assert detected["patch"]["status"] == "already_applied"
-    assert main(["verify", "--receipt", str(tmp_path / "r.json")]) == 0
+    assert second["patch"]["touched_files"] == {}
+    for receipt in ("r.json", "r2.json"):
+        assert main(["verify", "--receipt", str(tmp_path / receipt)]) == 0
     (site / "vllm/config/profiler.py").write_text("changed\n")
-    assert main(["verify", "--receipt", str(tmp_path / "r.json")]) == 1
+    for receipt in ("r.json", "r2.json"):
+        assert main(["verify", "--receipt", str(tmp_path / receipt)]) == 1
 
 
 def test_dry_run_writes_nothing_but_reports_the_patched_capabilities(
@@ -388,10 +411,96 @@ def test_dry_run_writes_nothing_but_reports_the_patched_capabilities(
 
 def test_not_installed_exits_4(tmp_path):
     code, out = _cli(
-        ["apply", "--framework", "xdit", "--receipt", str(tmp_path / "r.json")],
+        ["apply", "--framework", "atom", "--receipt", str(tmp_path / "r.json")],
         tmp_path,
     )
     assert code == 4 and "not importable" in out["error"]
+
+
+def test_unsupported_framework_runs_unpatched(tmp_path):
+    receipt = tmp_path / "r.json"
+    code, out = _cli(
+        ["apply", "--framework", "xdit", "--receipt", str(receipt)], tmp_path
+    )
+    assert code == 0
+    assert out["patch"]["status"] == "unavailable"
+    assert out["available"] == {} and out["unavailable"] == {}
+    assert json.loads(receipt.read_text()) == out
+    code, out = _cli(["detect", "--framework", "xdit"], tmp_path)
+    assert code == 0 and out["kind"] == "tracelens_patch.detect"
+
+
+def _patched_vllm(tmp_path, monkeypatch, match=None):
+    patch = tmp_path / "add_fields.patch"
+    patch.write_text(_ADD_FIELD)
+    from tracelens_patch import apply as apply_module
+    from tracelens_patch.detect import detect
+
+    spec = _test_manifest(patch, match or {"any": True})
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    monkeypatch.setattr(apply_module.manifests, "load", lambda name: spec)
+    return apply_module, detect("vllm", "vllm", ["vllm"])
+
+
+def test_copy_mode_never_writes_through_a_symlinked_directory(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    shared = tmp_path / "shared_config"
+    (site / "vllm/config").rename(shared)
+    (site / "vllm/config").symlink_to(shared, target_is_directory=True)
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    mirror = tmp_path / "mirror"
+
+    receipt = apply_module.apply(install, "copy", tmp_path / "r.json", site=mirror)
+
+    assert receipt["patch"]["status"] == "applied"
+    assert "detailed_trace_annotation" not in (shared / "profiler.py").read_text()
+    assert not (mirror / "vllm/config").is_symlink()
+    assert (
+        "detailed_trace_annotation" in (mirror / "vllm/config/profiler.py").read_text()
+    )
+
+
+@pytest.mark.parametrize("where", ["install_parent", "inside_package"])
+def test_copy_mode_rejects_a_site_that_overlaps_the_install(
+    tmp_path, monkeypatch, where
+):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    mirror = site if where == "install_parent" else site / "vllm" / "m"
+    with pytest.raises(ValueError, match="overlaps"):
+        apply_module.apply(install, "copy", tmp_path / "r.json", site=mirror)
+    assert (site / "vllm/config/profiler.py").is_file()
+    assert (site / "vllm/__init__.py").is_file()
+
+
+def test_copy_mode_records_absolute_paths_for_a_relative_site(tmp_path, monkeypatch):
+    _fake_vllm(tmp_path / "site")
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    receipt = apply_module.apply(install, "copy", tmp_path / "r.json", site=Path("m"))
+    expected = str(tmp_path.resolve() / "m/vllm/config/profiler.py")
+    assert list(receipt["patch"]["touched_files"]) == [expected]
+    assert list(receipt["patch"]["patched_files"]) == [expected]
+
+
+def test_a_failure_after_patching_is_reported_as_partial(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    from tracelens_patch import cli
+
+    def fail(path, value):
+        raise PermissionError("receipt is read-only")
+
+    monkeypatch.setattr(apply_module, "write_json", fail)
+    monkeypatch.setattr(cli, "detect", lambda *args: install)
+    code = cli.main(
+        ["apply", "--framework", "vllm", "--receipt", str(tmp_path / "r.json")]
+    )
+    assert code == 5
+    assert "detailed_trace_annotation" in (site / "vllm/config/profiler.py").read_text()
 
 
 def _fake_sglang(site, environ=""):

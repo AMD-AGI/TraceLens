@@ -23,6 +23,10 @@ PATCHED = ("applied", "already_applied")
 TOOL_SOURCES = {"generic_shape_profiler": TOOLS_ROOT / "generic_shape_profiler"}
 
 
+class PartiallyApplied(RuntimeError):
+    """Framework files were written, but a later step of ``apply`` failed."""
+
+
 def entry_patch_files(entry: Dict[str, Any]) -> List[Path]:
     if "patch_dir" in entry:
         directory = PATCH_ROOT / entry["patch_dir"]
@@ -245,57 +249,72 @@ def apply(
     record, entry, tree = decide(manifest, install, root)
     record["optional"] = _optional(entry, install, root, package, tree)
 
+    tools_dir = Path(tools_dir) if tools_dir else Path(receipt_path).parent / "tools"
+    tools = _install_tools(manifest.get("tools", []), tools_dir, dry_run)
+
     written: Dict[str, Optional[str]] = {}
-    used_site: Optional[str] = None
+    used_site: Optional[Path] = None
     pending = tree.changes()
     if pending and not dry_run:
         if mode == "copy":
             if site is None:
                 raise ValueError("--mode copy needs --site")
-            laying.build_mirror(package_dir, site)
-            written = tree.rebased(site).commit()
-            used_site = str(Path(site).resolve())
+            used_site = Path(site).resolve()
+            laying.build_mirror(package_dir, used_site)
+            laying.materialize(used_site, pending)
+            written = tree.rebased(used_site).commit()
         else:
             written = tree.commit()
     elif pending:
         record["would_change"] = sorted(pending)
     record["touched_files"] = written
 
-    tools_dir = Path(tools_dir) if tools_dir else Path(receipt_path).parent / "tools"
-    tools = _install_tools(manifest.get("tools", []), tools_dir, dry_run)
-    fixups: Dict[str, str] = {}
-    for name in manifest.get("fixups", []):
-        if mode != "in-place":
-            fixups[name] = "skipped: copy mode"
-            continue
-        try:
-            fixups[name] = FIXUPS[name](dry_run)
-        except (OSError, RuntimeError) as exc:
-            fixups[name] = f"failed: {exc}"
-
-    available, unavailable = capabilities.evaluate(
-        manifest,
-        capabilities.Source(root, pending),
-        tools,
-        _patched_files(record, package),
-    )
-    receipt = {
-        "schema": SCHEMA,
-        "kind": "tracelens_patch.receipt",
-        "tracelens_commit": tracelens_commit(),
-        "framework": install.to_dict(),
-        "mode": mode,
-        "site": used_site,
-        "dry_run": dry_run,
-        "patch": record,
-        "tools": tools,
-        "fixups": fixups,
-        "available": available,
-        "unavailable": unavailable,
-        "summary": summarize(install, record),
-    }
-    if not dry_run:
-        write_json(Path(receipt_path), receipt)
+    try:
+        patched = _patched_files(record, package)
+        if not dry_run and patched:
+            base = used_site or root
+            record["patched_files"] = {
+                str(base / rel): (
+                    sha256_file(base / rel) if (base / rel).is_file() else None
+                )
+                for rel in patched
+            }
+        fixups: Dict[str, str] = {}
+        for name in manifest.get("fixups", []):
+            if mode != "in-place":
+                fixups[name] = "skipped: copy mode"
+                continue
+            try:
+                fixups[name] = FIXUPS[name](dry_run)
+            except (OSError, RuntimeError) as exc:
+                fixups[name] = f"failed: {exc}"
+        available, unavailable = capabilities.evaluate(
+            manifest, capabilities.Source(root, pending), tools, patched
+        )
+        receipt = {
+            "schema": SCHEMA,
+            "kind": "tracelens_patch.receipt",
+            "tracelens_commit": tracelens_commit(),
+            "framework": install.to_dict(),
+            "mode": mode,
+            "site": str(used_site) if used_site else None,
+            "dry_run": dry_run,
+            "patch": record,
+            "tools": tools,
+            "fixups": fixups,
+            "available": available,
+            "unavailable": unavailable,
+            "summary": summarize(install, record),
+        }
+        if not dry_run:
+            write_json(Path(receipt_path), receipt)
+    except OSError as exc:
+        if not written:
+            raise
+        raise PartiallyApplied(
+            f"{len(written)} framework file(s) were patched, but apply did not "
+            f"finish and wrote no receipt: {exc}"
+        ) from exc
     return receipt
 
 
