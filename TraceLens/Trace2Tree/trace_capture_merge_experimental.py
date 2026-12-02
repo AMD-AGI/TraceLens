@@ -626,6 +626,25 @@ def build_execution_graph_root_map(graph_tree):
             )
         )
         result.append((exec_root, g_roots))
+
+    # A split window can start inside the first scheduler.run_batch, cutting it
+    # off; that step's launches then fall under no execution root. Its step
+    # label survives, so use it as the root for those launches.
+    assigned = {id(g) for _, g_roots in result for g in g_roots}
+    orphans = [g for g in graphlaunch_events if id(g) not in assigned]
+    root_ids = {id(r) for r in execution_roots}
+    for step in find_step_annotations(graph_tree.events) if orphans else ():
+        if id(step) in root_ids:
+            continue
+        g_roots = find_graph_roots_under_execution(step, orphans)
+        if g_roots:
+            print(
+                "  Step label '{}': {} graph roots outside any execution root".format(
+                    step["name"], len(g_roots)
+                )
+            )
+            result.append((step, g_roots))
+    result.sort(key=lambda item: item[0].get("ts", 0))
     return result
 
 
