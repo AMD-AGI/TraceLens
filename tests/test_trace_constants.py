@@ -8,15 +8,21 @@
 
 import json
 
+import yaml
+
 from TraceLens.PerfModel.extensions import attention_perf_model_extensions as aext
 from TraceLens.PerfModel.trace_constants import (
     HeadDim,
     IndexTopK,
+    KVCacheDtype,
     KvLoraRank,
+    ModelConstant,
+    RuntimeConstant,
     SlidingWindow,
-    TraceConstant,
+    TensorParallel,
     TraceConstants,
 )
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 from TraceLens.TreePerf import tree_perf
 
 # A multimodal wrapper: the text model's keys sit under ``text_config``.
@@ -35,10 +41,13 @@ _DSV4_CONFIG = {
 }
 
 
-def test_every_constant_names_a_config_key():
-    constants = TraceConstant.__subclasses__()
-    assert all(c.CONFIG_KEY for c in constants)
-    assert len({c.CONFIG_KEY for c in constants}) == len(constants)
+def test_every_constant_names_its_source():
+    for base in (ModelConstant, RuntimeConstant):
+        labels = [c.label() for c in base.__subclasses__()]
+        assert all(labels) and len(set(labels)) == len(labels)
+    run = BenchmarkConfig()
+    for constant in RuntimeConstant.__subclasses__():
+        assert hasattr(run, constant.RUN_FIELD)
 
 
 def test_get_reads_declared_keys():
@@ -55,7 +64,7 @@ def test_get_reads_declared_keys():
 
 
 def test_new_constant_needs_only_its_class():
-    class Vocab(TraceConstant):
+    class Vocab(ModelConstant):
         CONFIG_KEY = "vocab_size"
 
     constants = TraceConstants({"vocab_size": 129280})
@@ -63,10 +72,55 @@ def test_new_constant_needs_only_its_class():
     assert constants.as_dict()["Vocab"] == 129280
 
 
-def test_from_model_reads_text_config_of_local_checkpoint(tmp_path):
+def test_runtime_constants_come_from_the_benchmark_config():
+    run = BenchmarkConfig(
+        yaml.safe_dump(
+            {
+                "framework": "vllm",
+                "envs": {"TP": 8, "EP_SIZE": 2},
+                "agentx": {
+                    "launch_overrides": {"append_args": ["--kv-cache-dtype", "fp8"]}
+                },
+            }
+        )
+    )
+    constants = TraceConstants({"head_dim": 512}, "cfg", run, "config.yaml")
+    assert constants.get(TensorParallel) == 8
+    assert constants.get(KVCacheDtype) == "fp8"
+    assert constants.get(HeadDim) == 512
+    assert TraceConstants().get(TensorParallel) is None
+
+
+def test_load_from_benchmark_config_uses_the_model_it_names(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_DSV4_CONFIG))
+    bench = tmp_path / "bench.yaml"
+    bench.write_text(
+        yaml.safe_dump(
+            {
+                "benchmark": {
+                    "model": "org/absent",
+                    "envs": {"TP": 4, "MODEL_PATH": str(tmp_path)},
+                }
+            }
+        )
+    )
+    constants = TraceConstants.load(benchmark_config=str(bench))
+    assert constants.get(TensorParallel) == 4
+    assert constants.get(HeadDim) == 512
+    assert constants.run_source == str(bench)
+    # --model overrides the checkpoint the benchmark config names.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps({"head_dim": 128}))
+    constants = TraceConstants.load(model=str(other), benchmark_config=str(bench))
+    assert (constants.get(HeadDim), constants.get(TensorParallel)) == (128, 4)
+    assert TraceConstants.load().as_dict() == {}
+
+
+def test_load_model_reads_text_config_of_local_checkpoint(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(_DSV4_CONFIG))
     for model in (tmp_path, tmp_path / "config.json"):
-        constants = TraceConstants.from_model(str(model))
+        constants = TraceConstants.load(model=str(model))
         assert constants.as_dict() == {
             "HeadDim": 512,
             "QkRopeHeadDim": 64,

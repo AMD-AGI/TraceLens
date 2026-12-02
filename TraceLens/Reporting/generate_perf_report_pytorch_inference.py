@@ -484,13 +484,15 @@ def generate_perf_report_pytorch(
     include_call_stack: bool = False,
     # Hugging Face model id, checkpoint directory or config.json for model constants
     model: Optional[str] = None,
+    # Magpie / InferenceX config.yaml of the run, for runtime (and model) constants
+    benchmark_config: Optional[str] = None,
 ) -> Dict[str, pd.DataFrame]:
     gpu_arch_json = resolve_gpu_arch(
         gpu_arch_json_path=gpu_arch_json_path,
         gpu_arch_platform=gpu_arch_platform,
         gpu_arch=gpu_arch,
     )
-    trace_constants = TraceConstants.from_model(model) if model else None
+    trace_constants = TraceConstants.load(model, benchmark_config)
     add_python_func = (
         True
         if (
@@ -1289,6 +1291,14 @@ def main():
         "model. Used to populate model architecture constants in performance models.",
     )
     parser.add_argument(
+        "--benchmark_config",
+        type=str,
+        default=None,
+        help="Magpie / InferenceX config.yaml of the run. Used to populate runtime "
+        "constants (tensor and expert parallel size, KV cache dtype) and, without "
+        "--model, model architecture constants from the model it names.",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1358,6 +1368,7 @@ def main():
         group_by_num_kernels=args.group_by_num_kernels,
         include_call_stack=args.include_call_stack,
         model=args.model,
+        benchmark_config=args.benchmark_config,
     )
 
 

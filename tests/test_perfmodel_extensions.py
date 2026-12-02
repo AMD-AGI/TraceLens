@@ -161,6 +161,7 @@ from TraceLens.PerfModel.utils import (
 )
 from TraceLens.PerfModel import origami_helper, sdpa_tile
 from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 from TraceLens.TreePerf import tree_perf
 
 _GDN_ANNOTATION = (
@@ -186,6 +187,13 @@ DSV4_FLASH_CONFIG = {
     "index_topk": 512,
 }
 DSV4_FLASH_CONSTANTS = TraceConstants(DSV4_FLASH_CONFIG)
+
+
+def _with_tp(config, tp):
+    """Constants for ``config`` served at tensor parallel size ``tp``."""
+    return TraceConstants(config, "", BenchmarkConfig(f"envs: {{TP: {tp}}}"))
+
+
 MLA_CONSTANTS = TraceConstants({"kv_lora_rank": 512})
 QWEN3_NEXT_CONSTANTS = TraceConstants(
     {"linear_num_key_heads": 16, "linear_num_value_heads": 32}
@@ -3911,11 +3919,41 @@ class TestAttentionExtensionsCoverage:
             pseudo_v4_paged_decode_csa,
             pseudo_v4_paged_decode_hca,
         ):
-            model = cls(base, trace_constants=DSV4_FLASH_CONSTANTS)
+            model = cls(base, trace_constants=_with_tp(DSV4_FLASH_CONFIG, 1))
             assert model.flops() > 0
             assert model.param_details["H_Q"] == 64
             assert model.param_details["d_h_qk"] == 512
+            # The model's 64 heads split over 4 tensor parallel ranks.
+            tp4 = cls(base, trace_constants=_with_tp(DSV4_FLASH_CONFIG, 4))
+            assert tp4.param_details["H_Q"] == 16
+            # Without a stamped head count, the TP size is required.
+            no_tp = cls(base, trace_constants=DSV4_FLASH_CONSTANTS)
+            assert no_tp.param_details["_no_perf"] is True
             assert cls(base).param_details["_no_perf"] is True
+
+    def test_v4_paged_decode_kv_cache_dtype_from_benchmark_config(self):
+        event = {
+            "annotation": self._decode_annotation_v4(1, 8192),
+            "args": {"Input Dims": [[1, 8, 512]], "v4_H_Q": 8, "v4_d_h": 512},
+        }
+
+        def model(launch_args):
+            run = BenchmarkConfig(
+                f"envs: {{TP: 1, EXTRA_VLLM_ARGS: '{launch_args}'}}\nframework: vllm"
+            )
+            constants = TraceConstants(DSV4_FLASH_CONFIG, "", run)
+            return pseudo_v4_paged_decode_swa(event, trace_constants=constants)
+
+        default, auto, fp8 = (
+            model(""),
+            model("--kv-cache-dtype auto"),
+            model("--kv-cache-dtype fp8_e4m3"),
+        )
+        assert default.param_details["dtype_KV"] == "c10::bfloat16"
+        assert auto.bytes() == default.bytes()
+        assert fp8.param_details["dtype_KV"] == "fp8_e4m3"
+        assert fp8.flops() == default.flops()
+        assert fp8.bytes() < default.bytes()
 
     def test_v4_paged_decode_index_topk_from_config(self):
         event = {

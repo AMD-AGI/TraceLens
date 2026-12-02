@@ -115,7 +115,6 @@ from TraceLens.Agent.Analysis.triage.profile_checks import (
     check_split,
     check_trace,
     detect_framework,
-    detect_speculative,
 )
 from TraceLens.Agent.Analysis.triage.runner import (
     _auto_detect_log,
@@ -126,6 +125,7 @@ from TraceLens.Agent.Analysis.triage.runner import (
     write_detail_csv,
     write_diag_txt,
 )
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 
 # ---------------------------------------------------------------------------
 # Fixture-builder constants — exact column / field contracts the loaders read
@@ -3017,19 +3017,6 @@ def test_profile_checks_flag_split_stack_and_steps(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "config, expected",
-    [
-        ("", None),
-        ("args: --speculative-algorithm eagle", True),
-        ("SPEC_NUM_TOKENS_OVERRIDE: '0'\nargs: --speculative-algorithm eagle", False),
-        ("args: --max-num-seqs 8", False),
-    ],
-)
-def test_detect_speculative(config, expected):
-    assert detect_speculative(config) is expected
-
-
-@pytest.mark.parametrize(
     "config, files, expected",
     [
         ("framework: Atom\n", [], "atom"),
@@ -3041,7 +3028,7 @@ def test_detect_speculative(config, expected):
 def test_detect_framework(tmp_path, config, files, expected):
     for name in files:
         write_json_gz(tmp_path / name, {})
-    assert detect_framework(config, tmp_path) == expected
+    assert detect_framework(BenchmarkConfig(config), tmp_path) == expected
 
 
 @pytest.mark.parametrize(

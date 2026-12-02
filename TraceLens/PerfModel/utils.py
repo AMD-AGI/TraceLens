@@ -182,6 +182,9 @@ _DTYPE_NAME_ALIASES = {
     "fp64": "Double",
     "bf16": "BFloat16",
     "fp8": "Float8_e4m3fn",
+    # Serving engines' --kv-cache-dtype spellings.
+    "fp8_e4m3": "Float8_e4m3fn",
+    "fp8_e5m2": "Float8_e5m2",
     # One logical FP4 value. gemm_afp4wfp4 and the roofline count unpacked
     # elements, so this width stays half a byte. The traced container
     # Float4_e2m1fn_x2 is one byte.

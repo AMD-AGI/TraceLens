@@ -21,8 +21,6 @@ import re
 from collections import Counter
 from pathlib import Path
 
-import yaml
-
 from TraceLens.TraceUtils.utils.annotation_utils import (
     ATOM_DETAILED_PATTERN,
     ATOM_NATIVE_PATTERN,
@@ -31,6 +29,7 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     VLLM_DETAILED_PATTERN,
     VLLM_NATIVE_PATTERN,
 )
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 from TraceLens.TraceUtils.utils.detect_utils import DetectStatus
 
 # Constants
@@ -49,17 +48,6 @@ DRAFTER_FILE_RE = re.compile(r"(speculator|draft|eagle)", re.IGNORECASE)
 STAGE_FILE_RE = re.compile(r"-(DECODE|EXTEND)\.trace\.json\.gz$", re.IGNORECASE)
 RANK0_TP_RE = re.compile(r"(^|[^A-Za-z0-9])TP-0([^0-9]|$)")
 RANK0_NAME_RE = re.compile(r"rank[-_]?0([^0-9]|$)", re.IGNORECASE)
-FRAMEWORK_RE = re.compile(r"^framework:\s*(\w+)\s*$", re.MULTILINE)
-SPEC_OVERRIDE_RE = re.compile(r"SPEC_NUM_TOKENS_OVERRIDE:\s*['\"]?(\d+)")
-SPEC_FLAG_RES = (
-    re.compile(r"--speculative-algorithm\b", re.IGNORECASE),
-    re.compile(r"--speculative-draft", re.IGNORECASE),
-    re.compile(r"--spec-method\b", re.IGNORECASE),
-    re.compile(r"--method\s+eagle", re.IGNORECASE),
-    re.compile(r"--draft-model\b", re.IGNORECASE),
-    re.compile(r"--num-speculative-tokens\s+([1-9]\d*)", re.IGNORECASE),
-    re.compile(r"speculative-num-draft-tokens\s+([1-9]\d*)", re.IGNORECASE),
-)
 # SGLang eagle/MTP builds emit VERIFY and DRAFT with the same sqsq aggregates
 # as EXTEND/DECODE/MIXED. TraceUtils does not list those phases yet.
 SGLANG_OTHER_DETAILED_RE = re.compile(
@@ -99,7 +87,7 @@ class Check:
 
 
 def resolve_torch_trace(path):
-    """Return ``(torch_trace_dir, config_text)`` for a benchmark or trace dir."""
+    """Return ``(torch_trace_dir, BenchmarkConfig)`` for a benchmark or trace dir."""
     candidate = Path(path).expanduser().resolve()
     if not candidate.is_dir():
         raise SystemExit(f"not a directory: {candidate}")
@@ -113,34 +101,20 @@ def resolve_torch_trace(path):
         raise SystemExit(
             f"{candidate} is not a torch_trace directory and has no torch_trace/"
         )
-    config_text = ""
     if config_path.is_file():
-        config_text = config_path.read_text(encoding="utf-8", errors="replace")
-    return torch_trace, config_text
+        return torch_trace, BenchmarkConfig.from_file(config_path)
+    return torch_trace, BenchmarkConfig()
 
 
-def detect_framework(config_text, torch_trace):
-    match = FRAMEWORK_RE.search(config_text)
-    if match:
-        return match.group(1).lower()
+def detect_framework(config, torch_trace):
+    if config.framework:
+        return config.framework
     names = " ".join(p.name for p in torch_trace.rglob("*") if p.is_file())
     if "TP-" in names or "graph_capture_profile" in names:
         return "sglang"
     if (torch_trace / "rank_0").is_dir():
         return "atom"
     return "vllm"
-
-
-def detect_speculative(config_text):
-    """True, False, or None when config.yaml does not say."""
-    if not config_text:
-        return None
-    override = SPEC_OVERRIDE_RE.search(config_text)
-    if override is not None and int(override.group(1)) == 0:
-        return False
-    if any(pattern.search(config_text) for pattern in SPEC_FLAG_RES):
-        return True
-    return False
 
 
 def _is_capture_path(path):
@@ -590,12 +564,10 @@ def _failure_reason(errors):
     return lines[0] if lines else "no error recorded"
 
 
-def expected_steps(config_text):
+def expected_steps(config):
     """Steps the rank-0 trace should hold: AgentX ``num_steps``, else ``EXPECTED_STEPS``."""
-    config = yaml.safe_load(config_text or "") or {}
-    if (config.get("agentx") or {}).get("enabled"):
-        profiler = (config.get("profiler") or {}).get("torch_profiler") or {}
-        return profiler.get("num_steps", EXPECTED_STEPS)
+    if config.agentx and config.num_steps is not None:
+        return config.num_steps
     return EXPECTED_STEPS
 
 
@@ -640,12 +612,12 @@ def check_split(benchmark_dir):
 @functools.lru_cache(maxsize=None)
 def check_bench(bench_dir):
     """Every profile check for one benchmark dir, keyed by check name."""
-    torch_trace, config_text = resolve_torch_trace(bench_dir)
+    torch_trace, config = resolve_torch_trace(bench_dir)
     checks = check_trace(
         torch_trace,
-        detect_framework(config_text, torch_trace),
-        detect_speculative(config_text),
-        expected_steps(config_text),
+        detect_framework(config, torch_trace),
+        config.speculative,
+        expected_steps(config),
     )
     checks += check_split(torch_trace.parent)
     return {check.name: check for check in checks}

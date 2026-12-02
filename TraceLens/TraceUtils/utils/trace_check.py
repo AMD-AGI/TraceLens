@@ -30,7 +30,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
 from ...PerfModel.torch_op_mapping import resolve_perf_model_class
-from ...PerfModel.trace_constants import TraceConstants
+from ...PerfModel.trace_constants import (
+    ModelConstant,
+    RuntimeConstant,
+    TraceConstants,
+)
 from ...util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
@@ -446,42 +450,70 @@ def _check_kernels_dropped_correlation(ctx) -> List[TraceCheck]:
 
 
 def _check_trace_constants_available(ctx) -> List[TraceCheck]:
-    """Warn when ops use perf models whose model constants the run does not have."""
+    """Warn when ops use perf models whose model or runtime constants the run does not have."""
     tree = ctx.get("tree")
     if tree is None:
         return []
     constants = ctx.get("trace_constants") or TraceConstants()
     missing_by_op: Dict[str, List[str]] = {}
+    missing_kinds = set()
     for name in sorted({e.get("name", "") for e in tree.events}):
         cls = resolve_perf_model_class(name)
         missing = [
-            c.CONFIG_KEY
-            for c in getattr(cls, "TRACE_CONSTANTS", ())
-            if constants.get(c) is None
+            c for c in getattr(cls, "TRACE_CONSTANTS", ()) if constants.get(c) is None
         ]
         if missing:
-            missing_by_op[name] = missing
+            missing_by_op[name] = [c.label() for c in missing]
+            missing_kinds.update(
+                ModelConstant if issubclass(c, ModelConstant) else RuntimeConstant
+                for c in missing
+            )
     if not missing_by_op:
         return []
-    if constants.source:
-        message = (
-            "Performance models need model constants missing from "
-            f"{constants.source}."
-        )
-    else:
-        message = (
-            "Performance models need model constants. Pass --model with the "
-            "model's HF id, checkpoint directory, or config.json"
-        )
+    messages = []
+    if ModelConstant in missing_kinds:
+        if constants.source:
+            messages.append(
+                "Performance models need model constants missing from "
+                f"{constants.source}."
+            )
+        else:
+            messages.append(
+                "Performance models need model constants. Pass --model with the "
+                "model's HF id, checkpoint directory, or config.json"
+            )
+    if RuntimeConstant in missing_kinds:
+        if constants.run_source:
+            messages.append(
+                "Performance models need runtime constants missing from "
+                f"{constants.run_source}."
+            )
+        else:
+            messages.append(
+                "Performance models need runtime constants. Pass "
+                "--benchmark_config with the run's Magpie/InferenceX config.yaml"
+            )
     return [
         TraceCheck(
             Status.WARN,
-            message,
-            details="Affected performance models and their model constants: "
+            (
+                " ".join(m if m.endswith(".") else m + "." for m in messages)
+                if len(messages) > 1
+                else messages[0]
+            ),
+            details=f"Affected performance models and their {_kinds_label(missing_kinds)}: "
             f"{missing_by_op}",
             metrics={"missing_by_op": missing_by_op},
         )
     ]
+
+
+def _kinds_label(kinds) -> str:
+    if kinds == {ModelConstant}:
+        return "model constants"
+    if kinds == {RuntimeConstant}:
+        return "runtime constants"
+    return "model and runtime constants"
 
 
 # ---------------------------------------------------------------------------

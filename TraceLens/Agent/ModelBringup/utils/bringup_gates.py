@@ -46,9 +46,11 @@ from TraceLens.Agent.PerfModel.validate_perf_model.ratio_bands import (
     DEVIATION_EXPLAINED,
     MATCH,
 )
+from TraceLens.ModelUtils.config_resolve import load_checkpoint_config
 from TraceLens.PerfModel.extensions.custom_collectives_perf_model_extensions import (
     CustomCollective,
 )
+from TraceLens.TraceUtils.utils.benchmark_config import BenchmarkConfig
 from TraceLens.util import TraceEventUtils
 
 # Constants
@@ -158,34 +160,24 @@ def prepare(args):
     return args.bringup.write_gate("prepare", bool(splits), **values)
 
 
-def _load_checkpoint_config(checkpoint):
-    # Imported here: the ModelUtils package imports torch, which only this gate needs.
-    from TraceLens.ModelUtils.config_resolve import load_checkpoint_config
-
-    return load_checkpoint_config(checkpoint)
-
-
 def model_config(args):
     """Write the model config, launch settings and paper link for op agents."""
     path = Path(args.profile_dir) / "benchmark.yaml"
     try:
-        data = yaml.safe_load(path.read_text())
+        benchmark = BenchmarkConfig.from_file(path)
     except FileNotFoundError:
         raise BringupInputError(f"missing {path}") from None
     except yaml.YAMLError as e:
         raise BringupInputError(f"malformed {path}: {e}") from None
-    benchmark = data.get("benchmark") if isinstance(data, dict) else None
-    if not isinstance(benchmark, dict) or not benchmark.get("model"):
+    if not benchmark.model:
         raise BringupInputError(f"{path} has no benchmark.model")
-    model_id = benchmark["model"]
-    envs = {str(k).upper(): v for k, v in (benchmark.get("envs") or {}).items()}
-    extra_args = f"EXTRA_{str(benchmark.get('framework')).upper()}_ARGS"
+    model_id = benchmark.model
+    envs = benchmark.envs
+    extra_args = f"EXTRA_{str(benchmark.framework).upper()}_ARGS"
     launch = {k: envs[k] for k in (*LAUNCH_KEYS, extra_args) if k in envs}
-    model_path = envs.get("MODEL_PATH")
-    checkpoint = model_path if model_path and Path(model_path).is_dir() else model_id
     config = error = None
     try:
-        config, _ = _load_checkpoint_config(checkpoint)
+        config, _ = load_checkpoint_config(benchmark.checkpoint)
     except (OSError, ValueError) as e:
         error = str(e)
     # HF_HUB_OFFLINE only pins the config read; the card lookup is plain urllib.
