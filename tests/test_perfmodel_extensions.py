@@ -1060,8 +1060,8 @@ class TestPerfModelExtensions:
             self._mqa_logits_event(self._decode_annotation(3, 32768))
         )
         keys = 3 * 32768 // 4
-        assert model.param_details["keys"] == keys
-        assert model.flops() == keys * 64 * (2 * 128 + 2)
+        assert model.param_details["scored_pairs"] == keys
+        assert model.flops() == keys * 64 * 2 * 128
         assert model.bytes() == 3 * 64 * (64 + 4 + 2) + keys * (64 + 4 + 4 + 4 / 64)
         assert model.get_compute_precision() == "fp4"
         assert model.get_maf_type() == "matrix"
@@ -1073,9 +1073,9 @@ class TestPerfModelExtensions:
         model = aext.pa_mqa_logits_mxfp4(
             self._mqa_logits_event(annotation, rows=16, q_per_block=4)
         )
-        assert model.param_details["rows"] == 8
+        assert model.param_details["N_Q"] == 8
         keys = (64 - (64 - 8) // 2) // 4
-        assert model.param_details["keys"] == keys
+        assert model.param_details["scored_pairs"] == keys
         # Four rows per CTA share each KV tile; every row stores its own logits.
         assert model.bytes() == 8 * 64 * (64 + 4 + 2) + keys * (
             (64 + 4 + 4 / 64) / 4 + 4
@@ -3862,6 +3862,16 @@ class TestAttentionExtensionsCoverage:
             )
         )
         assert prefill.flops() == 7 + 8 + 9 + 10
+
+        # Chunked prefill: this launch holds 2 of the step's 4 rows.
+        chunk = sgl_kernel_fast_topk_transform_fused(
+            event(
+                "execute_4_context_1(sq4sk10sqsq16sqsk40)"
+                "_generation_0(sq0sk0sqsq0sqsk0)",
+                rows=2,
+            )
+        )
+        assert chunk.flops() == (7 + 8 + 9 + 10) * 2 / 4
 
         no_annotation = sgl_kernel_fast_topk_transform_fused(event("NA"))
         assert no_annotation.flops() is None
@@ -7448,3 +7458,377 @@ class TestFlashDSv41PerfModels:
         )
         assert bad.param_details.get("_no_perf")
         assert bad.flops() is None
+
+
+def _sglang_step(rows, ctx, requests=1):
+    """SGLang step annotation: ``requests`` requests of ``ctx`` tokens, each
+    querying its last ``rows // requests`` positions."""
+    q = rows // requests
+    return (
+        f"step[EXTEND bs={requests} toks={rows} c_sq={rows} "
+        f"c_sqsq={requests * q * q} c_sqsk={rows * ctx} c_sk={requests * ctx}]"
+    )
+
+
+class TestGlm52DsaPerfModels:
+    """GLM-5.2 DSA perf models and the shared SparseMLAAttention /
+    LightningIndexerScores bases."""
+
+    FP8 = "c10::Float8_e4m3fn"
+    BF16 = "c10::BFloat16"
+
+    # -- sglang_triton_sparse_mla_fwd ------------------------------------------
+
+    def _sparse_mla_event(
+        self,
+        rows=4,
+        heads=16,
+        topk=8,
+        annotation=None,
+        kv="c10::Float8_e4m3fn",
+        kv_width=576,
+        q="c10::Float8_e4m3fn",
+    ):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [rows, heads, 512],
+                    [rows, heads, 64],
+                    [1000, 1, kv_width],
+                    [rows, 1, topk],
+                ],
+                "Input type": [q, q, kv, "int"],
+            }
+        }
+        if annotation is not None:
+            event["annotation"] = annotation
+        return event
+
+    def test_sparse_mla_prefill_counts_causal_pairs_and_distinct_rows(self):
+        # 4 rows of one 6-token request: 4*6 - (16-4)/2 = 18 causal pairs.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(annotation=_sglang_step(4, 6))
+        )
+        p = model.param_details
+        assert (p["pairs"], p["kv_rows"]) == (18, 6)
+        assert (p["d_h_qk"], p["d_h_v"], p["index_bytes"]) == (576, 512, 4 * 8 * 4)
+        assert model.flops() == 18 * 16 * 2 * (576 + 512)
+        assert model.bytes() == (
+            4 * 16 * 576 * 1  # q_nope + q_rope, fp8
+            + 6 * 576 * 1  # distinct latent rows, fp8
+            + 4 * 8 * 4  # int32 slot indices
+            + 4 * 16 * 512 * 2  # bf16 out
+        )
+        assert model.get_compute_precision() == "fp8"
+
+    def test_sparse_mla_fresh_prefill_caps_each_row_at_topk(self):
+        # Fresh 4096-token prompt, topk 2048: rows 0-2046 see 1..2047 keys, the
+        # rest are capped at 2048.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=4096, topk=2048, annotation=_sglang_step(4096, 4096)
+            )
+        )
+        assert model.param_details["pairs"] == 2047 * 2048 // 2 + 2049 * 2048
+        assert model.param_details["pairs"] == 6292480
+
+    def test_sparse_mla_long_prefix_attends_full_topk(self):
+        # 1362 rows after a 165184-token prefix: every row sees > topk keys.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=1362, topk=2048, annotation=_sglang_step(1362, 166546)
+            )
+        )
+        assert model.param_details["pairs"] == 1362 * 2048
+        assert model.param_details["kv_rows"] == 166546
+
+    def test_sparse_mla_uniform_requests_and_short_decode(self):
+        # Two fresh 3-token requests, topk 2: per request 1 + 2 + 2 = 5 pairs.
+        prefill = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=6, topk=2, annotation=_sglang_step(6, 3, requests=2)
+            )
+        )
+        assert prefill.param_details["pairs"] == 2 * 5
+        # Decode: 4 requests of 1 row over 3 keys each, topk 8: each row sees 3.
+        decode = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(
+                rows=4,
+                topk=8,
+                annotation="step[DECODE bs=4 g_sq=4 g_sqsq=4 g_sqsk=12 g_sk=12]",
+            )
+        )
+        assert decode.param_details["pairs"] == 4 * 3
+
+    def test_sparse_mla_dot_type_follows_kv_cache(self):
+        # 4 rows over a 100-token context: 32 pairs, 32 distinct KV rows.
+        step = _sglang_step(4, 100)
+        q_out = 4 * 16 * 576 + 4 * 8 * 4 + 4 * 16 * 512 * 2  # q, indices, out
+
+        def model(**kw):
+            return aext.sglang_triton_sparse_mla_fwd(
+                self._sparse_mla_event(annotation=step, **kw)
+            )
+
+        raw = model()  # fp8 q, raw fp8 KV: FP8 dots
+        assert raw.get_compute_precision() == "fp8"
+        assert raw.bytes() == q_out + 32 * 576
+        # bf16 q with an fp8 FNUZ KV cache: q is cast to fp8, FP8 dots.
+        mi300 = model(q=self.BF16, kv="c10::Float8_e4m3fnuz")
+        assert mi300.get_compute_precision() == "fp8"
+        assert (
+            mi300.bytes() == 4 * 16 * 576 * 2 + 4 * 8 * 4 + 4 * 16 * 512 * 2 + 32 * 576
+        )
+        # Scaled fp8_ds_mla rows (656 B): dequantized, BF16 dots, 656 B per KV row.
+        scaled = model(kv="unsigned char", kv_width=656)
+        assert scaled.get_compute_precision() == "bf16"
+        assert scaled.bytes() == q_out + 32 * 656
+        assert scaled.flops() == raw.flops()
+        # bf16 q and KV: BF16 dots.
+        bf16 = model(q=self.BF16, kv=self.BF16)
+        assert bf16.get_compute_precision() == "bf16"
+        assert (
+            bf16.bytes()
+            == 4 * 16 * 576 * 2 + 4 * 8 * 4 + 4 * 16 * 512 * 2 + 32 * 576 * 2
+        )
+
+    def test_sparse_mla_without_annotation_is_no_perf(self):
+        model = aext.sglang_triton_sparse_mla_fwd(self._sparse_mla_event())
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    def test_sparse_mla_unknown_kv_dtype_gives_no_bytes(self):
+        # 4 rows over a 100-token context: every row sees >= topk (8) keys.
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(kv="c10::Unknown", annotation=_sglang_step(4, 100))
+        )
+        assert model.flops() == 32 * 16 * 2 * (576 + 512)
+        assert model.bytes() is None
+
+    def test_sparse_mla_unknown_index_dtype_keeps_flops(self):
+        event = self._sparse_mla_event(annotation=_sglang_step(4, 100))
+        event["args"]["Input type"][3] = ""
+        model = aext.sglang_triton_sparse_mla_fwd(event)
+        assert model.param_details["index_bytes"] is None
+        assert model.flops() == 32 * 16 * 2 * (576 + 512)
+        assert model.bytes() is None
+
+    def test_sparse_mla_malformed_dims_is_no_perf(self):
+        event = {"args": {"Input Dims": [[4, 16]], "Input type": [self.FP8]}}
+        model = aext.sglang_triton_sparse_mla_fwd(event)
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    def test_v4_sparse_prefill_bytes_from_shared_base(self):
+        event = {
+            "args": {
+                "Input Dims": [[64, 8, 64], (), [32], (), (), [16]],
+                "Input type": [self.BF16, self.BF16],
+            }
+        }
+        model = pa_sparse_prefill_opus_fwd(event)
+        assert model.param_details["pairs"] == 48
+        assert model.flops() == 48 * 8 * 2 * (64 + 64)
+        # q + one gather per pair + out, all bf16; kv_indices not counted.
+        assert model.bytes() == 64 * 8 * 64 * 2 + 48 * 64 * 2 + 64 * 8 * 64 * 2
+
+    # -- sglang_fp8_mqa_logits -------------------------------------------------
+
+    def _mqa_event(self, rows=4, kv_tokens=10, annotation="", scale="float"):
+        return {
+            "annotation": annotation or _sglang_step(rows, kv_tokens),
+            "args": {
+                "Input Dims": [
+                    [rows, 32, 128],
+                    [kv_tokens, 128],
+                    [kv_tokens],
+                    [rows, 32],
+                    [rows],
+                    [rows],
+                ],
+                "Input type": [self.FP8, self.FP8, scale, "float", "int", "int"],
+            },
+        }
+
+    def test_fp8_mqa_logits_scores_causal_pairs(self):
+        model = aext.sglang_fp8_mqa_logits(self._mqa_event())
+        scored = 4 * 10 - (16 - 4) // 2
+        assert model.param_details["scored_pairs"] == scored
+        assert model.flops() == scored * 32 * 2 * 128
+        assert model.bytes() == (
+            4 * 32 * (128 * 1 + 4)  # fp8 q + fp32 weights
+            + 10 * (128 * 1 + 4)  # fp8 kv + fp32 scale, read once
+            + scored * 4  # fp32 logits
+            + 4 * (4 + 4)  # int32 ks, ke
+        )
+        assert model.get_compute_precision() == "fp8"
+        assert model.get_maf_type() == "matrix"
+
+    def test_fp8_mqa_logits_chunk_gets_its_row_share(self):
+        # Chunked prefill: a launch scoring 2 of the step's 4 rows gets half of
+        # the step's causal pairs (34).
+        model = aext.sglang_fp8_mqa_logits(
+            self._mqa_event(rows=2, annotation=_sglang_step(4, 10))
+        )
+        scored = (4 * 10 - (16 - 4) // 2) * 2 / 4
+        assert model.param_details["scored_pairs"] == scored
+        assert model.param_details["logits_bytes"] == scored * 4
+        assert model.param_details["key_rows"] == 10  # each chunk reads the whole KV
+
+    def test_fp8_mqa_logits_unknown_scale_dtype_gives_no_bytes(self):
+        model = aext.sglang_fp8_mqa_logits(self._mqa_event(scale="c10::Unknown"))
+        assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_fp8_mqa_logits_needs_annotation(self):
+        model = aext.sglang_fp8_mqa_logits(self._mqa_event(annotation="NA"))
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+        assert model.get_maf_type() is None
+
+    # -- sglang_gfx950_fused_indexer -------------------------------------------
+
+    def _gfx_event(self, rows=2, ctx=100, annotation="", page_dtype="int"):
+        hidden, q_lora = 64, 32
+        return {
+            "annotation": annotation or _sglang_step(rows, ctx),
+            "args": {
+                "Input Dims": [
+                    [rows, hidden],
+                    [rows, q_lora],
+                    [rows],
+                    [rows],
+                    [10, 64, 132],
+                    [10, 64 * 132],
+                    [rows],
+                    [rows],
+                    [rows, 4],
+                ],
+                "Input type": [
+                    self.BF16,
+                    self.BF16,
+                    "long int",
+                    "long int",
+                    self.FP8,
+                    self.FP8,
+                    "int",
+                    "int",
+                    page_dtype,
+                ],
+            },
+        }
+
+    def test_gfx950_fused_indexer_flops_and_bytes(self):
+        model = aext.sglang_gfx950_fused_indexer(self._gfx_event())
+        rows, ctx, H, D, topk, hidden, q_lora = 2, 100, 32, 128, 2048, 64, 32
+        scored = rows * ctx - (rows * rows - rows) // 2
+        p = model.param_details
+        assert (p["H_Q"], p["d_h_qk"], p["scored_pairs"]) == (H, D, scored)
+        gemv = 2 * rows * (q_lora * H * D + hidden * (D + H))
+        assert model.flops() == scored * H * 2 * D + gemv
+        scoring = (
+            rows * H * (D * 1 + 4)  # fp8 q + fp32 head gate
+            + (ctx - rows) * (D + 4) * 1  # cached keys + scales
+            + scored * 4 * 2  # fp32 logits written, read by top-k
+            + rows * topk * 4  # int32 top-k ids
+        )
+        prep = (
+            (H * D * q_lora + (D + H) * hidden) * 2  # bf16 projection weights
+            + rows * (hidden + q_lora) * 2  # x, q_lora
+            + rows * (H * D + D + H) * 2 * 2  # q_proj, kw written then read
+            + rows * H * (D * 1 + 4)  # q + head gate written by node 2
+            + rows * (D + 4) * 1  # k into the cache
+            + ctx / 64 * 4  # page table
+        )
+        assert model.bytes() == scoring + prep
+        assert model.get_compute_precision() == "fp8"
+
+    def test_gfx950_fused_indexer_unknown_page_dtype_gives_no_bytes(self):
+        model = aext.sglang_gfx950_fused_indexer(
+            self._gfx_event(page_dtype="c10::Unknown")
+        )
+        assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_gfx950_fused_indexer_short_input_types_is_no_perf(self):
+        event = self._gfx_event()
+        event["args"]["Input type"] = event["args"]["Input type"][:8]
+        model = aext.sglang_gfx950_fused_indexer(event)
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_gfx950_fused_indexer_needs_annotation(self):
+        model = aext.sglang_gfx950_fused_indexer(self._gfx_event(annotation="NA"))
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_maf_type() is None
+
+    # -- rocm_aiter_sparse_attn_indexer (vLLM) ----------------------------------
+
+    def _vllm_indexer_event(self, index_topk="4"):
+        return {
+            "annotation": (
+                "execute_1_context_1(sq4sk10sqsq16sqsk40)"
+                "_generation_0(sq0sk0sqsq0sqsk0)"
+            ),
+            "args": {
+                "Input Dims": [[], [], [64, 1, 132], [4, 8, 128], [4, 128]],
+                "Input type": ["", "", "unsigned char", self.FP8, self.BF16],
+                "Concrete Inputs": [""] * 8 + [index_topk],
+            },
+        }
+
+    def test_vllm_sparse_attn_indexer_flops_and_bytes(self):
+        model = aext.rocm_aiter_sparse_attn_indexer(self._vllm_indexer_event())
+        scored = 40 - (16 - 4) // 2
+        assert model.param_details["scored_pairs"] == scored
+        assert model.flops() == scored * 8 * 2 * 128
+        topk = min(4, 10 / 4)  # top-k capped by the average context
+        assert model.bytes() == (
+            4 * 8 * (128 * 1 + 4)  # fp8 q + fp32 weights
+            + (10 - 4) * 132  # cached keys + scales
+            + 4 * 128 * 2  # bf16 current-chunk keys
+            + 4 * topk * 4  # int32 top-k list
+        )
+
+    def test_vllm_sparse_attn_indexer_without_index_topk(self):
+        model = aext.rocm_aiter_sparse_attn_indexer(
+            self._vllm_indexer_event(index_topk="")
+        )
+        assert model.param_details["index_topk"] == 0
+        assert model.param_details["topk_bytes"] == 4 * (10 / 4) * 4
+
+    # -- annotation with no query tokens (c_sq == g_sq == 0) --------------------
+
+    _ZERO_STEP = "execute_1_context_0(sq0sk0sqsq0sqsk0)_generation_0(sq0sk0sqsq0sqsk0)"
+
+    @pytest.mark.parametrize(
+        "cls_name, make_event",
+        [
+            ("rocm_aiter_sparse_attn_indexer", "_vllm_indexer_event"),
+            ("sglang_fp8_mqa_logits", "_mqa_event"),
+            ("sglang_gfx950_fused_indexer", "_gfx_event"),
+        ],
+    )
+    def test_indexer_zero_annotation_raises(self, cls_name, make_event):
+        event = getattr(self, make_event)()
+        event["annotation"] = self._ZERO_STEP
+        model = getattr(aext, cls_name)(event)
+        with pytest.raises(NotImplementedError):
+            model.flops()
+
+    def test_mqa_logits_mxfp4_zero_annotation_raises(self):
+        event = TestPerfModelExtensions._mqa_logits_event(self._ZERO_STEP)
+        model = aext.pa_mqa_logits_mxfp4(event)
+        with pytest.raises(NotImplementedError):
+            model.flops()
+
+    def test_sparse_mla_zero_annotation_is_no_perf(self):
+        model = aext.sglang_triton_sparse_mla_fwd(
+            self._sparse_mla_event(annotation=self._ZERO_STEP)
+        )
+        assert model.flops() is None
+        assert model.bytes() is None
