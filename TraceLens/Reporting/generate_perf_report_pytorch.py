@@ -20,6 +20,7 @@ from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.IdleTimeAnalyser import IdleThresholds, IdleTimeAnalyser
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
 from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,
     resolve_gpu_arch,
@@ -1116,7 +1117,10 @@ def generate_perf_report_pytorch(
         tree=perf_analyzer.tree,
         dfs=dict_name2df,
         framework="pytorch",
-        trace_constants=perf_analyzer.trace_constants,
+        missing_trace_constants=missing_trace_constants(
+            perf_analyzer.tree, perf_analyzer.trace_constants
+        ),
+        model_config_source=perf_analyzer.trace_constants.source,
     ).log_findings()
 
     write_report_outputs(

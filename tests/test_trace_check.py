@@ -11,6 +11,7 @@ import pytest
 from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.TraceUtils.utils.trace_check import Status
+from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
 
 
@@ -1008,10 +1009,19 @@ class TestTraceConstantsAvailable:
         return _build_tree(events)
 
     @staticmethod
-    def _findings(tree, constants=NO_TRACE_CONSTANTS):
-        report = trace_check.run_trace_checks(
-            pre_report=False, tree=tree, framework="pytorch", trace_constants=constants
+    def _run(tree, constants=NO_TRACE_CONSTANTS):
+        # What the PyTorch reports pass: the tree's missing constants and the config.
+        return trace_check.run_trace_checks(
+            pre_report=False,
+            tree=tree,
+            framework="pytorch",
+            missing_trace_constants=missing_trace_constants(tree, constants),
+            model_config_source=constants.source,
         )
+
+    @classmethod
+    def _findings(cls, tree, constants=NO_TRACE_CONSTANTS):
+        report = cls._run(tree, constants)
         assert "_check_trace_constants_available" in report.ran_checks
         return [
             f
@@ -1058,10 +1068,7 @@ class TestTraceConstantsAvailable:
         }
 
     def test_every_json_entry_has_details(self):
-        tree = self._tree("fused_k_norm_rope_q_flashmla")
-        report = trace_check.run_trace_checks(
-            pre_report=False, tree=tree, framework="pytorch"
-        )
+        report = self._run(self._tree("fused_k_norm_rope_q_flashmla"))
         entries = report.to_json_dict()
         assert all(set(e) == {"status", "message", "details"} for e in entries.values())
         assert entries["_check_kernels_dropped_correlation"]["details"] == ""

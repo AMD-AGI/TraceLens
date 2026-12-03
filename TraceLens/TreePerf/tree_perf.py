@@ -206,6 +206,24 @@ def _perf_model_init_kwargs(
     return kwargs
 
 
+def missing_trace_constants(tree, trace_constants):
+    """Op name -> model-config keys its perf model reads that ``trace_constants`` lacks.
+
+    Only ops whose perf model declares ``TRACE_CONSTANTS`` can appear.
+    """
+    missing_by_op = {}
+    for name in sorted({event["name"] for event in tree.events}):
+        perf_model_class = resolve_perf_model_class(name)
+        missing = [
+            constant.CONFIG_KEY
+            for constant in getattr(perf_model_class, "TRACE_CONSTANTS", ())
+            if trace_constants.get(constant) is None
+        ]
+        if missing:
+            missing_by_op[name] = missing
+    return missing_by_op
+
+
 def event_process_thread_names(tree, event):
     """The unified perf table's ``process_name`` / ``process_label`` / ``thread_name`` of ``event``."""
     meta = tree.metadata.get(event.get("pid"), {})

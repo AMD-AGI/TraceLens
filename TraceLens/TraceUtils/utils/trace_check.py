@@ -29,8 +29,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
-from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
@@ -444,27 +442,18 @@ def _check_kernels_dropped_correlation(ctx) -> List[TraceCheck]:
 
 
 def _check_trace_constants_available(ctx) -> List[TraceCheck]:
-    """Warn when ops use perf models whose model constants the run does not have."""
-    tree = ctx.get("tree")
-    if tree is None:
-        return []
-    constants = ctx["trace_constants"]
-    missing_by_op: Dict[str, List[str]] = {}
-    for name in sorted({e["name"] for e in tree.events}):
-        cls = resolve_perf_model_class(name)
-        missing = [
-            c.CONFIG_KEY
-            for c in getattr(cls, "TRACE_CONSTANTS", ())
-            if constants.get(c) is None
-        ]
-        if missing:
-            missing_by_op[name] = missing
+    """Warn when ops use perf models whose model constants the run does not have.
+
+    ``missing_trace_constants`` maps each such op to the config keys it lacks;
+    ``model_config_source`` is the ``--model`` config it was checked against.
+    """
+    missing_by_op = ctx["missing_trace_constants"]
     if not missing_by_op:
         return []
-    if constants.source:
+    if ctx["model_config_source"]:
         message = (
             "Performance models need model constants missing from "
-            f"{constants.source}."
+            f"{ctx['model_config_source']}."
         )
     else:
         message = (
@@ -820,7 +809,8 @@ def run_trace_checks(
     tree=None,
     dfs: Optional[Dict] = None,
     attn_cfg: Optional[AttnCountConfig] = None,
-    trace_constants: TraceConstants = NO_TRACE_CONSTANTS,
+    missing_trace_constants: Optional[Dict[str, List[str]]] = None,
+    model_config_source: str = "",
 ) -> TraceCheckReport:
     """Run trace checks.
 
@@ -829,7 +819,9 @@ def run_trace_checks(
             checks (including post-tree checks that need the built tree).
         tree: A built TraceToTree (for post-report correlation-ID kernel drop check).
         dfs: Report DataFrames (required for post-report DataFrame checks).
-        trace_constants: The model constants the perf models read (``--model``).
+        missing_trace_constants: Op name -> model-config keys its perf model needs
+            and the run lacks (``tree_perf.missing_trace_constants``).
+        model_config_source: The ``--model`` config those keys were looked up in.
 
     Basic checks always run. Detailed checks run when
     ``TRACELENS_DETAILED_QUALITY_CHECKS=1`` is set. Checks are filtered
@@ -849,7 +841,8 @@ def run_trace_checks(
         "dfs": dfs,
         "sheets": sheets,
         "attn_cfg": attn_cfg or AttnCountConfig(),
-        "trace_constants": trace_constants,
+        "missing_trace_constants": missing_trace_constants,
+        "model_config_source": model_config_source,
     }
 
     for fn, is_pre_report, is_detailed, check_fw in CHECK_REGISTRY:
