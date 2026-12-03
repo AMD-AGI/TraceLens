@@ -1738,7 +1738,7 @@ class TreePerfAnalyzer:
 
         find_main_bwd_ops(autograd_wrapper)
 
-        is_sole_bwd = len(bwd_ops_in_wrapper) == 1
+        is_sole_bwd = bwd_ops_in_wrapper == [event["UID"]]
         return fwd_event, is_sole_bwd
 
     def _is_sole_bwd_with_fwd_perf_model(self, event):
@@ -1756,8 +1756,6 @@ class TreePerfAnalyzer:
         # frames below a recursing backward op, and synthetic ops (per-kernel
         # copies that inherit its ``parent``), would otherwise resolve the same
         # autograd wrapper and each borrow the whole backward's metrics.
-        if self.event_to_category(event) != "cpu_op" or event.get("is_synthetic_op"):
-            return False
 
         fwd_event, is_sole_bwd = self._get_linked_fwd_event(event)
         if not fwd_event or not is_sole_bwd:
