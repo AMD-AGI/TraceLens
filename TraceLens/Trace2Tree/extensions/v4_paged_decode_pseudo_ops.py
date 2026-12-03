@@ -9,8 +9,9 @@
 For each ``sparse_attn_v4_paged_decode`` python_function, wrap its children in a
 ``pseudo_v4_paged_decode_{mode}`` op: walk up to the enclosing
 ``aiter::v4_attention_with_output`` (shape donor), detect the mode (SWA / CSA /
-HCA) and geometry (H_Q, d_h) from its kernels, and stamp variant config as
-``extra_args`` for the perf model.
+HCA) and geometry (H_Q, d_h) from its kernels, and stamp them as ``extra_args``
+for the perf model. Model constants (window, index budget) come from the model
+config through ``TraceConstants``, not from here.
 
 Works for both DeepSeek-V4-Flash (TP=1) and DeepSeek-V4-Pro (TP=4); mode mix and
 head count are detected from the trace.
@@ -44,17 +45,13 @@ def create_pseudo_ops_v4_paged_decode(trace_tree):
         )
         return
 
-    model_name = os.environ.get("TL_MODEL")
     tp = _safe_int(os.environ.get("TL_TP"), default=1)
-    logger.info(
-        f"Processing {len(py_funcs)} V4 sparse paged-decode ops "
-        f"(model_name={model_name!r}, tp={tp})"
-    )
+    logger.info(f"Processing {len(py_funcs)} V4 sparse paged-decode ops (tp={tp})")
 
     # Stable program order for layer-id metadata.
     py_funcs.sort(key=lambda e: (e.get("pid", 0), e.get("tid", 0), e.get("ts", 0)))
     for call_idx, py_func_evt in enumerate(py_funcs):
-        _create_pseudo_op(trace_tree, py_func_evt, model_name, tp, call_idx)
+        _create_pseudo_op(trace_tree, py_func_evt, tp, call_idx)
 
 
 def _find_sparse_decode_python_funcs(trace_tree):
@@ -113,7 +110,7 @@ def _safe_int(value, default=None):
         return default
 
 
-def _create_pseudo_op(trace_tree, py_func_evt, model_name, tp, call_idx):
+def _create_pseudo_op(trace_tree, py_func_evt, tp, call_idx):
     v4_attn_evt = _find_v4_attn_ancestor(trace_tree, py_func_evt)
     if v4_attn_evt is None:
         logger.warning(
@@ -136,7 +133,6 @@ def _create_pseudo_op(trace_tree, py_func_evt, model_name, tp, call_idx):
     extra_args = {
         "v4_mode": mode,
         "v4_call_index": call_idx,
-        "v4_model_name": model_name,
         "v4_tp": tp,
     }
     if H_Q is not None:

@@ -48,6 +48,7 @@ Generate a multi-sheet Excel report from a PyTorch (`torch.profiler`) trace.
 | `--enable_pseudo_ops` | off | Add pseudo-ops to the tree to isolate specific kernels, for example FusedMoE. |
 | `--group_by_num_kernels` | off | Group by number of kernels in summary tables. |
 | `--inductor_cache_dir` | auto | TorchInductor cache directory for Triton kernel metadata. Defaults to `$TORCHINDUCTOR_CACHE_DIR`, `~/.cache/torchinductor`, or `/tmp/torchinductor_<user>`. |
+| `--model` | None | Hugging Face model id, local checkpoint directory, or `config.json` of the traced model. Used to populate model architecture constants in performance models. See [TraceLens model constants for performance models](trace-constants.md). |
 | `--detect_recompute` | off | Detect activation recomputation and add an `is_recompute` column. |
 | `--include_overlap_info` | off | Add kernel-overlap sheets. |
 | `--include_first_occurrence_time` | off | Add `first_occurrence_time` to `ops_unique_args`: earliest launcher timestamp per group, relative to the minimum in the table. |
@@ -69,6 +70,7 @@ Inference-oriented variant of the PyTorch report.
 | `--capture_folder` | None | Path to the capture-trace folder. |
 | `--comparison_capture_folder` | None | Path to the capture-trace folder for the comparison trace. |
 | `--include_overlap_info` | off | Add `*_kl_overlap` sheets when data exists. |
+| `--model` | None | Hugging Face model id, local checkpoint directory, or `config.json` of the traced model; supplies model constants to perf models, as in `TraceLens_generate_perf_report_pytorch`. |
 
 Shares most options with `TraceLens_generate_perf_report_pytorch` (output
 paths, short-kernel study, roofline/Origami, comparison, call stack). Run with

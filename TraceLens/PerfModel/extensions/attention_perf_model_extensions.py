@@ -9,9 +9,21 @@ Performance models for pseudo-op extensions.
 """
 
 from TraceLens.PerfModel import perf_model
+from TraceLens.PerfModel.trace_constants import (
+    HeadDim,
+    IndexTopK,
+    KvLoraRank,
+    LinearNumKeyHeads,
+    LinearNumValueHeads,
+    NumAttentionHeads,
+    QkRopeHeadDim,
+    SlidingWindow,
+    NO_TRACE_CONSTANTS,
+)
 from TraceLens.PerfModel.utils import (
     dense_counted_tensor,
     name2bpe,
+    optional_int,
     torch_dtype_map,
 )
 from TraceLens.TraceUtils.utils.annotation_utils import (
@@ -60,9 +72,10 @@ class InferenceAttention:
         "g_sqsk",
     )
 
-    def __init__(self, event, arch=None):
+    def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
         self.event = event
         self.arch = arch
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
         self.B = self.param_details["B"]
         self.N_Q = self.param_details["N_Q"]
@@ -338,6 +351,18 @@ class InferenceAttention:
         return "matrix"
 
 
+def _v4_window_and_index_topk(args, trace_constants):
+    """DeepSeek-V4 sliding window and CSA index budget: the ``v4_window`` /
+    ``v4_index_topk`` event args, else the model config; None for one stated by
+    neither."""
+    window = args.get("v4_window") or trace_constants.get(SlidingWindow)
+    index_topk = args.get("v4_index_topk") or trace_constants.get(IndexTopK)
+    return (
+        None if window is None else int(window),
+        None if index_topk is None else int(index_topk),
+    )
+
+
 class _V4PagedDecodeBase(InferenceAttention):
     """Base perf model for the DeepSeek-V4 sparse paged-decode pseudo ops.
 
@@ -345,43 +370,21 @@ class _V4PagedDecodeBase(InferenceAttention):
     generation (``g_*``) terms remain, and KV cache is modeled as bf16. Per-mode KV span (``sliding_window``) is set by ``MODE``:
     ``swa`` = window, ``csa`` = window + min(ctx / CSA stride, index_topk)
     compressed slots, ``hca`` = window + hierarchical-compressed history.
+
+    The window and CSA index budget come from the ``v4_window`` /
+    ``v4_index_topk`` event args when stamped, else the model config
+    (``SlidingWindow``, ``IndexTopK``). The head count and head dim the
+    injector could not read from the kernel name come from the model config
+    (``NumAttentionHeads``, ``HeadDim``). Without them the op is no-perf.
     """
 
     MODE = "swa"
+    TRACE_CONSTANTS = (NumAttentionHeads, HeadDim, SlidingWindow, IndexTopK)
 
     CSA_COMPRESS_STRIDE = 4
     HCA_COMPRESS_STRIDE = 128
 
-    # Hardcoded per-variant scalars not recoverable from a single decode op:
-    #   index_topk = sparse indexer budget, window = sliding-window size,
-    #   n_heads = global query-head count (H_Q fallback = n_heads // tp),
-    #   d_h = head dim fallback.
-    _CONFIGS = {
-        "DeepSeek-V4-Pro": {
-            "index_topk": 1024,
-            "window": 128,
-            "n_heads": 128,
-            "d_h": 512,
-        },
-        "DeepSeek-V4-Flash": {
-            "index_topk": 512,
-            "window": 128,
-            "n_heads": 64,
-            "d_h": 512,
-        },
-    }
-
-    @classmethod
-    def _config_for(cls, model_name):
-        """Config for a DeepSeek-V4 variant (substring match, Flash fallback)."""
-        if model_name:
-            for key, cfg in cls._CONFIGS.items():
-                if key.lower() in str(model_name).lower():
-                    return cfg
-        return cls._CONFIGS["DeepSeek-V4-Flash"]
-
-    @classmethod
-    def get_param_details(cls, event):
+    def get_param_details(self, event):
         try:
             args = event.get("args") or {}
             annotation = str(event.get("annotation"))
@@ -390,14 +393,13 @@ class _V4PagedDecodeBase(InferenceAttention):
             # Decode-only kernel: drop any context (prefill) aggregates
             stats["c_sq"] = stats["c_sk"] = stats["c_sqsq"] = stats["c_sqsk"] = 0
 
-            model_name = args.get("v4_model_name")
-            cfg = cls._config_for(model_name)
-
+            constants = self.trace_constants
             H_Q = args.get("v4_H_Q")
             if not H_Q:
+                n_heads = constants.get(NumAttentionHeads)
                 tp = args.get("v4_tp") or 1
-                H_Q = max(1, cfg["n_heads"] // int(tp))
-            d_h = args.get("v4_d_h") or cfg["d_h"]
+                H_Q = max(1, n_heads // int(tp))
+            d_h = args.get("v4_d_h") or constants.get(HeadDim)
             H_Q = int(H_Q)
             d_h = int(d_h)
 
@@ -406,9 +408,12 @@ class _V4PagedDecodeBase(InferenceAttention):
             if dims and dims[0] and len(dims[0]) >= 1:
                 N_Q = dims[0][0] or N_Q
 
-            window = int(args.get("v4_window") or cfg["window"])
-            index_topk = int(args.get("v4_index_topk") or cfg["index_topk"])
-            sliding_window = cls._sliding_window(stats, window, index_topk)
+            window, index_topk = _v4_window_and_index_topk(args, constants)
+            if window is None or (self.MODE == "csa" and index_topk is None):
+                raise ValueError(
+                    "sliding_window / index_topk missing from event and model config"
+                )
+            sliding_window = self._sliding_window(stats, window, index_topk)
 
             return {
                 "B": 1,
@@ -483,16 +488,18 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
     so the attended KV comes from the step annotation: ``min(ctx, window)``
     window rows plus ``min(ctx // 4, index_topk)`` CSA rows. Only CSA layers
     (``v4_mode == "csa"``, stamped by the injector) are modeled; HCA and
-    SWA-only layers launch the same kernel and are no-perf.
+    SWA-only layers launch the same kernel and are no-perf. ``window`` and
+    ``index_topk`` come from the ``v4_window`` / ``v4_index_topk`` event args,
+    else the model config (``SlidingWindow``, ``IndexTopK``); without them the
+    op is no-perf.
     """
+
+    TRACE_CONSTANTS = (SlidingWindow, IndexTopK)
 
     _KV_RECORD_BYTES = 576
     _INDEX_BYTES = 4
-    WINDOW = 128
-    INDEX_TOPK = 1024
 
-    @classmethod
-    def get_param_details(cls, event):
+    def get_param_details(self, event):
         try:
             args = event.get("args") or {}
             dims = args.get("Input Dims") or []
@@ -514,11 +521,12 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
             ann = IterationAnnotation(str(event.get("annotation")))
             if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
                 raise ValueError
-            window = int(args.get("v4_window") or cls.WINDOW)
-            index_topk = int(args.get("v4_index_topk") or cls.INDEX_TOPK)
+            window, index_topk = _v4_window_and_index_topk(args, self.trace_constants)
+            if window is None or index_topk is None:
+                raise ValueError
             mean_ctx = int(ann.g_sk // ann.g_sq)
             attended = min(mean_ctx, window) + min(
-                mean_ctx // cls.CSA_COMPRESS_STRIDE, index_topk
+                mean_ctx // self.CSA_COMPRESS_STRIDE, index_topk
             )
             live = min(ann.g_sq, tokens)
             details = {
@@ -825,20 +833,25 @@ class mla_tilelang_sparse_fwd(InferenceAttention):
     inference: sglang).
 
     Indices topk from ``Input Dims[2][-1]`` → ``sliding_window`` /
-    :meth:`InferenceAttention._cap_gen_kv`.
+    :meth:`InferenceAttention._cap_gen_kv`. The V latent dim ``d_h_v`` is
+    ``Concrete Inputs[4]``, else the model config's ``kv_lora_rank``; without
+    either the op is no-perf.
     """
 
-    @staticmethod
-    def get_param_details(event):
+    TRACE_CONSTANTS = (KvLoraRank,)
+
+    def get_param_details(self, event):
         params = InferenceAttention.get_param_details(event)
         if params.get("_no_perf"):
             return params
-        concrete = event.get("Concrete Inputs", [])
-        if len(concrete) < 5:
-            params["d_h_v"] = 512
-        else:
-            params["d_h_v"] = int(concrete[4])
         args = event.get("args") or {}
+        concrete = args.get("Concrete Inputs") or []
+        d_h_v = optional_int(concrete[4]) if len(concrete) > 4 else None
+        if d_h_v is None:
+            d_h_v = self.trace_constants.get(KvLoraRank)
+        if d_h_v is None:
+            return InferenceAttention.no_perf_param_details()
+        params["d_h_v"] = d_h_v
         dims = args.get("Input Dims") or []
         if len(dims) <= 2 or len(dims[2]) < 1:
             return InferenceAttention.no_perf_param_details()
@@ -929,8 +942,10 @@ class gdn_attention_core(InferenceAttention):
     per token.  There is no KV cache — compute per token is O(d_v * d_k)
     regardless of past context length.
 
-    Head relationship: num_v_heads = 2 * num_k_heads.  Multiple v-heads share
-    one q/k head.
+    Head relationship: multiple v-heads share one q/k head, in the ratio of the
+    model config's ``linear_num_value_heads`` to ``linear_num_key_heads``
+    (``LinearNumValueHeads`` / ``LinearNumKeyHeads``); without them the op is
+    no-perf.
 
     Input Dims layout:
         [0] mixed_qkv       [T, 2*H_K*d_k + H_V*d_v]
@@ -947,14 +962,20 @@ class gdn_attention_core(InferenceAttention):
         total:           7 * d_v * d_k
     """
 
-    def __init__(self, event, arch=None):
-        super().__init__(event, arch)
+    TRACE_CONSTANTS = (LinearNumKeyHeads, LinearNumValueHeads)
+
+    def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
+        super().__init__(event, arch, trace_constants)
         self.H_V = self.param_details["H_V"]
         self.d_k = self.param_details["d_h_qk"]
         self.d_v = self.param_details["d_h_v"]
 
-    @staticmethod
-    def get_param_details(event):
+    def get_param_details(self, event):
+        num_k_heads = self.trace_constants.get(LinearNumKeyHeads)
+        num_v_heads = self.trace_constants.get(LinearNumValueHeads)
+        if num_k_heads is None or num_v_heads is None:
+            return {**InferenceAttention.no_perf_param_details(), "H_V": 0}
+
         stats = IterationAnnotation(str(event.get("annotation"))).chunk_stats()
         c_sq = stats["c_sq"]
         g_sq = stats["g_sq"]
@@ -964,7 +985,10 @@ class gdn_attention_core(InferenceAttention):
         H_V = input_dims[1][1]  # num_v_heads / tp
         d_v = input_dims[3][2]  # head_v_dim
 
-        H_K = H_V // 2
+        H_K = H_V * num_k_heads // num_v_heads
+        if H_K <= 0:
+            # Fewer than one key head per rank: the per-rank head ratio is unknown.
+            return {**InferenceAttention.no_perf_param_details(), "H_V": 0}
         key_dim_tp = (D - H_V * d_v) // 2
         d_k = key_dim_tp // H_K
 
@@ -1013,6 +1037,8 @@ class gdn_attention_core(InferenceAttention):
         return total_tokens * elems_per_token * bytes_per_element
 
     def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
         total_tokens = self.param_details["c_sq"] + self.param_details["g_sq"]
         if total_tokens == 0:
             raise NotImplementedError(
@@ -1021,6 +1047,8 @@ class gdn_attention_core(InferenceAttention):
         return self._gdn_flops_func(self.H_V, self.d_k, self.d_v, total_tokens)
 
     def bytes(self, bytes_per_element=2):
+        if self.param_details.get("_no_perf"):
+            return None
         total_tokens = self.param_details["c_sq"] + self.param_details["g_sq"]
         return self._gdn_bytes_func(
             self.H_V, self.d_k, self.d_v, total_tokens, bytes_per_element
@@ -1047,13 +1075,15 @@ class mla_decode_v4_asm(InferenceAttention):
     with a sq/sk step annotation the attended KV rows come from the annotated
     context: ``min(ctx, window)`` plus ``ctx / stride`` compressed rows, where
     the layer (SWA / CSA / HCA) is inferred from the per-request index
-    capacity. The buffer length remains the upper bound and the fallback.
-    ``v4_window`` / ``v4_index_topk`` event args override the defaults.
+    capacity. The window and index budget come from the ``v4_window`` /
+    ``v4_index_topk`` event args, else the model config; without either, the
+    buffer length, which remains the upper bound, is the fallback.
+    The query head dim must match the config's ``head_dim`` and the KV rope
+    dim falls back to its ``qk_rope_head_dim``; without them the op is no-perf.
     """
 
-    WINDOW = 128
-    # Upper bound on the CSA index budget; only separates CSA from HCA capacity.
-    MAX_INDEX_TOPK = 1024
+    TRACE_CONSTANTS = (HeadDim, QkRopeHeadDim, SlidingWindow, IndexTopK)
+
     INDEX_ALIGN = 64
     COMPRESS_STRIDE = {
         "swa": None,
@@ -1070,8 +1100,7 @@ class mla_decode_v4_asm(InferenceAttention):
             return "csa"
         return "hca"
 
-    @classmethod
-    def _live_kv(cls, event, capacity, num_seqs):
+    def _live_kv(self, event, capacity, num_seqs):
         """Attended KV rows from the step annotation, or None without one."""
         annotation = event.get("annotation")
         if not annotation or num_seqs <= 0:
@@ -1079,14 +1108,16 @@ class mla_decode_v4_asm(InferenceAttention):
         ann = IterationAnnotation(str(annotation))
         if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
             return None
-        args = event.get("args") or {}
-        window = int(args.get("v4_window") or cls.WINDOW)
-        index_topk = int(args.get("v4_index_topk") or cls.MAX_INDEX_TOPK)
+        window, index_topk = _v4_window_and_index_topk(
+            event.get("args") or {}, self.trace_constants
+        )
+        if window is None or index_topk is None:
+            return None
         capacity_per_req = capacity // num_seqs
-        mode = cls._layer_mode(capacity_per_req, window, index_topk)
+        mode = self._layer_mode(capacity_per_req, window, index_topk)
         mean_ctx = ann.g_sk / ann.g_sq
         per_req = min(math.ceil(mean_ctx), window)
-        stride = cls.COMPRESS_STRIDE[mode]
+        stride = self.COMPRESS_STRIDE[mode]
         if stride:
             per_req += math.ceil(mean_ctx / stride)
         per_req = min(per_req, capacity_per_req)
@@ -1106,12 +1137,11 @@ class mla_decode_v4_asm(InferenceAttention):
                 return base
         return None
 
-    @classmethod
-    def get_param_details(cls, event):
+    def get_param_details(self, event):
         args = event.get("args", {})
         dims = args.get("Input Dims") or []
         types = args.get("Input type") or []
-        base = cls._buffer_base(dims)
+        base = self._buffer_base(dims)
         if base is None or len(dims[0]) != 3 or len(dims[2]) != 4 or not dims[6]:
             return add_logical_batch_size(
                 InferenceAttention.no_perf_param_details(), event
@@ -1121,30 +1151,33 @@ class mla_decode_v4_asm(InferenceAttention):
         kv_capacity = dims[6][0] * page_size
         q_tokens, h_q, d_qk = dims[0]
         d_v = dims[base + 2][-1]
-        ints = []
-        for item in args.get("Concrete Inputs") or []:
-            if item in ("", None):
-                continue
-            try:
-                ints.append(int(item))
-            except (TypeError, ValueError):
-                continue
+        ints = [
+            n
+            for n in (optional_int(v) for v in args.get("Concrete Inputs") or [])
+            if n is not None
+        ]
         max_seqlen_q = ints[0] if ints else 1
         num_kv_splits = ints[2] if len(ints) > 2 else 1
         write_valid = len(ints) > 3 and ints[3] == 1
+        kv_rope_dim = (
+            dims[3][-1]
+            if len(dims) > 3 and dims[3]
+            else self.trace_constants.get(QkRopeHeadDim)
+        )
         if (
             page_size != 1
             or h_kv != 1
             or max_seqlen_q != 1
             or q_tokens <= 0
             or kv_capacity <= 0
-            or d_qk != 512
+            or d_qk != self.trace_constants.get(HeadDim)
+            or kv_rope_dim is None
         ):
             return add_logical_batch_size(
                 InferenceAttention.no_perf_param_details(), event
             )
         num_seqs = dims[5][0] - 1 if dims[5] else 0
-        live = cls._live_kv(event, kv_capacity, num_seqs)
+        live = self._live_kv(event, kv_capacity, num_seqs)
         num_kv, kv_mode = kv_capacity, None
         if live is not None:
             kv_mode, num_kv = live
@@ -1187,7 +1220,7 @@ class mla_decode_v4_asm(InferenceAttention):
                 else 0
             ),
             "rope_elems": math.prod(dims[1]) if len(dims) > 1 and dims[1] else 0,
-            "kv_rope_dim": dims[3][-1] if len(dims) > 3 and dims[3] else 64,
+            "kv_rope_dim": kv_rope_dim,
         }
         return add_logical_batch_size(details, event)
 
@@ -1232,12 +1265,15 @@ class mla_decode_v4_asm(InferenceAttention):
         return super().get_maf_type()
 
 
-class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
+class mla_decode_v4_stage2_asm:
     """
     Performance model for AITER's _fwd_kernel_stage2_asm.
 
     Merges the FP32 split partials and LSEs written by mla_decode_v4_asm
-    into the BF16 output. For each query, head, and split the kernel
+    into the BF16 output. The launch has no arguments of its own; the
+    ``mla_v4_stage2_shapes`` injector copies ``mla_decode_v4_asm``'s, and only
+    the split partials, LSEs, output and split count are read from them, so
+    no model constants are needed. For each query, head, and split the kernel
     rescales the accumulator (D multiplies), blends in the partial
     (D multiplies and D adds), and updates the running maximum and LSE
     (2 exp, 2 sub, 1 max, 2 flops). It then divides the accumulator by
@@ -1254,6 +1290,54 @@ class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
         bytes_output  = numel(output) * 2
         Total         = bytes_partial + bytes_lse + bytes_output
     """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        base = mla_decode_v4_asm._buffer_base(dims)
+        if base is None or len(dims[0]) != 3 or len(dims[2]) != 4 or not dims[6]:
+            return add_logical_batch_size({"_no_perf": True}, event)
+        page_size = dims[2][1]
+        h_kv = dims[2][2]
+        kv_capacity = dims[6][0] * page_size
+        q_tokens, h_q, _ = dims[0]
+        ints = [
+            n
+            for n in (optional_int(v) for v in args.get("Concrete Inputs") or [])
+            if n is not None
+        ]
+        max_seqlen_q = ints[0] if ints else 1
+        # The launches mla_decode_v4_asm models: single-query decode over a page-size-1,
+        # single-head KV cache. Its head-dim and KV-rope checks are left out because
+        # the merge reads neither.
+        if (
+            page_size != 1
+            or h_kv != 1
+            or max_seqlen_q != 1
+            or q_tokens <= 0
+            or kv_capacity <= 0
+        ):
+            return add_logical_batch_size({"_no_perf": True}, event)
+        details = {
+            "q_tokens": q_tokens,
+            "H_Q": h_q,
+            "d_h_v": dims[base + 2][-1],
+            "num_kv_splits": ints[2] if len(ints) > 2 else 1,
+            "buffer_base": base,
+            "split_shape": dims[base],
+            "lse_shape": dims[base + 1],
+            "out_shape": dims[base + 2],
+        }
+        return add_logical_batch_size(details, event)
 
     def flops(self):
         p = self.param_details
@@ -1273,6 +1357,16 @@ class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
             math.prod(p["split_shape"]) * 4
             + math.prod(p["lse_shape"]) * 4
             + math.prod(p["out_shape"]) * 2
+        )
+
+    def flops_bwd(self):
+        raise NotImplementedError(
+            "Backward pass for MLA decode stage 2 is not defined."
+        )
+
+    def bytes_bwd(self):
+        raise NotImplementedError(
+            "Backward pass for MLA decode stage 2 is not defined."
         )
 
     def get_compute_precision(self):
@@ -1584,29 +1678,39 @@ class sgl_kernel_deepseek_v4_topk_transform_512:
         [0] score (rows, L_max) — dtype score
         [1] lengths (rows,) — int
         [2] src/aux indices — int
-        [3] dst / topk indices (rows, topk) — int; ``topk`` from this width
+        [3] dst / topk indices (rows, topk) — int; ``topk`` from this width,
+            else the model config's ``index_topk`` (no-perf without either)
     Non-tensor: step annotation supplies causal sq/sk; valid score traffic is
     compressed by the CSA indexer stride (see ``_compressed_indexer_valid_scores``).
     """
 
     category = "InferenceAttention"
     bwd_category = None
+    TRACE_CONSTANTS = (IndexTopK,)
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(
+        self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
+    ):
         self.event = event
         self.arch = arch
         self.python_path = python_path
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
 
-    @staticmethod
-    def get_param_details(event):
+    def get_param_details(self, event):
         try:
             stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
             dims = event["args"]["Input Dims"]
             types = event["args"]["Input type"]
             rows = dims[0][0]
             # topk from dst page-table width (Flash 512 / Pro 1024), not the op name.
-            topk = dims[3][1] if len(dims) > 3 and dims[3] and len(dims[3]) > 1 else 512
+            topk = (
+                dims[3][1]
+                if len(dims) > 3 and dims[3] and len(dims[3]) > 1
+                else self.trace_constants.get(IndexTopK)
+            )
+            if topk is None:
+                raise ValueError("index_topk missing from model config")
             params = {
                 "rows": rows,
                 "topk": topk,
@@ -1743,20 +1847,25 @@ class fused_k_norm_rope_q_flashmla:
     FlashMLA fused K-RMSNorm + RoPE + Q prep
     (`fused_k_norm_rope_q_flashmla` / `fused_k_norm_rope_flashmla_with_q`).
 
-    Geometry from injector stamps (tokens, head_dim=512, rope_dim=64 defaults).
+    Tokens from the step annotation (else the ``num_tokens`` stamp); head dim
+    and rope dim from the ``d_h`` / ``rope_dim`` event args, else the model
+    config (``HeadDim``, ``QkRopeHeadDim``), no-perf without them.
     """
 
     category = "FusedRoPE"
     bwd_category = None
+    TRACE_CONSTANTS = (HeadDim, QkRopeHeadDim)
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(
+        self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
+    ):
         self.event = event
         self.arch = arch
         self.python_path = python_path
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
 
-    @staticmethod
-    def get_param_details(event):
+    def get_param_details(self, event):
         try:
             args = event.get("args") or {}
             annotation = str(event.get("annotation", "NA"))
@@ -1765,10 +1874,11 @@ class fused_k_norm_rope_q_flashmla:
                 tokens = stats["c_sq"] + stats["g_sq"]
             except (NotImplementedError, ValueError, TypeError):
                 tokens = int(args.get("num_tokens") or 0)
-            d_h = int(args.get("d_h") or 512)
-            rope_dim = int(args.get("rope_dim") or 64)
-            if tokens <= 0:
+            d_h = args.get("d_h") or self.trace_constants.get(HeadDim)
+            rope_dim = args.get("rope_dim") or self.trace_constants.get(QkRopeHeadDim)
+            if tokens <= 0 or d_h is None or rope_dim is None:
                 return {"_no_perf": True}
+            d_h, rope_dim = int(d_h), int(rope_dim)
             return {
                 "tokens": tokens,
                 "d_h": d_h,

@@ -8,8 +8,10 @@ import warnings
 
 import pytest
 
+from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.TraceUtils.utils.trace_check import Status
+from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
 
 
@@ -995,3 +997,131 @@ class TestKernelCountAlignment:
             pre_report=False, tree=tree, dfs=dfs, framework="pytorch"
         )
         assert not any("kernel count" in f.message for f in report.findings)
+
+
+class TestTraceConstantsAvailable:
+    @staticmethod
+    def _tree(*names):
+        events = [
+            {"cat": "cpu_op", "name": name, "ph": "X", "ts": 10 * i, "dur": 5}
+            for i, name in enumerate(names)
+        ]
+        return _build_tree(events)
+
+    @staticmethod
+    def _run(tree, constants=NO_TRACE_CONSTANTS):
+        # What the PyTorch reports pass: the tree's missing constants and the config.
+        return trace_check.run_trace_checks(
+            pre_report=False,
+            tree=tree,
+            framework="pytorch",
+            missing_trace_constants=missing_trace_constants(tree, constants),
+            model_config_source=constants.source,
+        )
+
+    @classmethod
+    def _findings(cls, tree, constants=NO_TRACE_CONSTANTS):
+        report = cls._run(tree, constants)
+        assert "_check_trace_constants_available" in report.ran_checks
+        return [
+            f
+            for f in report.findings
+            if f.check_name == "_check_trace_constants_available"
+        ]
+
+    def test_ops_without_constant_perf_models_pass(self):
+        assert self._findings(self._tree("aten::mm", "aten::add")) == []
+
+    def test_warns_without_model(self):
+        tree = self._tree(
+            "pseudo_v4_paged_decode_csa",
+            "pseudo_v4_paged_decode_csa",
+            "fused_k_norm_rope_q_flashmla",
+            "aten::mm",
+        )
+        (finding,) = self._findings(tree)
+        assert finding.status == Status.WARN
+        assert finding.message == (
+            "Performance models need model constants. Pass --model with the "
+            "model's HF id, checkpoint directory, or config.json"
+        )
+        missing = {
+            "fused_k_norm_rope_q_flashmla": ["head_dim", "qk_rope_head_dim"],
+            "pseudo_v4_paged_decode_csa": [
+                "num_attention_heads",
+                "head_dim",
+                "sliding_window",
+                "index_topk",
+            ],
+        }
+        assert finding.metrics["missing_by_op"] == missing
+        report = trace_check.TraceCheckReport(
+            findings=[finding], ran_checks=[finding.check_name]
+        )
+        assert report.to_json_dict()[finding.check_name] == {
+            "status": "WARN",
+            "message": (
+                "Performance models need model constants. Pass --model with the "
+                "model's HF id, checkpoint directory, or config.json"
+            ),
+            "details": f"Affected performance models and their model constants: {missing}",
+        }
+
+    def test_every_json_entry_has_details(self):
+        report = self._run(self._tree("fused_k_norm_rope_q_flashmla"))
+        entries = report.to_json_dict()
+        assert all(set(e) == {"status", "message", "details"} for e in entries.values())
+        assert entries["_check_kernels_dropped_correlation"]["details"] == ""
+        assert entries["_check_trace_constants_available"]["details"]
+
+    def test_logged_warning_omits_details(self):
+        (finding,) = self._findings(self._tree("fused_k_norm_rope_q_flashmla"))
+        report = trace_check.TraceCheckReport(findings=[finding])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            report.log_findings()
+        (warning,) = caught
+        assert str(warning.message) == f"[trace_check] {finding.message}"
+        assert "Affected" not in str(warning.message)
+
+    def test_no_warning_when_model_config_has_constants(self):
+        constants = TraceConstants(
+            {
+                "head_dim": 512,
+                "qk_rope_head_dim": 64,
+                "num_attention_heads": 64,
+                "sliding_window": 128,
+                "index_topk": 512,
+            },
+            "config.json",
+        )
+        tree = self._tree("pseudo_v4_paged_decode_csa", "fused_k_norm_rope_q_flashmla")
+        assert self._findings(tree, constants) == []
+
+    def test_stage2_merge_needs_no_constants(self):
+        tree = self._tree(
+            "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"
+        )
+        assert self._findings(tree) == []
+
+    def test_names_config_missing_a_key(self):
+        constants = TraceConstants(
+            {"head_dim": 512, "qk_rope_head_dim": 64}, "hf://org/model/config.json"
+        )
+        tree = self._tree("fused_k_norm_rope_q_flashmla", "aiter::mla_decode_v4_asm")
+        (finding,) = self._findings(tree, constants)
+        assert finding.message == (
+            "Performance models need model constants missing from "
+            "hf://org/model/config.json."
+        )
+        assert finding.metrics["missing_by_op"] == {
+            "aiter::mla_decode_v4_asm": ["sliding_window", "index_topk"]
+        }
+
+    def test_skipped_for_jax(self):
+        report = trace_check.run_trace_checks(
+            pre_report=False,
+            tree=self._tree("pseudo_v4_paged_decode_csa"),
+            framework="jax",
+        )
+        assert "_check_trace_constants_available" not in report.ran_checks

@@ -76,6 +76,11 @@ TraceLens_trace_index --db trace_index.sqlite build \
 PyTorch CSV reports when `build` or `append` doesn't pass `--report-dir`. The
 default is `trace_index_reports/`.
 
+`--model` passes the traced model's Hugging Face id, checkpoint directory, or
+`config.json` to those generated reports, so perf models that need model
+architecture constants report numbers. See
+[TraceLens model constants for performance models](../reference/trace-constants.md).
+
 A failed trace is recorded and the rest of the list still runs. For inference,
 rocprof, or pftrace, generate the CSV reports first, then `append` each trace
 with `--report-dir`.

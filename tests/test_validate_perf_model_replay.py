@@ -31,6 +31,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.validator import (
     parse_counter_csv,
     parse_kernel_runtime_ns,
 )
+from TraceLens.PerfModel.trace_constants import TraceConstants
 
 # Warmup, L2 flush and marker, then a measured call that launches two kernels.
 _DISPATCHES = [
@@ -817,3 +818,33 @@ def test_traced_dims_map_onto_harness_args(
 def test_comment_describes_the_ratio_band(fields, comment):
     (row,) = _enrich_results([_row("rms_norm", **fields)])
     assert row["comment"] == comment
+
+
+def test_harness_passes_model_constants_to_perf_models(monkeypatch):
+    # gdn_attention_core reads the key/value head ratio from the model config.
+    qwen3_next = TraceConstants(
+        {"linear_num_key_heads": 16, "linear_num_value_heads": 32}
+    )
+    entry = OP_REGISTRY["vllm_gdn_attention_core"]
+    event = entry["build_event"](argparse.Namespace(**entry["defaults"]))
+    attn_params = {"c_sq": 64, "c_sk": 64, "c_sqsq": 64 * 64, "c_sqsk": 64 * 64}
+
+    # --cases path: a report row rebuilt into an event.
+    row = (
+        "vllm::gdn_attention_core",
+        event["args"]["Input Dims"],
+        event["args"]["Input type"],
+        None,
+        None,
+        attn_params,
+    )
+    assert run_perf_model_from_event(*row) == (None, None, None)
+    flops, nbytes, _ = run_perf_model_from_event(*row, trace_constants=qwen3_next)
+    assert flops > 0 and nbytes > 0
+
+    # Dimension path: the registered builder, given a parseable step annotation.
+    event["annotation"] = harnesses.chunk_stats_annotation(attn_params)
+    monkeypatch.setitem(entry, "build_event", lambda args: event)
+    args = argparse.Namespace(**entry["defaults"])
+    assert entry["model_fn"](args) == (None, None, None)
+    assert entry["model_fn"](args, qwen3_next)[0] == flops

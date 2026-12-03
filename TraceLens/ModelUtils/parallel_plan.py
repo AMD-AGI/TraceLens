@@ -28,8 +28,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import torch
-
 _log = logging.getLogger(__name__)
 
 # What each Hugging Face parallel style does to the activation. The mesh the
@@ -1070,6 +1068,9 @@ def _is_activation_dtype(dtype: str | None) -> bool:
 def _dtype_bytes(dtype: str | None) -> int | None:
     """Bytes per element, read from the real ``torch.dtype`` -- never a hand-kept
     table of numbers that can drift from what the installed torch build does."""
+    # Deferred: importing ModelUtils (e.g. config_resolve) must not require torch.
+    import torch
+
     if not dtype:
         return None
     key = dtype.lower()
