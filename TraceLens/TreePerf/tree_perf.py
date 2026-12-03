@@ -1688,9 +1688,7 @@ class TreePerfAnalyzer:
 
         Returns (fwd_event, is_sole_bwd) tuple, or (None, False) if no link.
         is_sole_bwd is True only if ``event`` itself is the only backward op
-        under the wrapper. Every event below the wrapper (synthetic ops, kernel
-        launches, python frames, helper ops) resolves the same link, so the
-        identity check keeps them from borrowing the backward's metrics.
+        under the wrapper.
         """
         # Traverse up to 5 levels looking for fwd_event
         current = event
@@ -1702,7 +1700,7 @@ class TreePerfAnalyzer:
             if not parent:
                 break
             fwd_uid = parent.get("fwd_event")
-            if fwd_uid is not None:  # UID 0 is a valid forward event
+            if fwd_uid is not None:
                 autograd_wrapper = parent
                 break
             current = parent
@@ -1802,14 +1800,7 @@ class TreePerfAnalyzer:
         """
         True if a kernel-launching ``cpu_op`` strictly below ``event`` has its own
         perf model in the same op family as the backward model ``event`` borrows
-        from its linked forward (e.g. ``ConvolutionBackward0`` ->
-        ``aten::convolution_backward``, both CONV).
-
-        Used only by the sole-backward exit to decide who owns the borrowed
-        backward model. Only a same-family descendant can stand in for the work;
-        helper ops with unrelated perf models (``aten::copy_`` inside a flash
-        attention backward) stay folded into the backward row, whose borrowed
-        kernel time already covers their kernels.
+        from its linked forward.
         """
         # Precondition (Exit 2): ``_is_sole_bwd_with_fwd_perf_model(event)`` is
         # True, so the linked forward and its backward category both exist.
