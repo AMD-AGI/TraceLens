@@ -925,16 +925,17 @@ class gemm_a16w16_asm(gemm_a16w16_atomic_):
     output Y all BF16/FP16.
 
     The ASM kernel has a distinct argument layout from the Triton atomic variant: the output tensor
-    appears at Input index 2 (shape [M, N]), while Input index 3 is a non-tensor split-K workspace with
+    appears at Input index 2, while Input index 3 is a non-tensor split-K workspace with
     dtype "unsigned int." Using the parent's logic to infer the output dtype from index 3 results in
-    incorrect data movement accounting (Data Moved = NaN); this model explicitly references the correct
-    output tensor and its dtype.
+    incorrect data movement accounting (Data Moved = NaN); this model takes the output dtype from
+    Input type[2], falling back to the input dtype when it is absent. The output shape is not read:
+    M and N come from the inputs.
 
     Expected Input Dims from trace:
-        [[M, K], [N, K], [M, N], [split-K workspace], ...]
-    or, batched:
-        [[B, M, K], [B, N, K], [B, M, N], [split-K workspace], ...]
-    where B scales flops and bytes; the unbatched layout is the B = 1 case.
+        case 1: [[M, K], [N, K], [M, N], [split-K workspace], ...]
+        case 2: [[B, M, K], [B, N, K], [B, M, N], [split-K workspace], ...]
+    B scales flops and bytes; case 1 is B = 1. Case 2 is selected when Input Dims[0] has three entries.
+    aiter::_opus_gemm_a16w16_launch_raw: index 3 empty, split-K buffer (float [S, M, N]) at index 4.
 
     Expected Input type from trace:
         [dtype_x, dtype_w, dtype_output, ...]
