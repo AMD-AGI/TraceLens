@@ -562,3 +562,25 @@ def test_sglang_batch_capture_env_needs_the_source_to_read_it(tmp_path):
     assert out["available"]["graph_capture_trace"]["env"] == {
         "SGLANG_GRAPH_BATCH_CAPTURE": "True"
     }
+
+
+def test_a_tool_that_fails_to_install_only_loses_its_capability(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    monkeypatch.setitem(
+        apply_module.TOOL_SOURCES, "generic_shape_profiler", tmp_path / "missing"
+    )
+
+    receipt = apply_module.apply(install, "in-place", tmp_path / "r.json")
+
+    assert receipt["patch"]["status"] == "applied"
+    assert receipt["tools"] == {}
+    assert "generic_shape_profiler" in receipt["tool_failures"]
+    assert receipt["unavailable"]["kernel_shapes"].startswith(
+        "generic_shape_profiler failed to install"
+    )
+    assert receipt["available"]["detailed_annotations"]["source"] == "patch"
+    assert receipt["summary"].endswith("generic_shape_profiler failed to install")
+    assert not (tmp_path / "tools/generic_shape_profiler").exists()
+    assert json.loads((tmp_path / "r.json").read_text()) == receipt

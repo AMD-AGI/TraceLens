@@ -51,12 +51,19 @@ def has_field(source: str, name: str) -> bool:
 
 
 def _check(
-    requirement: Dict[str, Any], source: Source, tools: Mapping[str, str]
+    requirement: Dict[str, Any],
+    source: Source,
+    tools: Mapping[str, str],
+    tool_failures: Mapping[str, str],
 ) -> Tuple[Optional[str], Set[str]]:
     """Return (why it fails or None, the files that satisfied it)."""
     if "tool" in requirement:
         name = requirement["tool"]
-        return (None if name in tools else f"{name} is not installed"), set()
+        if name in tools:
+            return None, set()
+        if name in tool_failures:
+            return f"{name} failed to install: {tool_failures[name]}", set()
+        return f"{name} is not installed", set()
     files = source.files(requirement["files"])
     if "field" in requirement:
         wanted = requirement["field"]
@@ -84,9 +91,11 @@ def evaluate(
     source: Source,
     tools: Mapping[str, str],
     patched_files: Iterable[str] = (),
+    tool_failures: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
     """Return (available name -> how to enable it, unavailable name -> why)."""
     patched = set(patched_files)
+    tool_failures = tool_failures or {}
     available: Dict[str, Dict[str, Any]] = {}
     unavailable: Dict[str, str] = {}
     for name, options in manifest.get("capabilities", {}).items():
@@ -96,7 +105,7 @@ def evaluate(
             hits: Set[str] = set()
             failure = None
             for requirement in requirements:
-                failure, files = _check(requirement, source, tools)
+                failure, files = _check(requirement, source, tools, tool_failures)
                 if failure:
                     break
                 hits |= files

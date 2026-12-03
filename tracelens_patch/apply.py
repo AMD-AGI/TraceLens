@@ -188,21 +188,28 @@ def _optional(
     return results
 
 
-def _install_tools(names: List[str], tools_dir: Path, dry_run: bool) -> Dict[str, str]:
-    installed = {}
+def _install_tools(
+    names: List[str], tools_dir: Path, dry_run: bool
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Return (installed name -> path, failed name -> why)."""
+    installed, failed = {}, {}
     for name in names:
-        source = TOOL_SOURCES[name]
         target = tools_dir / name
         if not dry_run:
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.copytree(
-                source,
-                target,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.md"),
-            )
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(
+                    TOOL_SOURCES[name],
+                    target,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.md"),
+                )
+            except OSError as exc:
+                shutil.rmtree(target, ignore_errors=True)
+                failed[name] = str(exc)
+                continue
         installed[name] = str(target)
-    return installed
+    return installed, failed
 
 
 def inspect(install: Install, tools: Dict[str, str]) -> Dict[str, Any]:
@@ -250,7 +257,7 @@ def apply(
     record["optional"] = _optional(entry, install, root, package, tree)
 
     tools_dir = Path(tools_dir) if tools_dir else Path(receipt_path).parent / "tools"
-    tools = _install_tools(manifest.get("tools", []), tools_dir, dry_run)
+    tools, tool_failures = _install_tools(manifest.get("tools", []), tools_dir, dry_run)
 
     written: Dict[str, Optional[str]] = {}
     used_site: Optional[Path] = None
@@ -289,8 +296,11 @@ def apply(
             except (OSError, RuntimeError) as exc:
                 fixups[name] = f"failed: {exc}"
         available, unavailable = capabilities.evaluate(
-            manifest, capabilities.Source(root, pending), tools, patched
+            manifest, capabilities.Source(root, pending), tools, patched, tool_failures
         )
+        summary = summarize(install, record)
+        if tool_failures:
+            summary += f"; {', '.join(tool_failures)} failed to install"
         receipt = {
             "schema": SCHEMA,
             "kind": "tracelens_patch.receipt",
@@ -301,10 +311,11 @@ def apply(
             "dry_run": dry_run,
             "patch": record,
             "tools": tools,
+            "tool_failures": tool_failures,
             "fixups": fixups,
             "available": available,
             "unavailable": unavailable,
-            "summary": summarize(install, record),
+            "summary": summary,
         }
         if not dry_run:
             write_json(Path(receipt_path), receipt)
