@@ -222,6 +222,14 @@ def _get_misc_mappings():
         "_SphericalHarmonics": gsplat_perf_model_extensions.gsplat_spherical_harmonics,
         "_RasterizeToPixels": gsplat_perf_model_extensions.gsplat_rasterize_to_pixels,
         "primus_flux::quantize_mxfp4_h16_dual": primus_flux_perf_model_extensions.quantize_mxfp4_h16_dual,
+        ## Muse-Spark: launcher_shapes:: cpu_ops recorded by the shape profiler.
+        "launcher_shapes::muse_extend_attention": attention_perf_model_extensions.muse_extend,
+        "launcher_shapes::muse_extend_attention_fly": attention_perf_model_extensions.muse_extend_fly,
+        "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton": rmsnorm_perf_model_extensions.fused_norm_residual_triton,
+        "launcher_shapes::bf16_splitk_gemm_partials": perf_model_extensions.bf16_splitk_gemm_partials,
+        "launcher_shapes::compact_a4_experts": moe_perf_model_extensions.compact_a4_experts,
+        # Stage-1 kernel of launcher_shapes::run_a4w4 (moe_flydsl_pseudo_ops.py).
+        "pseudo_op::mfma_moe1_silu_mul": moe_perf_model_extensions.mfma_moe1_silu_mul,
     }
 
 
