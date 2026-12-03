@@ -47,10 +47,7 @@ def build_mirror(package_dir: Path, site: Path) -> Path:
 
 
 def materialize(site: Path, relative_files: Iterable[str]) -> None:
-    """Make every parent directory of these files a real directory in the mirror.
-
-    A symlinked directory would send writes to the original installation.
-    """
+    """Make parent directories real so writes never follow a symlink into the install."""
     site = Path(site)
     for rel in relative_files:
         current = site
