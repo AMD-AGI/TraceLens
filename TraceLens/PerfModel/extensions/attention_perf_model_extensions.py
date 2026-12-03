@@ -298,14 +298,29 @@ class InferenceAttention:
             self._cap_gen_kv(self.param_details["g_sqsk"]),
         )
 
-    def bytes(self, bytes_per_element=None):
+    def _resolve_bytes_per_element(self, bytes_per_element, kv_bytes_per_element):
+        """Fill in ``(bytes_per_element, kv_bytes_per_element)`` from the trace.
+
+        The same rule as ``SDPA._resolve_bytes_per_element``. A caller who
+        passes ``bytes_per_element`` and no KV width gets one width for every
+        tensor. A caller who passes neither gets the widths the trace records
+        (``dtype_Q`` and ``dtype_KV``), or 2 bytes where it records none. A
+        KV width alone overrides only the traced KV width.
+        """
+        if bytes_per_element is not None:
+            return bytes_per_element, kv_bytes_per_element
+        q_bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
+        if kv_bytes_per_element is not None:
+            return q_bpe, kv_bytes_per_element
+        dtype_kv = self.param_details.get("dtype_KV")
+        return q_bpe, (name2bpe(dtype_kv) if dtype_kv else None) or q_bpe
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_no_perf"):
             return None
-        bpe = bytes_per_element
-        if bpe is None:
-            bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
-        dtype_kv = self.param_details.get("dtype_KV")
-        bpe_kv = (name2bpe(dtype_kv) if dtype_kv else None) or bpe
+        bpe, bpe_kv = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func(
             self.B,
             self.H_Q,
@@ -612,14 +627,14 @@ class pa_sparse_prefill_opus_fwd(InferenceAttention):
         # per pair, per head: QK (2*d_h_qk) + PV (2*d_h_v)
         return pairs * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
 
-    def bytes(self, bytes_per_element=None):
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_no_perf"):
             return None
-        bpe = bytes_per_element
-        if bpe is None:
-            bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
-        dtype_kv = self.param_details.get("dtype_KV")
-        bpe_kv = (name2bpe(dtype_kv) if dtype_kv else None) or bpe
+        bpe, bpe_kv = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
+        if bpe_kv is None:
+            bpe_kv = bpe
         pairs = self.param_details["prefill_pairs"]
         qo_bytes = 2 * self.N_Q * self.H_Q * self.d_h_qk * bpe
         kv_bytes = pairs * self.d_h_v * bpe_kv
@@ -696,12 +711,10 @@ class aiter_fmha_v3_varlen_fwd(InferenceAttention):
             return self._core_model().flops()
         return super().flops()
 
-    def bytes(self, bytes_per_element=None):
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_fallback_core"):
-            if bytes_per_element is None:
-                return self._core_model().bytes()
-            return self._core_model().bytes(bytes_per_element)
-        return super().bytes(bytes_per_element)
+            return self._core_model().bytes(bytes_per_element, kv_bytes_per_element)
+        return super().bytes(bytes_per_element, kv_bytes_per_element)
 
     def get_compute_precision(self):
         if self.param_details.get("_fallback_core"):
@@ -1897,3 +1910,94 @@ class fused_k_norm_rope_q_flashmla:
 
     def get_maf_type(self):
         return "vector"
+
+
+class muse_extend(InferenceAttention):
+    """Perf model for ``launcher_shapes::muse_extend_attention`` (Muse-Spark
+    target-model EXTEND), the shape-profiler cpu_op that launches the Gluon
+    ``_muse_extend_kernel``.
+
+    Target-model EXTEND / speculative-verify attention for Muse-Spark, issued
+    through the aiter extend backend (``_forward_extend_unified``). Standard
+    causal GQA attention over a paged KV cache; not MLA.
+
+    Arg layout (sglang kernels/ops/attention/muse_extend_gluon.py):
+        0  Q        (N_Q, H_Q, d_h_qk)                    fp8 e4m3
+        1  K cache  (num_blocks, block_size, H_KV, d_h)   fp8 e4m3  (paged)
+        2  V cache  (num_blocks, block_size, H_KV, d_h)   fp8 e4m3  (paged)
+        3  output   (N_Q, H_Q, d_h_v)                     bf16
+        4..9        scalars / metadata (scales, cu_seqlens)
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    @classmethod
+    def get_param_details(cls, event, arch=None):
+        # The launcher cpu_op records Input Dims/type, so this is a vanilla
+        # InferenceAttention: delegate Q/K geometry and dtype parsing to the base. Patch only the
+        # two muse specifics: the value/output head dim (from the output
+        # tensor, arg 3) and the causal flag.
+        params = InferenceAttention.get_param_details(event)
+        if params.get("_no_perf"):
+            return params
+        try:
+            out_shape = event["args"]["Input Dims"][3]
+            params["d_h_v"] = out_shape[-1]
+            params["dtype_out"] = event["args"]["Input type"][3]
+        except (IndexError, KeyError, TypeError):
+            pass
+        params["causal"] = True
+        return params
+
+    def bytes(self, bytes_per_element=None):
+        """Correct the output write to its real dtype.
+
+        The shared :meth:`InferenceAttention.bytes` counts the output write in
+        the Q-dtype bucket (fp8 for muse); the muse output is bf16
+        (``Input type[3]``). Add the extra bytes for the output elements.
+        """
+        base = super().bytes(bytes_per_element)
+        if base is None:
+            return None
+        dtype_out = self.param_details.get("dtype_out")
+        if not dtype_out:
+            return base
+        bpe_out = name2bpe(dtype_out)
+        bpe_q = (
+            bytes_per_element
+            if bytes_per_element is not None
+            else (name2bpe(self.param_details.get("dtype_Q")) or 2)
+        )
+        if not bpe_out or bpe_out == bpe_q:
+            return base
+        p = self.param_details
+        out_elems = p["B"] * (p["c_sq"] + p["g_sq"]) * p["H_Q"] * p["d_h_v"]
+        return base + out_elems * (bpe_out - bpe_q)
+
+
+class muse_extend_fly(muse_extend):
+    """Perf model for ``launcher_shapes::muse_extend_attention_fly``, the
+    shape-profiler cpu_op that launches the FlyDSL ``muse_extend_fly`` kernel.
+
+    Identical attention to the Gluon :class:`muse_extend`
+    (``_muse_extend_kernel``), except this kernel computes the softmax
+    denominator on the matrix cores as a ``ones x P^T`` row-sum (the Gluon
+    kernel does it with VALU adds). That row-sum is a rank-1 reduction over the
+    keys, so it adds **one depth** of matrix work over the same interaction
+    count I.
+
+        flops = H_Q * I * (d_h_qk + d_h_v + 1)
+    """
+
+    def flops(self):
+        base = super().flops()
+        if base is None:
+            return None
+        depth = self.d_h_qk + self.d_h_v
+        if depth <= 0:
+            return base
+        # ones x P^T softmax denominator: a rank-1 (depth-1) row-sum over the
+        # keys, adding H_Q * I matrix MACs. base = H_Q * I * depth, so this is
+        # base + base/depth.
+        return base // depth * (depth + 1)
