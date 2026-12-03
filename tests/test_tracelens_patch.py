@@ -234,11 +234,26 @@ def test_detect_reports_capabilities_from_source(tmp_path):
         "source": "upstream",
         "profiler_config": {"detailed_trace_annotation": True},
     }
-    assert set(out["unavailable"]) == {
-        "graph_capture_trace",
-        "with_stack",
-        "kernel_shapes",
-    }
+    assert set(out["unavailable"]) == {"graph_capture_trace", "with_stack"}
+
+
+def test_detect_finds_tools_in_the_checkout_or_the_given_directory(tmp_path):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    code, out = _cli(["detect", "--framework", "vllm"], site)
+    tool = Path(out["available"]["kernel_shapes"]["env_prepend"]["PYTHONPATH"][0])
+    assert code == 0 and tool == REPO / "TraceLens/TraceUtils/generic_shape_profiler"
+
+    tools = tmp_path / "tools"
+    (tools / "generic_shape_profiler").mkdir(parents=True)
+    code, out = _cli(["detect", "--framework", "vllm", "--tools-dir", str(tools)], site)
+    assert out["available"]["kernel_shapes"]["env_prepend"]["PYTHONPATH"] == [
+        str(tools / "generic_shape_profiler")
+    ]
+
+    code, out = _cli(
+        ["detect", "--framework", "vllm", "--tools-dir", str(tmp_path / "none")], site
+    )
     assert "generic_shape_profiler" in out["unavailable"]["kernel_shapes"]
 
 

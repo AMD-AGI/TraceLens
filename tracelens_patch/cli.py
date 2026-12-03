@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import SCHEMA, manifest
-from .apply import PartiallyApplied, apply, inspect
+from .apply import TOOL_SOURCES, PartiallyApplied, apply, inspect
 from .detect import detect
 from .receipt import read_receipt, sha256_file, tracelens_commit, write_json
 
@@ -60,7 +60,9 @@ def _parser() -> argparse.ArgumentParser:
         "detect", help="report the patch status and capabilities without writing"
     )
     detect_cmd.add_argument("--framework", required=True)
-    detect_cmd.add_argument("--tools-dir", help="where installed tools are")
+    detect_cmd.add_argument(
+        "--tools-dir", help="where installed tools are (default: this checkout's)"
+    )
 
     apply_cmd = commands.add_parser(
         "apply", help="apply what TraceLens decides is needed and report capabilities"
@@ -113,12 +115,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _fail(f"{args.framework} is not importable by {sys.executable}", 4)
 
     if args.command == "detect":
-        tools_dir = Path(args.tools_dir) if args.tools_dir else None
-        tools = {
-            name: str(tools_dir / name)
+        paths = {
+            name: Path(args.tools_dir) / name if args.tools_dir else TOOL_SOURCES[name]
             for name in spec.get("tools", [])
-            if tools_dir and (tools_dir / name).is_dir()
         }
+        tools = {name: str(path) for name, path in paths.items() if path.is_dir()}
         _emit(inspect(install, tools))
         return 0
 
