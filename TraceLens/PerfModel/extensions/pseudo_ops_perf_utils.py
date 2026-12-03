@@ -119,6 +119,8 @@ def _get_gemm_mappings():
         "aiter::_gemm_a8w8_blockscale_bpreshuffle_asm": perf_model_extensions.gemm_a8w8_blockscale,
         "vllm::rocm_unquantized_gemm": perf_model_extensions.vllm_rocm_unquantized_gemm,
         "aiter::gemm_a16w16": perf_model_extensions.gemm_a16w16,
+        ## hipBLASLt GEMM picked by tuned solution index; lm_head in MiniMax.
+        "aiter::_hipb_mm": perf_model_extensions.aiter_hipb_mm,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip_bounded": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip_bounded,
         "aiter::_opus_bmm_a8w8_mxscale_raw": perf_model_extensions.opus_bmm_a8w8_mxscale_raw,
@@ -183,6 +185,7 @@ def _get_collective_mappings():
         "sglang::inplace_all_reduce": custom_collectives_perf_model_extensions.vllm_all_reduce,
         "_C_custom_ar::qr_all_reduce": custom_collectives_perf_model_extensions.custom_ar_qr_all_reduce,
         "vllm::all_reduce": custom_collectives_perf_model_extensions.vllm_all_reduce,
+        "sglang::outplace_all_reduce": custom_collectives_perf_model_extensions.sglang_outplace_all_reduce,
     }
 
 
@@ -191,6 +194,10 @@ def _get_misc_mappings():
     return {
         "aiter::dynamic_per_token_scaled_quant": perf_model_extensions.per_group_quant,
         "aiter::dynamic_per_group_scaled_quant": perf_model_extensions.per_group_quant,
+        ## Same quant math, but the output and scale dtypes come from the
+        ## ScalarType ordinals in Concrete Inputs rather than the op name.
+        "aiter::per_group_quant_hip": perf_model_extensions.aiter_per_group_quant_hip,
+        "aiter::per_token_quant_hip": perf_model_extensions.aiter_per_token_quant_hip,
         "aiter::mixed_sample_outer_exponential": perf_model_extensions.mixed_sample_outer_exponential,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip_bounded": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip_bounded,
