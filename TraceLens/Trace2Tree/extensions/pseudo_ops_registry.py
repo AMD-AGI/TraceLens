@@ -82,6 +82,16 @@ def apply_pseudo_op_extensions(tree, verbose: bool = False):
         if verbose:
             logger.info("Auto-detected flydsl MoE operations under aiter::fused_moe_")
 
+    # MoE: flydsl MXFP4 stage-1 under the shape-profiler launcher_shapes::run_a4w4
+    if "launcher_shapes::run_a4w4" in tree.name2event_uids:
+        from .moe_flydsl_pseudo_ops import create_pseudo_ops_mfma_moe1
+
+        extensions.append(("MoE_Flydsl_MFMA_MoE1", create_pseudo_ops_mfma_moe1))
+        if verbose:
+            logger.info(
+                "Auto-detected flydsl MoE stage-1 under launcher_shapes::run_a4w4"
+            )
+
     # MLA Decode: AITER implementation
     if "aiter::mla_decode_stage1_asm_fwd" in tree.name2event_uids:
         has_mla_python_func = any(

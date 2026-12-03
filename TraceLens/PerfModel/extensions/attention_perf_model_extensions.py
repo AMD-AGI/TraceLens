@@ -1232,6 +1232,155 @@ class mla_decode_v4_asm(InferenceAttention):
         return super().get_maf_type()
 
 
+class sparse_gqa:
+    """
+    Performance model for SGLang's sparse grouped-query attention.
+
+    The kernel is named _sparse_gqa_chunk_prefill and runs for both extend
+    and decode.
+
+    One query token and one KV head group attend the selected keys. The
+    GROUP_SIZE query heads each do a QK and a PV dot against that shared K
+    and V. A causal query attends min(topk, visible) keys, where topk is the
+    index-row width and visible counts the keys up to the query's position.
+
+        _sparse_gqa_chunk_prefill(q, k, v, out, indices, ...)
+
+    Ksel is the total number of (query, selected key) pairs. Per annotation
+    group (context c_*, generation g_*) with R requests, L = sq / R new
+    tokens and P = sk / R - L prefix keys per request:
+        n    = min(max(topk - P, 0), L)
+        Ksel = R * (n * P + n * (n + 1) / 2 + (L - n) * topk)
+    The first n queries see fewer than topk keys; the rest are capped at
+    topk. Decode (L = 1) reduces to min(topk, context) per query. This is
+    exact for equal-length requests and over-counts when lengths vary. With
+    no annotation every query is counted at topk.
+
+    Roofline calculation -- FLOPs:
+        FLOPs = 4 * H * D * Ksel
+
+    Roofline calculation -- Bytes:
+        bytes_Q   = Q * H * D * bpe(Q)
+        bytes_KV  = Hkv * Ksel * D * (bpe(K) + bpe(V))
+        bytes_idx = Ksel * index_heads * 4
+        bytes_out = Q * H * D * bpe(out)
+        Total     = bytes_Q + bytes_KV + bytes_idx + bytes_out
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            args = event.get("args") or {}
+            dims = args.get("Input Dims") or []
+            types = args.get("Input type") or []
+            q, k, v, out, indices = dims[:5]
+            if len(q) != 3 or len(k) != 3 or len(v) != 3 or not indices:
+                raise ValueError
+            q_tokens, heads, dim = (int(q[0]), int(q[1]), int(q[2]))
+            kv_heads = int(k[1])
+            topk = int(indices[-1])
+            index_heads = int(indices[1]) if len(indices) == 3 else 1
+            if min(q_tokens, heads, dim, kv_heads, topk) <= 0:
+                raise ValueError
+            selected_keys = q_tokens * topk
+            annotation = event.get("annotation")
+            if annotation:
+                try:
+                    queries, keys = sparse_gqa._annotated_selection(
+                        str(annotation), topk
+                    )
+                except (NotImplementedError, ValueError):
+                    queries = 0
+                if queries > 0:
+                    q_tokens = min(q_tokens, queries)
+                    selected_keys = keys
+            return {
+                "q_tokens": q_tokens,
+                "heads": heads,
+                "kv_heads": kv_heads,
+                "dim": dim,
+                "topk": topk,
+                "selected_keys": selected_keys,
+                "index_heads": index_heads,
+                "dtype_q": types[0] if types else None,
+                "dtype_k": types[1] if len(types) > 1 else None,
+                "dtype_v": types[2] if len(types) > 2 else None,
+                "dtype_out": (
+                    types[3] if len(types) > 3 else (types[0] if types else None)
+                ),
+            }
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    @staticmethod
+    def _annotated_selection(annotation, topk):
+        """(queries, Ksel) from the annotation's per-group request and sq/sk counts."""
+        ann = IterationAnnotation(annotation)
+        stats = ann.chunk_stats()
+        queries = selected_keys = 0
+        for group, group_requests in (
+            ("c", ann.context_requests),
+            ("g", ann.generation_requests),
+        ):
+            sq, sk = stats[f"{group}_sq"], stats[f"{group}_sk"]
+            if sq == 0:
+                continue
+            # VERIFY counts its requests as generation but emits draft tokens as c_*.
+            requests = group_requests or ann.num_requests
+            if requests <= 0:
+                raise ValueError(f"no requests for annotated {group}_sq={sq}")
+            new_tokens = sq / requests
+            prefix = sk / requests - new_tokens
+            n = min(max(topk - prefix, 0), new_tokens)
+            queries += sq
+            selected_keys += requests * (
+                n * prefix + n * (n + 1) / 2 + (new_tokens - n) * topk
+            )
+        return queries, selected_keys
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        return 4 * p["heads"] * p["dim"] * p["selected_keys"]
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        if not dense_counted_tensor(self.event, (0, 1, 2, 3, 4)):
+            return None
+        bpe_q = name2bpe(str(p["dtype_q"]).lower())
+        bpe_k = name2bpe(str(p["dtype_k"]).lower())
+        bpe_v = name2bpe(str(p["dtype_v"]).lower())
+        bpe_out = name2bpe(str(p["dtype_out"]).lower())
+        if None in (bpe_q, bpe_k, bpe_v, bpe_out):
+            return None
+        q_elems = p["q_tokens"] * p["heads"] * p["dim"]
+        kv_elems = p["kv_heads"] * p["selected_keys"] * p["dim"]
+        return (
+            q_elems * bpe_q
+            + kv_elems * (bpe_k + bpe_v)
+            + p["selected_keys"] * p["index_heads"] * 4
+            + q_elems * bpe_out
+        )
+
+    def get_compute_precision(self):
+        dtype = self.param_details.get("dtype_q")
+        return None if self.param_details.get("_no_perf") else torch_dtype_map(dtype)
+
+    def get_maf_type(self):
+        return None if self.param_details.get("_no_perf") else "matrix"
+
+
 class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
     """
     Performance model for AITER's _fwd_kernel_stage2_asm.
@@ -1800,3 +1949,94 @@ class fused_k_norm_rope_q_flashmla:
 
     def get_maf_type(self):
         return "vector"
+
+
+class muse_extend(InferenceAttention):
+    """Perf model for ``launcher_shapes::muse_extend_attention`` (Muse-Spark
+    target-model EXTEND), the shape-profiler cpu_op that launches the Gluon
+    ``_muse_extend_kernel``.
+
+    Target-model EXTEND / speculative-verify attention for Muse-Spark, issued
+    through the aiter extend backend (``_forward_extend_unified``). Standard
+    causal GQA attention over a paged KV cache; not MLA.
+
+    Arg layout (sglang kernels/ops/attention/muse_extend_gluon.py):
+        0  Q        (N_Q, H_Q, d_h_qk)                    fp8 e4m3
+        1  K cache  (num_blocks, block_size, H_KV, d_h)   fp8 e4m3  (paged)
+        2  V cache  (num_blocks, block_size, H_KV, d_h)   fp8 e4m3  (paged)
+        3  output   (N_Q, H_Q, d_h_v)                     bf16
+        4..9        scalars / metadata (scales, cu_seqlens)
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    @classmethod
+    def get_param_details(cls, event, arch=None):
+        # The launcher cpu_op records Input Dims/type, so this is a vanilla
+        # InferenceAttention: delegate Q/K geometry and dtype parsing to the base. Patch only the
+        # two muse specifics: the value/output head dim (from the output
+        # tensor, arg 3) and the causal flag.
+        params = InferenceAttention.get_param_details(event)
+        if params.get("_no_perf"):
+            return params
+        try:
+            out_shape = event["args"]["Input Dims"][3]
+            params["d_h_v"] = out_shape[-1]
+            params["dtype_out"] = event["args"]["Input type"][3]
+        except (IndexError, KeyError, TypeError):
+            pass
+        params["causal"] = True
+        return params
+
+    def bytes(self, bytes_per_element=None):
+        """Correct the output write to its real dtype.
+
+        The shared :meth:`InferenceAttention.bytes` counts the output write in
+        the Q-dtype bucket (fp8 for muse); the muse output is bf16
+        (``Input type[3]``). Add the extra bytes for the output elements.
+        """
+        base = super().bytes(bytes_per_element)
+        if base is None:
+            return None
+        dtype_out = self.param_details.get("dtype_out")
+        if not dtype_out:
+            return base
+        bpe_out = name2bpe(dtype_out)
+        bpe_q = (
+            bytes_per_element
+            if bytes_per_element is not None
+            else (name2bpe(self.param_details.get("dtype_Q")) or 2)
+        )
+        if not bpe_out or bpe_out == bpe_q:
+            return base
+        p = self.param_details
+        out_elems = p["B"] * (p["c_sq"] + p["g_sq"]) * p["H_Q"] * p["d_h_v"]
+        return base + out_elems * (bpe_out - bpe_q)
+
+
+class muse_extend_fly(muse_extend):
+    """Perf model for ``launcher_shapes::muse_extend_attention_fly``, the
+    shape-profiler cpu_op that launches the FlyDSL ``muse_extend_fly`` kernel.
+
+    Identical attention to the Gluon :class:`muse_extend`
+    (``_muse_extend_kernel``), except this kernel computes the softmax
+    denominator on the matrix cores as a ``ones x P^T`` row-sum (the Gluon
+    kernel does it with VALU adds). That row-sum is a rank-1 reduction over the
+    keys, so it adds **one depth** of matrix work over the same interaction
+    count I.
+
+        flops = H_Q * I * (d_h_qk + d_h_v + 1)
+    """
+
+    def flops(self):
+        base = super().flops()
+        if base is None:
+            return None
+        depth = self.d_h_qk + self.d_h_v
+        if depth <= 0:
+            return base
+        # ones x P^T softmax denominator: a rank-1 (depth-1) row-sum over the
+        # keys, adding H_Q * I matrix MACs. base = H_Q * I * depth, so this is
+        # base + base/depth.
+        return base // depth * (depth + 1)
