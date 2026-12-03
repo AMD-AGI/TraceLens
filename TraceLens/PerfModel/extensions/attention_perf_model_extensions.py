@@ -285,14 +285,29 @@ class InferenceAttention:
             self._cap_gen_kv(self.param_details["g_sqsk"]),
         )
 
-    def bytes(self, bytes_per_element=None):
+    def _resolve_bytes_per_element(self, bytes_per_element, kv_bytes_per_element):
+        """Fill in ``(bytes_per_element, kv_bytes_per_element)`` from the trace.
+
+        The same rule as ``SDPA._resolve_bytes_per_element``. A caller who
+        passes ``bytes_per_element`` and no KV width gets one width for every
+        tensor. A caller who passes neither gets the widths the trace records
+        (``dtype_Q`` and ``dtype_KV``), or 2 bytes where it records none. A
+        KV width alone overrides only the traced KV width.
+        """
+        if bytes_per_element is not None:
+            return bytes_per_element, kv_bytes_per_element
+        q_bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
+        if kv_bytes_per_element is not None:
+            return q_bpe, kv_bytes_per_element
+        dtype_kv = self.param_details.get("dtype_KV")
+        return q_bpe, (name2bpe(dtype_kv) if dtype_kv else None) or q_bpe
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_no_perf"):
             return None
-        bpe = bytes_per_element
-        if bpe is None:
-            bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
-        dtype_kv = self.param_details.get("dtype_KV")
-        bpe_kv = (name2bpe(dtype_kv) if dtype_kv else None) or bpe
+        bpe, bpe_kv = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func(
             self.B,
             self.H_Q,
@@ -604,14 +619,14 @@ class pa_sparse_prefill_opus_fwd(InferenceAttention):
         # per pair, per head: QK (2*d_h_qk) + PV (2*d_h_v)
         return pairs * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
 
-    def bytes(self, bytes_per_element=None):
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_no_perf"):
             return None
-        bpe = bytes_per_element
-        if bpe is None:
-            bpe = name2bpe(self.param_details.get("dtype_Q")) or 2
-        dtype_kv = self.param_details.get("dtype_KV")
-        bpe_kv = (name2bpe(dtype_kv) if dtype_kv else None) or bpe
+        bpe, bpe_kv = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
+        if bpe_kv is None:
+            bpe_kv = bpe
         pairs = self.param_details["prefill_pairs"]
         qo_bytes = 2 * self.N_Q * self.H_Q * self.d_h_qk * bpe
         kv_bytes = pairs * self.d_h_v * bpe_kv
@@ -688,12 +703,10 @@ class aiter_fmha_v3_varlen_fwd(InferenceAttention):
             return self._core_model().flops()
         return super().flops()
 
-    def bytes(self, bytes_per_element=None):
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if self.param_details.get("_fallback_core"):
-            if bytes_per_element is None:
-                return self._core_model().bytes()
-            return self._core_model().bytes(bytes_per_element)
-        return super().bytes(bytes_per_element)
+            return self._core_model().bytes(bytes_per_element, kv_bytes_per_element)
+        return super().bytes(bytes_per_element, kv_bytes_per_element)
 
     def get_compute_precision(self):
         if self.param_details.get("_fallback_core"):
@@ -1217,6 +1230,60 @@ class mla_decode_v4_asm(InferenceAttention):
         if self.param_details.get("_no_perf"):
             return None
         return super().get_maf_type()
+
+
+class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
+    """
+    Performance model for AITER's _fwd_kernel_stage2_asm.
+
+    Merges the FP32 split partials and LSEs written by mla_decode_v4_asm
+    into the BF16 output. For each query, head, and split the kernel
+    rescales the accumulator (D multiplies), blends in the partial
+    (D multiplies and D adds), and updates the running maximum and LSE
+    (2 exp, 2 sub, 1 max, 2 flops). It then divides the accumulator by
+    the LSE sum (D divides). The loop runs once per launched split.
+
+        _fwd_kernel_stage2_asm(partial, lse, out, ..., num_kv_splits)
+
+    Roofline calculation -- FLOPs:
+        FLOPs = Q * H * (splits * (3 * D + 7) + D)
+
+    Roofline calculation -- Bytes:
+        bytes_partial = numel(partial) * 4
+        bytes_lse     = numel(lse) * 4
+        bytes_output  = numel(output) * 2
+        Total         = bytes_partial + bytes_lse + bytes_output
+    """
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        q, h, d, splits = p["q_tokens"], p["H_Q"], p["d_h_v"], p["num_kv_splits"]
+        return q * h * (splits * (3 * d + 7) + d)
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        base = p["buffer_base"]
+        if not dense_counted_tensor(self.event, (base, base + 1, base + 2)):
+            return None
+        return (
+            math.prod(p["split_shape"]) * 4
+            + math.prod(p["lse_shape"]) * 4
+            + math.prod(p["out_shape"]) * 2
+        )
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "fp32"
+
+    def get_maf_type(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "vector"
 
 
 class sgl_kernel_fast_topk_transform_fused:

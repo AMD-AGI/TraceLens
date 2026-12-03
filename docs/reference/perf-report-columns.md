@@ -733,7 +733,7 @@ An op projection reads an op's work (its parameters, FLOPs, and bytes) and retur
 |-------|------|
 | `Roofline` | A GPU arch is given. |
 | `Origami` | `--enable-origami-gemm`; GEMMs only. |
-| `SDPA Tile Origami` | `--enable-origami-sdpa-tile`; attention, forward and backward. |
+| `SDPA Tile Origami` | `--enable-origami-sdpa-tile`; SDPA and flash attention, forward and backward; dense inference attention, forward only. |
 | Your label | An `op_projections` entry in `--extension_file`, or `External` for `external_op_projection`. |
 
 | Column | Description |
@@ -824,7 +824,7 @@ Extending with custom operations: performance metrics sheets are only generated 
 2. Implementing `get_param_details()`, `flops()`, and `bytes()` methods.
 3. Passing an extension file using `--extension_file` when generating the report.
 
-See [`examples/example_megatron_extension.py`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/example_megatron_extension.py) for a complete example of extending TraceLens with custom Megatron operations.
+See [`TraceLens/PerfModel/extensions/megatron_perf_model_extensions.py`](https://github.com/AMD-AGI/TraceLens/blob/main/TraceLens/PerfModel/extensions/megatron_perf_model_extensions.py) for a complete example of extending TraceLens with custom Megatron operations.
 
 ```{note}
 If your custom operation is frequently used across multiple projects, it can be added as a native operation in TraceLens. Open an issue or reach out to discuss integration.
