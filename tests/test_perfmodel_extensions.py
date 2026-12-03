@@ -210,6 +210,10 @@ class TestPseudoOpsPerfUtils:
         assert mappings["sgl_kernel::fast_topk"] is sgl_kernel_fast_topk
         assert mappings["fused_k_norm_rope_q_flashmla"] is fused_k_norm_rope_q_flashmla
         assert (
+            mappings["hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"]
+            is aext.sparse_gqa
+        )
+        assert (
             mappings["hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"]
             is aext.mla_decode_v4_stage2_asm
         )
@@ -222,6 +226,10 @@ class TestPseudoOpsPerfUtils:
             category_only["aiter::fused_dynamic_mxfp4_quant_moe_sort_hip"] == "MoE_aux"
         )
         assert category_only["aiter::indexer_score_topk"] == "InferenceAttention"
+        assert (
+            "hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"
+            not in category_only
+        )
         assert (
             "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"
             not in category_only
@@ -531,6 +539,141 @@ class TestCustomCollectivesExtensions:
 
 
 class TestAttentionExtensions:
+    def test_sparse_gqa_caps_at_topk(self):
+        event = {
+            "annotation": (
+                "execute_32_context_0(sq0sk0sqsq0sqsk0)_generation_32"
+                "(sq32sk1048576sqsq32sqsk1048576)"
+            ),
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": [
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "int",
+                ],
+            },
+        }
+        model = aext.sparse_gqa(event)
+        assert model.param_details["selected_keys"] == 32 * 2048
+        assert model.get_compute_precision() == "bf16"
+        assert model.get_maf_type() == "matrix"
+        assert model.flops() == 4 * 32 * 16 * 256 * 2048
+        assert model.bytes() == (
+            2 * 32 * 16 * 256 * 2 + 32 * 2 * 2048 * 256 * 4 + 32 * 2048 * 4
+        )
+
+    def test_sparse_gqa_without_shapes_is_no_perf(self):
+        model = aext.sparse_gqa({"args": {}})
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+        assert model.get_maf_type() is None
+
+    def test_sparse_gqa_rejects_empty_or_non_positive_shapes(self):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            }
+        }
+        assert aext.sparse_gqa(event).flops() is None
+        event["args"]["Input Dims"][0] = [0, 16, 256]
+        event["args"]["Input Dims"][4] = [32, 2048]
+        assert aext.sparse_gqa(event).flops() is None
+
+    def test_sparse_gqa_keeps_topk_when_annotation_has_no_lengths(self):
+        event = {
+            "annotation": "not-an-annotation",
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            },
+        }
+        assert aext.sparse_gqa(event).param_details["selected_keys"] == 32 * 2048
+
+    @pytest.mark.parametrize(
+        "annotation, selected_keys",
+        [
+            # Fresh 4096-token prefill: the first 2048 queries see 1..2048 keys.
+            (
+                "step[EXTEND bs=1 toks=4096 c_sq=4096 c_sk=4096"
+                " c_sqsq=16777216 c_sqsk=16777216]",
+                2048 * 2049 // 2 + 2048 * 2048,
+            ),
+            # 1024-token chunk at 32K context: every query is capped at topk.
+            (
+                "step[EXTEND bs=1 toks=1024 c_sq=1024 c_sk=32768"
+                " c_sqsq=1048576 c_sqsk=33554432]",
+                1024 * 2048,
+            ),
+            # Verify: 4 draft tokens per request on 96 prefix keys, requests
+            # counted as generation while the tokens are in c_*.
+            (
+                "step[VERIFY bs=4 c_sq=16 c_sk=400 c_sqsq=64 c_sqsk=1600]",
+                4 * (4 * 96 + 4 * 5 // 2),
+            ),
+        ],
+    )
+    def test_sparse_gqa_counts_causal_selection(self, annotation, selected_keys):
+        event = {
+            "annotation": annotation,
+            "args": {
+                "Input Dims": [
+                    [4096, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [4096, 16, 256],
+                    [4096, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            },
+        }
+        model = aext.sparse_gqa(event)
+        assert model.param_details["selected_keys"] == selected_keys
+        assert model.flops() == 4 * 16 * 256 * selected_keys
+
+    def test_sparse_gqa_skips_bytes_when_not_dense_or_dtype_unknown(self):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+                "Input Strides": [[1, 1, 1], [], [], [], []],
+            }
+        }
+        model = aext.sparse_gqa(event)
+        assert model.flops() is not None
+        assert model.bytes() is None
+        event["args"].pop("Input Strides")
+        event["args"]["Input type"] = ["not-a-dtype"] * 5
+        assert aext.sparse_gqa(event).bytes() is None
+
     def test_muse_extend_fly_adds_logical_denominator(self):
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
 

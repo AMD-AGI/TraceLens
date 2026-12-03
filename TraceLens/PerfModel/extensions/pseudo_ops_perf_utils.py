@@ -73,6 +73,7 @@ def _get_attention_mappings():
         "pseudo_mla_prefill_fwd": attention_perf_model_extensions.pseudo_mla_prefill_fwd,
         "aiter::pa_decode_gluon": attention_perf_model_extensions.pa_decode_gluon,
         "aiter::mla_decode_v4_asm": attention_perf_model_extensions.mla_decode_v4_asm,
+        "hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)": attention_perf_model_extensions.sparse_gqa,
         "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)": attention_perf_model_extensions.mla_decode_v4_stage2_asm,
         "pseudo_vllm_sparse_attn_decode": attention_perf_model_extensions.vllm_sparse_attn_decode,
         # DeepSeek-V4 sparse paged decode (mode-specific pseudo ops)
