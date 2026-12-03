@@ -1048,11 +1048,24 @@ class TestTraceConstantsAvailable:
         report = trace_check.TraceCheckReport(
             findings=[finding], ran_checks=[finding.check_name]
         )
-        assert report.to_json_dict()[finding.check_name]["message"] == (
-            "Performance models need model constants. Pass --model with the "
-            "model's HF id, checkpoint directory, or config.json. Affected "
-            f"performance models and their model constants: {missing}"
+        assert report.to_json_dict()[finding.check_name] == {
+            "status": "WARN",
+            "message": (
+                "Performance models need model constants. Pass --model with the "
+                "model's HF id, checkpoint directory, or config.json"
+            ),
+            "details": f"Affected performance models and their model constants: {missing}",
+        }
+
+    def test_every_json_entry_has_details(self):
+        tree = self._tree("fused_k_norm_rope_q_flashmla")
+        report = trace_check.run_trace_checks(
+            pre_report=False, tree=tree, framework="pytorch"
         )
+        entries = report.to_json_dict()
+        assert all(set(e) == {"status", "message", "details"} for e in entries.values())
+        assert entries["_check_kernels_dropped_correlation"]["details"] == ""
+        assert entries["_check_trace_constants_available"]["details"]
 
     def test_logged_warning_omits_details(self):
         (finding,) = self._findings(self._tree("fused_k_norm_rope_q_flashmla"))

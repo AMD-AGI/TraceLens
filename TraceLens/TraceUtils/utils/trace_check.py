@@ -29,9 +29,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from ...PerfModel.torch_op_mapping import resolve_perf_model_class
-from ...PerfModel.trace_constants import TraceConstants
-from ...util import (
+from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
     TIMESTAMP_TOLERANCE_US,
@@ -57,7 +57,7 @@ class TraceCheck:
     message: str
     check_name: str = ""
     metrics: Dict[str, Any] = field(default_factory=dict)
-    # Appended to ``message`` in trace_checks.json only, not in the logged warning.
+    # Written to trace_checks.json (empty when unset), not in the logged warning.
     details: str = ""
 
 
@@ -86,19 +86,17 @@ class TraceCheckReport:
     def to_json_dict(self) -> Dict[str, Dict[str, str]]:
         failed = {}
         for f in self.findings:
-            message = f.message
-            if f.details:
-                message = f"{message.rstrip('.')}. {f.details}"
             failed[f.check_name] = {
                 "status": f.status.value.upper(),
-                "message": message,
+                "message": f.message,
+                "details": f.details,
             }
         result = {}
         for name in self.ran_checks:
             if name in failed:
                 result[name] = failed[name]
             else:
-                result[name] = {"status": "PASS", "message": ""}
+                result[name] = {"status": "PASS", "message": "", "details": ""}
         return result
 
     def write_json(self, output_dir: str) -> None:
@@ -452,7 +450,7 @@ def _check_trace_constants_available(ctx) -> List[TraceCheck]:
         return []
     constants = ctx.get("trace_constants") or TraceConstants()
     missing_by_op: Dict[str, List[str]] = {}
-    for name in sorted({e.get("name", "") for e in tree.events}):
+    for name in sorted({e["name"] for e in tree.events}):
         cls = resolve_perf_model_class(name)
         missing = [
             c.CONFIG_KEY
