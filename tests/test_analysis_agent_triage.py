@@ -14,10 +14,9 @@ exact directory / file shapes the ``triage`` package reads).
 
 Contracts exercised by the loader group:
   * ``_load_trace_json`` is ``functools.lru_cache(maxsize=1)`` and delegates to
-    ``DataLoader.load_data`` (strict UTF-8 via orjson) — so a repeat call returns
-    the SAME object, and a corrupt file raises (a ``ValueError`` subclass) on
-    every call because ``lru_cache`` does not memoize exceptions.
-  * ``_events_of`` collapses the ``list`` / ``traceEvents`` idiom.
+    ``DataLoader.load_trace_events`` (strict UTF-8 via orjson) — so a repeat
+    call returns the SAME object, and a corrupt file raises (a ``ValueError``
+    subclass) on every call because ``lru_cache`` does not memoize exceptions.
   * ``_load_events`` is the swallowing wrapper that converts loader errors to
     ``None`` so detection checks degrade gracefully.
 """
@@ -34,15 +33,14 @@ import pytest
 
 from TraceLens.Agent.Analysis.triage import checks, postprocess, runner
 from TraceLens.Agent.Analysis.triage.checks import (
+    PROFILE_CHECKS,
     ALL_CHECKS,
     CheckSpec,
     Finding,
     FindingDraft,
     _apply_path_remaps,
-    _events_of,
     _first_load_capture_event_set,
     _load_events,
-    _load_gpu_timeline,
     _load_manifest,
     _load_trace_json,
     _load_unified_perf_summary,
@@ -54,10 +52,10 @@ from TraceLens.Agent.Analysis.triage.checks import (
     _violator_evidence,
     check_capture_graph_merge_fail,
     check_capture_missing,
+    check_capture_rank_mismatch,
     check_corrupt_json,
     check_disk_full,
     check_docker_missing,
-    check_gpu_graph_replay,
     check_high_idle,
     check_hipgraph_launch_in_report,
     check_inference_annotation_missing,
@@ -95,6 +93,7 @@ from TraceLens.Agent.Analysis.triage.checks import (
     stream_contains,
     stream_find,
     stream_lines,
+    summarize_graph_merge,
 )
 from TraceLens.Agent.Analysis.triage.postprocess import (
     TriageFinding,
@@ -110,6 +109,13 @@ from TraceLens.Agent.Analysis.triage.postprocess import (
     sanitize_filename,
     write_aggregated_csv,
     write_summary_report,
+)
+from TraceLens.Agent.Analysis.triage.profile_checks import (
+    check_benchmark_report,
+    check_split,
+    check_trace,
+    detect_framework,
+    detect_speculative,
 )
 from TraceLens.Agent.Analysis.triage.runner import (
     _auto_detect_log,
@@ -135,7 +141,7 @@ _TRIAGE_CSV_COLUMNS = [
     "Implied By",
 ]
 
-# checks._load_gpu_timeline reads "type" and "percent".
+# check_high_idle reads the "type" and "percent" columns of gpu_timeline.csv.
 _GPU_TIMELINE_FIELDS = ("type", "percent")
 
 
@@ -144,17 +150,17 @@ def _reset_triage_caches(monkeypatch):
     """Isolate the two triage-module caches so tests don't leak into each other.
 
     ``checks._load_trace_json`` is ``lru_cache(maxsize=1)``: rewriting a file at
-    the same path and re-reading returns stale content. ``checks._PATH_REMAPS_CACHE``
+    the same path and re-reading returns stale content. ``checks._path_remaps``
     memoizes ``TRACELENS_PATH_REMAPS`` once, so a remap set in one test would bleed
     into the next. Clear both before and after each test, and strip the env var so
     remap tests start from a clean environment.
     """
     monkeypatch.delenv("TRACELENS_PATH_REMAPS", raising=False)
     checks._load_trace_json.cache_clear()
-    checks._PATH_REMAPS_CACHE = None
+    checks._path_remaps.cache_clear()
     yield
     checks._load_trace_json.cache_clear()
-    checks._PATH_REMAPS_CACHE = None
+    checks._path_remaps.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +248,7 @@ def write_perf_csv(path, rows):
 def write_gpu_timeline(path, rows):
     """Write ``perf_report_csvs/gpu_timeline.csv`` from dict rows.
 
-    ``checks._load_gpu_timeline`` reads the ``type`` and ``percent`` columns.
+    ``check_high_idle`` reads the ``type`` and ``percent`` columns.
     """
     return _write_dict_rows(path, rows, default_fields=_GPU_TIMELINE_FIELDS)
 
@@ -288,7 +294,7 @@ def make_run_dir(
             ``trace_input/model_TP-0_rank0.json.gz`` (wrapped in
             ``{"traceEvents": ...}``). Triggers the trace_input manifest.
         output_dirs: iterable of directory names to create under ``run_dir``
-            (e.g. ``("metadata", "category_data", "system_findings",
+            (e.g. ``("category_data", "system_findings",
             "category_findings")``).
         analysis_md: content written to ``analysis.md``.
     """
@@ -421,17 +427,22 @@ _PARSE_FLOAT_CASES = [
 
 def test_load_trace_json_plain_json(tmp_path):
     p = write_json(tmp_path / "trace.json", {"traceEvents": [{"cat": "kernel"}]})
-    assert _load_trace_json(p) == {"traceEvents": [{"cat": "kernel"}]}
+    events, metadata = _load_trace_json(p)
+    assert events == [{"cat": "kernel"}]
+    assert metadata == {}
 
 
 def test_load_trace_json_gzip(tmp_path):
     p = write_json_gz(tmp_path / "trace.json.gz", [{"cat": "cpu_op"}])
-    assert _load_trace_json(p) == [{"cat": "cpu_op"}]
+    events, metadata = _load_trace_json(p)
+    assert events == [{"cat": "cpu_op"}]
+    assert metadata == {}
 
 
-def test_load_trace_json_lru_cache_returns_same_object(tmp_path):
+def test_load_trace_json_lru_cache_returns_same_object(tmp_path, monkeypatch):
     # lru_cache(maxsize=1) keyed on the resolved path collapses a repeat parse of
     # the same file to a single object.
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     p = write_json(tmp_path / "trace.json", {"traceEvents": []})
     first = _load_trace_json(p)
     second = _load_trace_json(p)
@@ -476,17 +487,6 @@ def test_load_events_corrupt_json_returns_none(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# _events_of
-# ---------------------------------------------------------------------------
-
-
-def test_events_of():
-    assert _events_of([{"cat": "kernel"}]) == [{"cat": "kernel"}]
-    assert _events_of({"traceEvents": [{"a": 1}]}) == [{"a": 1}]
-    assert _events_of({"no_events_key": True}) == []
-
-
-# ---------------------------------------------------------------------------
 # _parse_float
 # ---------------------------------------------------------------------------
 
@@ -522,29 +522,6 @@ def test_significant_rows_boundary():
 
 
 # ---------------------------------------------------------------------------
-# _load_gpu_timeline
-# ---------------------------------------------------------------------------
-
-
-def test_load_gpu_timeline_skips_unparseable(tmp_path):
-    csv_dir = tmp_path / "perf_report_csvs"
-    csv_dir.mkdir()
-    (csv_dir / "gpu_timeline.csv").write_text(
-        "type,percent\n"
-        "idle_time,20.5\n"
-        "compute,50\n"
-        "broken,notanumber\n"
-        ",30\n"  # blank type -> skipped
-    )
-    timeline = _load_gpu_timeline(str(tmp_path))
-    assert timeline == {"idle_time": 20.5, "compute": 50.0}
-
-
-def test_load_gpu_timeline_missing_file(tmp_path):
-    assert _load_gpu_timeline(str(tmp_path)) is None
-
-
-# ---------------------------------------------------------------------------
 # Registry integrity
 # ---------------------------------------------------------------------------
 
@@ -570,12 +547,79 @@ def test_implies_failures_resolve_to_real_sublabels():
 
 
 def test_reserved_stubs_return_none(tmp_path):
-    # 2d / 3a / 3c are intentional reserved-slot stubs; deleting them would force
+    # 2d / 3a are intentional reserved-slot stubs; deleting them would force
     # a sublabel renumber. They must stay inert.
     run_dir = str(tmp_path)
     assert check_split_incorrect(run_dir, None) is None
     assert check_perf_report_command_incorrect(run_dir, None) is None
-    assert check_capture_graph_merge_fail(run_dir, None) is None
+
+
+# ---------------------------------------------------------------------------
+# Graph capture merge (3c / 3i)
+# ---------------------------------------------------------------------------
+
+
+def _merge_log(tmp_path, replay, root_lines):
+    lines = [f"[1/1] report: /traces/{replay} -> /out"]
+    for capture, tail in root_lines:
+        lines.append("Processing execution root: step[DECODE bs=12]")
+        if capture:
+            lines.append(
+                "Capture trace for execution root step[DECODE bs=12]: "
+                f"{capture} (12_FULL)"
+            )
+        lines.append(tail)
+    return write_stream(tmp_path / "step1_perf_report.log", lines)
+
+
+_PAIRED = "Found 1 capture roots and 1 graph roots"
+
+
+def test_graph_merge_clean_same_rank(tmp_path):
+    log = _merge_log(
+        tmp_path, "run-TP-0.trace.json.gz", [("bs_12_rank0.json.gz", _PAIRED)] * 2
+    )
+    summary = summarize_graph_merge(log)
+    assert summary["merged"] == 2 and summary["unmerged"] == 0
+    assert summary["mapping"][0]["roots"] == 2
+    assert summary["mapping"][0]["rank_mismatch"] is False
+    assert check_capture_graph_merge_fail(str(tmp_path), log) is None
+    assert check_capture_rank_mismatch(str(tmp_path), log) is None
+
+
+def test_graph_merge_rank_mismatch(tmp_path):
+    log = _merge_log(
+        tmp_path, "run-TP-0.trace.json.gz", [("bs_12_rank7.json.gz", _PAIRED)]
+    )
+    draft = check_capture_rank_mismatch(str(tmp_path), log)
+    assert draft is not None and "bs_12_rank7.json.gz" in draft.evidence
+    assert check_capture_graph_merge_fail(str(tmp_path), log) is None
+
+
+def test_graph_merge_failures_and_abort(tmp_path):
+    log = _merge_log(
+        tmp_path,
+        "run-TP-0.trace.json.gz",
+        [
+            (
+                "bs_12_rank0.json.gz",
+                "Graph capture merge failed: multistream graph root has "
+                "capture kernel names are absent",
+            ),
+            (None, "Warning: could not determine batch size for root"),
+        ],
+    )
+    write_stream(log, [*open(log), "Graph capture merge failed; returning None"])
+    summary = summarize_graph_merge(log)
+    assert summary["merge_aborted"] is True
+    assert summary["unmerged"] == 2
+    draft = check_capture_graph_merge_fail(str(tmp_path), log)
+    assert draft is not None and "merge aborted" in draft.evidence
+
+
+def test_graph_merge_absent_log(tmp_path):
+    assert summarize_graph_merge(None) is None
+    assert check_capture_graph_merge_fail(str(tmp_path), None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +699,7 @@ def _set_remaps(value):
     after the test, so we only need to prime them here.
     """
     os.environ["TRACELENS_PATH_REMAPS"] = value
-    checks._PATH_REMAPS_CACHE = None
+    checks._path_remaps.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -808,7 +852,8 @@ def test_load_unified_perf_summary_present_and_absent(tmp_path):
     assert _load_unified_perf_summary(str(make_run_dir(tmp_path / "bare"))) is None
 
 
-def test_first_load_capture_event_set_skips_corrupt_and_metadata(tmp_path):
+def test_first_load_capture_event_set_skips_corrupt_and_metadata(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     folder = tmp_path / "capture_traces"
     # Metadata files are skipped by name; a corrupt gz is skipped by the
     # except-continue; the good file wins.
@@ -848,8 +893,8 @@ def test_stream_lines_strips_sdk_prefix_and_handles_missing(tmp_path):
 
 
 def test_stream_contains_is_case_insensitive(tmp_path):
-    path = write_stream(tmp_path / "s.log", ["some GPU_GRAPH_REPLAY line"])
-    assert stream_contains(path, r"gpu_graph_replay") is True
+    path = write_stream(tmp_path / "s.log", ["some SAMPLE_TOKEN line"])
+    assert stream_contains(path, r"sample_token") is True
     assert stream_contains(path, r"nomatch") is False
 
 
@@ -962,12 +1007,22 @@ def test_trace_missing_recursive_walk_oserror_swallowed(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_trace_size_too_small(tmp_path):
-    trace = write_text(tmp_path / "tiny.json.gz", "x" * 10)
+def test_trace_size_too_large(tmp_path, monkeypatch):
+    from TraceLens.TraceUtils.utils import trace_check
+
+    monkeypatch.setattr(trace_check, "_MAX_TRACE_BYTES_COMPRESSED", 100)
+    trace = write_text(tmp_path / "big.json.gz", "x" * 500)
     run_dir = make_run_dir(tmp_path, cmd_prefix=trace)
     finding = check_trace_size(str(run_dir), None)
     assert finding is not None
-    assert finding.failure_mode == "Trace files too small (< 100KB)"
+    assert "consider splitting" in finding.failure_mode
+
+
+def test_trace_size_small_returns_none(tmp_path):
+    # Tiny traces are no longer flagged by size; emptiness is a separate check.
+    trace = write_text(tmp_path / "tiny.json.gz", "x" * 10)
+    run_dir = make_run_dir(tmp_path, cmd_prefix=trace)
+    assert check_trace_size(str(run_dir), None) is None
 
 
 def test_trace_size_normal_returns_none(tmp_path):
@@ -991,7 +1046,7 @@ def test_no_gpu_kernels_fires(tmp_path):
     run_dir = make_run_dir(tmp_path, cmd_prefix=trace)
     finding = check_no_gpu_kernels(str(run_dir), None)
     assert finding is not None
-    assert finding.failure_mode == "No GPU kernel events in trace"
+    assert "No GPU kernel events" in finding.failure_mode
 
 
 def test_no_gpu_kernels_present_returns_none(tmp_path):
@@ -1054,23 +1109,25 @@ def test_capture_missing_manifest_without_capture_key_returns_none(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_missing_cpu_op_shapes_zero_cpu_ops(tmp_path):
+def test_missing_cpu_op_shapes_zero_cpu_ops(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     run_dir = make_run_dir(tmp_path, capture_events=[{"cat": "kernel"}])
     finding = check_missing_cpu_op_shapes(str(run_dir), None)
-    assert finding is not None
-    assert "zero cpu_op events" in finding.evidence
+    assert finding is None
 
 
-def test_missing_cpu_op_shapes_too_few_with_shapes(tmp_path):
+def test_missing_cpu_op_shapes_too_few_with_shapes(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     run_dir = make_run_dir(
         tmp_path, capture_events=[{"cat": "cpu_op"} for _ in range(5)]
     )
     finding = check_missing_cpu_op_shapes(str(run_dir), None)
     assert finding is not None
-    assert "carry 'Input Dims'" in finding.evidence
+    assert "input shapes" in finding.failure_mode
 
 
-def test_missing_cpu_op_shapes_enough_returns_none(tmp_path):
+def test_missing_cpu_op_shapes_enough_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     events = [{"cat": "cpu_op", "args": {"Input Dims": [[1]]}} for _ in range(10)]
     run_dir = make_run_dir(tmp_path, capture_events=events)
     assert check_missing_cpu_op_shapes(str(run_dir), None) is None
@@ -1103,10 +1160,11 @@ def test_inference_annotation_no_main_trace(tmp_path):
     run_dir = make_run_dir(tmp_path)
     finding = check_inference_annotation_missing(str(run_dir), None)
     assert finding is not None
-    assert finding.failure_mode == "Main inference trace missing "
+    assert finding.failure_mode == "Main inference trace missing"
 
 
-def test_inference_annotation_present_returns_none(tmp_path):
+def test_inference_annotation_present_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     events = [{"cat": "user_annotation", "name": "execute_step"}]
     run_dir = make_run_dir(tmp_path, main_trace_events=events)
     assert check_inference_annotation_missing(str(run_dir), None) is None
@@ -1174,7 +1232,8 @@ def test_split_incorrect_is_inert(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_shape_profiler_missing_fires_from_capture(tmp_path):
+def test_shape_profiler_missing_fires_from_capture(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     events = [{"cat": "cpu_op", "name": "sglang::forward"}]
     run_dir = make_run_dir(tmp_path, capture_events=events)
     finding = check_shape_profiler_missing(str(run_dir), None)
@@ -1182,7 +1241,8 @@ def test_shape_profiler_missing_fires_from_capture(tmp_path):
     assert finding.failure_mode == "Trace was profiled without SGLang patches"
 
 
-def test_shape_profiler_present_returns_none(tmp_path):
+def test_shape_profiler_present_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     events = [
         {"cat": "cpu_op", "name": "sglang::forward"},
         {"cat": "python_function", "name": "kernel_shape_profiler_run"},
@@ -1191,7 +1251,8 @@ def test_shape_profiler_present_returns_none(tmp_path):
     assert check_shape_profiler_missing(str(run_dir), None) is None
 
 
-def test_shape_profiler_no_sglang_returns_none(tmp_path):
+def test_shape_profiler_no_sglang_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACELENS_SKIP_QUALITY_CHECK", "1")
     events = [{"cat": "cpu_op", "name": "aten::mm"}]
     run_dir = make_run_dir(tmp_path, capture_events=events)
     assert check_shape_profiler_missing(str(run_dir), None) is None
@@ -1301,26 +1362,6 @@ def test_high_idle_from_manifest(tmp_path):
 def test_high_idle_no_data_returns_none(tmp_path):
     run_dir = make_run_dir(tmp_path)
     assert check_high_idle(str(run_dir), None) is None
-
-
-# ---------------------------------------------------------------------------
-# 2h: check_gpu_graph_replay
-# ---------------------------------------------------------------------------
-
-
-def test_gpu_graph_replay_fires_from_stream(tmp_path):
-    stream = write_stream(
-        tmp_path / "s.log", ["... DIAG:trace_quality:GPU_GRAPH_REPLAY ..."]
-    )
-    finding = check_gpu_graph_replay(str(tmp_path), stream)
-    assert finding is not None
-    assert finding.failure_mode == "GPU Graph Replay detected in default mode"
-
-
-def test_gpu_graph_replay_no_match_returns_none(tmp_path):
-    stream = write_stream(tmp_path / "s.log", ["nothing interesting here"])
-    assert check_gpu_graph_replay(str(tmp_path), stream) is None
-    assert check_gpu_graph_replay(str(tmp_path), None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1696,8 +1737,7 @@ def test_output_incomplete_fires(tmp_path):
     assert isinstance(finding, FindingDraft)
     assert finding.failure_mode == "Output directory structure incomplete"
     assert finding.evidence == (
-        "Missing directories: metadata, category_data, system_findings, "
-        "category_findings"
+        "Missing directories: category_data, system_findings, category_findings"
     )
 
 
@@ -1705,7 +1745,6 @@ def test_output_incomplete_none_when_all_present(tmp_path):
     run_dir = make_run_dir(
         tmp_path,
         output_dirs=(
-            "metadata",
             "category_data",
             "system_findings",
             "category_findings",
@@ -1783,6 +1822,20 @@ def test_subagent_budget_none_when_all_written(tmp_path):
     assert check_subagent_budget(str(run_dir), None) is None
 
 
+def test_subagent_budget_gates_cpu_idle_on_focus_job(tmp_path):
+    manifest = {
+        "focus_job": "decode",
+        "gpu_utilization": {
+            "idle_time_percent": 5,
+            "nodes": {"decode": {"idle_time_percent": 20}},
+        },
+        "categories": [{"name": "cpu_idle", "tier": "system"}],
+    }
+    run_dir = make_run_dir(tmp_path, manifest=manifest)
+    finding = check_subagent_budget(str(run_dir), None)
+    assert "Missing findings for: cpu_idle" in finding.evidence
+
+
 def test_subagent_budget_none_without_manifest(tmp_path):
     run_dir = make_run_dir(tmp_path)
     assert check_subagent_budget(str(run_dir), None) is None
@@ -1842,6 +1895,7 @@ def test_disk_full_zero_byte_files(tmp_path):
     run_dir = make_run_dir(tmp_path)
     for i in range(4):
         (run_dir / f"empty{i}.txt").touch()
+    (run_dir / "dangling").symlink_to(run_dir / "nowhere")
     finding = check_disk_full(str(run_dir), None)
     assert isinstance(finding, FindingDraft)
     assert finding.failure_mode == "Disk space exhausted"
@@ -1925,9 +1979,15 @@ def test_resource_exhausted_json_system(tmp_path):
     assert finding.evidence == "RESOURCE_EXHAUSTED system error in agent stream"
 
 
-def test_resource_exhausted_plain_regex(tmp_path):
-    # A non-JSON log line takes the except branch and matches case-insensitively.
-    stream = write_stream(tmp_path / "s.log", ["fatal: Resource_Exhausted on host"])
+@pytest.mark.parametrize(
+    "line",
+    ["fatal: Resource_Exhausted on host", ["Resource_Exhausted"]],
+    ids=["plain", "json_list"],
+)
+def test_resource_exhausted_plain_regex(tmp_path, line):
+    # Non-JSON and non-object JSON lines take the regex branch and match
+    # case-insensitively.
+    stream = write_stream(tmp_path / "s.log", [line])
     finding = check_resource_exhausted(str(tmp_path), stream)
     assert isinstance(finding, FindingDraft)
     assert finding.evidence.startswith("resource_exhausted in stream:")
@@ -2714,13 +2774,6 @@ def test_auto_detect_log_none_when_absent(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_run_triage_missing_run_dir_exits(tmp_path, capsys):
-    with pytest.raises(SystemExit) as exc:
-        run_triage(str(tmp_path / "does_not_exist"))
-    assert exc.value.code == 1
-    assert "OUTPUT_INCOMPLETE" in capsys.readouterr().out
-
-
 def test_run_triage_warns_on_absent_stream_file(tmp_path, capsys):
     run_dir = make_run_dir(tmp_path)
     run_triage(str(run_dir), stream_file=str(tmp_path / "missing.ndjson"))
@@ -2857,6 +2910,16 @@ def test_main_requires_a_target(monkeypatch):
     assert exc.value.code == 2
 
 
+def test_main_run_dir_missing_exits(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        sys, "argv", ["triage", "--run-dir", str(tmp_path / "does_not_exist")]
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "OUTPUT_INCOMPLETE" in capsys.readouterr().out
+
+
 def test_main_run_dir_writable_writes_and_exits(tmp_path, monkeypatch, capsys):
     run_dir = make_run_dir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["triage", "--run-dir", str(run_dir)])
@@ -2898,3 +2961,249 @@ def test_main_no_findings_healthy(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["triage", "--session-dir", str(session)])
     main()
     assert "No failures detected" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Profile mode (--bench-dir)
+# ---------------------------------------------------------------------------
+
+_STEP = "execute_1_context_1(sq1sk1sqsq1sqsk1)_generation_1(sq1sk1sqsq1sqsk1)"
+
+
+def _make_bench(tmp_path, *, steps=2, stacks=True, aborted=False):
+    bench = tmp_path / "benchmark_vllm_1"
+    events = [{"ph": "X", "cat": "user_annotation", "name": _STEP}] * steps
+    events += [
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "aten::mm",
+            "args": {"Input Dims": [[2, 2]]},
+        },
+        {"ph": "X", "cat": "kernel", "name": "k"},
+        {"ph": "X", "cat": "cuda_runtime", "name": "hipGraphLaunch"},
+    ]
+    if stacks:
+        events.append({"ph": "X", "cat": "python_function", "name": "f"})
+    trace = bench / "torch_trace" / "dp0_pp0_tp0_dcp0_ep0_rank0.1.pt.trace.json.gz"
+    write_json_gz(trace, {"traceEvents": events})
+    write_json_gz(
+        bench / "torch_trace" / "capture_traces" / "graph_capture_rank_0.json.gz", {}
+    )
+    write_text(
+        bench / "config.yaml",
+        "framework: vllm\nagentx:\n  enabled: true\nprofiler:\n  torch_profiler:\n    num_steps: 2\n",
+    )
+    split = bench / "torch_trace" / "trace_split"
+    write_json(
+        split / "split_manifest.json",
+        {"status": 0, "phase_confidence": "high", "aborted": aborted},
+    )
+    write_json_gz(
+        split / "mixed_steady_state_prefill_1_prefilldecode_0_decode_31_bs4_x.json.gz",
+        {},
+    )
+    return str(bench)
+
+
+def test_profile_checks_clean_bench(tmp_path):
+    assert run_triage(_make_bench(tmp_path), specs=PROFILE_CHECKS) == []
+
+
+def test_profile_checks_flag_split_stack_and_steps(tmp_path):
+    bench = _make_bench(tmp_path, steps=1, stacks=False, aborted=True)
+    found = {f.sublabel for f in run_triage(bench, specs=PROFILE_CHECKS)}
+    assert found == {"2d", "2k", "2l"}
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        ("", None),
+        ("args: --speculative-algorithm eagle", True),
+        ("SPEC_NUM_TOKENS_OVERRIDE: '0'\nargs: --speculative-algorithm eagle", False),
+        ("args: --max-num-seqs 8", False),
+    ],
+)
+def test_detect_speculative(config, expected):
+    assert detect_speculative(config) is expected
+
+
+@pytest.mark.parametrize(
+    "config, files, expected",
+    [
+        ("framework: Atom\n", [], "atom"),
+        ("", ["trace_TP-0.json.gz"], "sglang"),
+        ("", ["rank_0/trace.json.gz"], "atom"),
+        ("", ["trace.json.gz"], "vllm"),
+    ],
+)
+def test_detect_framework(tmp_path, config, files, expected):
+    for name in files:
+        write_json_gz(tmp_path / name, {})
+    assert detect_framework(config, tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "speculative, drafter, status",
+    [
+        (True, True, "PASS"),
+        (True, False, "FAIL"),
+        (None, True, "PASS"),
+        (None, False, "SKIP"),
+    ],
+)
+def test_check_trace_drafter_captures(tmp_path, speculative, drafter, status):
+    torch_trace = tmp_path / "torch_trace"
+    write_json_gz(torch_trace / "capture_traces" / "graph_capture_rank_0.json.gz", {})
+    if drafter:
+        write_json_gz(torch_trace / "capture_traces" / "draft_step_bs_1.json.gz", {})
+    by_name = {c.name: c for c in check_trace(torch_trace, "vllm", speculative, 1)}
+    assert by_name["drafter capture traces"].status == status
+
+
+@pytest.mark.parametrize(
+    "files, detail",
+    [
+        ([], "no rank-0 serving trace"),
+        (["merged_rank0.json.gz"], "no rank-0 serving trace"),
+        (
+            ["TP-0-DECODE.trace.json.gz", "TP-0-EXTEND.trace.json.gz"],
+            "expected one rank-0 capture, found "
+            "TP-0-DECODE.trace.json.gz, TP-0-EXTEND.trace.json.gz",
+        ),
+    ],
+)
+def test_check_trace_needs_a_single_rank0_trace(tmp_path, files, detail):
+    torch_trace = tmp_path / "torch_trace"
+    torch_trace.mkdir()
+    for name in files:
+        write_json_gz(torch_trace / name, {})
+    by_name = {c.name: c for c in check_trace(torch_trace, "vllm", None, 1)}
+    assert by_name["single rank-0 trace"].status == "FAIL"
+    assert by_name["single rank-0 trace"].detail == detail
+    assert by_name["gpu kernels"].detail == "no single rank-0 trace to scan"
+
+
+@pytest.mark.parametrize(
+    "names, status, detail",
+    [
+        (
+            ["step[DECODE bs=4 g_sqsq=16]"] * 2 + ["step[EXTEND bs=1 c_sqsq=4]"],
+            "PASS",
+            "3 detailed user annotation(s) in rank0.json.gz; DECODE 2, EXTEND 1",
+        ),
+        (
+            ["step[DECODE bs=4]"],
+            "FAIL",
+            "rank0.json.gz has 1 native annotation(s) and no sqsq/sqsk aggregates",
+        ),
+    ],
+)
+def test_check_trace_requires_detailed_annotations(tmp_path, names, status, detail):
+    torch_trace = tmp_path / "torch_trace"
+    events = [{"ph": "X", "cat": "user_annotation", "name": n} for n in names]
+    write_json_gz(torch_trace / "rank0.json.gz", {"traceEvents": events})
+    by_name = {c.name: c for c in check_trace(torch_trace, "vllm", None, 1)}
+    assert by_name["detailed annotations"].status == status
+    assert detail in by_name["detailed annotations"].detail
+
+
+def test_check_trace_flags_truncated_gzip(tmp_path):
+    torch_trace = tmp_path / "torch_trace"
+    events = [{"ph": "X", "cat": "kernel", "name": "k"}] * 50
+    trace = Path(write_json_gz(torch_trace / "rank0.json.gz", {"traceEvents": events}))
+    trace.write_bytes(trace.read_bytes()[:-20])
+    by_name = {c.name: c for c in check_trace(torch_trace, "vllm", None, 1)}
+    assert by_name["trace readable"].status == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "op_args, status, detail",
+    [
+        (
+            {"Input Dims": [[2, 2]]},
+            "PASS",
+            "1 sglang_profiler cpu_op(s) with Input Dims",
+        ),
+        ({}, "FAIL", "1 sglang_profiler cpu_op(s) but none have Input Dims"),
+        (None, "FAIL", "no sglang_profiler:: cpu_op events"),
+    ],
+    ids=["with_shape", "without_shape", "absent"],
+)
+def test_check_trace_sglang_shape_profiler(tmp_path, op_args, status, detail):
+    torch_trace = tmp_path / "torch_trace"
+    events = []
+    if op_args is not None:
+        events.append(
+            {"ph": "X", "cat": "cpu_op", "name": "sglang_profiler::op", "args": op_args}
+        )
+    events.append({"ph": "X", "cat": "kernel", "name": "k"})
+    write_json_gz(torch_trace / "rank0.json.gz", {"traceEvents": events})
+    by_name = {c.name: c for c in check_trace(torch_trace, "sglang", None, 1)}
+    assert by_name["kernel shape profiler"].status == status
+    assert detail in by_name["kernel shape profiler"].detail
+
+
+@pytest.mark.parametrize(
+    "report, status, detail",
+    [
+        (None, "SKIP", "no benchmark_report.json"),
+        (
+            {
+                "success": True,
+                "throughput": {"output_throughput": 100},
+                "latency": {"ttft": {"median_ms": 5}, "tpot": {"median_ms": 2}},
+            },
+            "PASS",
+            "output 100 tok/s, TTFT 5 ms, TPOT 2 ms (median)",
+        ),
+        (
+            {
+                "success": False,
+                "errors": [
+                    "+ echo 'Error: early'\n+ echo 'Error: out of memory'\ndone"
+                ],
+            },
+            "WARN",
+            "marked failed: Error: out of memory",
+        ),
+        (
+            {"success": False, "errors": ["first line\nsecond"]},
+            "WARN",
+            "marked failed: first line",
+        ),
+        ({"success": False}, "WARN", "marked failed: no error recorded"),
+    ],
+)
+def test_check_benchmark_report(tmp_path, report, status, detail):
+    if report is not None:
+        write_json(tmp_path / "benchmark_report.json", report)
+    check = check_benchmark_report(tmp_path)
+    assert (check.status, check.detail) == (status, detail)
+
+
+def test_check_split_reports_every_manifest_problem(tmp_path):
+    split = tmp_path / "trace_split"
+    write_json(
+        split / "split_manifest.json",
+        {
+            "aborted": True,
+            "status": 1,
+            "phase_confidence": "low",
+            "suspiciously_few_roots": True,
+            "coverage_selected_roots": 0.5,
+            "root_span_share": 0.1,
+        },
+    )
+    write_json_gz(
+        split / "mixed_steady_state_prefill_1_prefilldecode_0_decode_0_bs4_x.json.gz",
+        {},
+    )
+    traces, quality = check_split(tmp_path)
+    assert traces.status == "PASS"
+    assert quality.status == "FAIL"
+    assert quality.detail == (
+        "split aborted; status 1; phase confidence low; suspiciously few roots; "
+        "mixed split has no decode steps (coverage 0.5, root span share 0.1)"
+    )

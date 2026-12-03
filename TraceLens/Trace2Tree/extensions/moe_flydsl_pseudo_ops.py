@@ -6,7 +6,7 @@
 
 import logging
 
-from .pseudo_ops_utils import inject_pseudo_op_above_event
+from .pseudo_ops_utils import inject_pseudo_op_above_cpu_op
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +17,11 @@ STAGE_WRAPPERS = {
 }
 
 FUSED_MOE_PARENT = "aiter::fused_moe_"
+
+# Stage-1 of the MXFP4 flydsl MoE under the shape-profiler run_a4w4 op.
+RUN_A4W4_PARENT = "launcher_shapes::run_a4w4"
+MFMA_MOE1_KERNEL_PREFIX = "mfma_moe1_silu_mul"
+MFMA_MOE1_PSEUDO_OP = "pseudo_op::mfma_moe1_silu_mul"
 _PYTHON_FUNC_CATS = {"python_func", "python_function"}
 
 
@@ -62,7 +67,7 @@ def create_pseudo_ops_moe_flydsl(trace_tree):
                 seq_num = fused_moe_evt.get("args", {}).get(
                     "Sequence number", fused_moe_evt["UID"]
                 )
-                inject_pseudo_op_above_event(
+                inject_pseudo_op_above_cpu_op(
                     trace_tree,
                     stage_evt,
                     pseudo_name,
@@ -83,9 +88,56 @@ def _find_fused_moe_ancestor(trace_tree, evt: dict):
     ancestor, or None if no such ancestor exists.
     """
 
+    return _find_ancestor(trace_tree, evt, FUSED_MOE_PARENT)
+
+
+def create_pseudo_ops_mfma_moe1(trace_tree):
+    """
+    Create a pseudo op for the MXFP4 flydsl MoE stage-1 kernel under
+    ``launcher_shapes::run_a4w4``.
+
+    run_a4w4 (recorded by the shape profiler) launches the whole MoE -- quant,
+    sort, the ``mfma_moe1_silu_mul_*`` stage-1 kernel, stage-2 and finalize.
+    To model stage-1 on its own, the pseudo op is injected as the new parent of
+    each stage-1 kernel's launch event, inheriting Input Dims / Input type /
+    Input Strides / Concrete Inputs from the enclosing run_a4w4 -- the same
+    level as ``pseudo_op::moe_flydsl_stage1`` under aiter::fused_moe_:
+
+        run_a4w4 -> [python frames] -> pseudo op -> launch -> mfma_moe1 kernel
+
+    Stage-1 kernels with no run_a4w4 ancestor carry no shapes and are skipped.
+    The extension is a no-op if run_a4w4 is not in the trace.
+    """
+
+    if RUN_A4W4_PARENT not in trace_tree.name2event_uids:
+        return
+
+    injected = 0
+    for evt in list(trace_tree.events):
+        if evt.get("cat") != "kernel":
+            continue
+        if not evt.get("name", "").startswith(MFMA_MOE1_KERNEL_PREFIX):
+            continue
+        launch_evt = trace_tree.get_parent_event(evt)
+        if launch_evt is None:
+            continue
+        run_evt = _find_ancestor(trace_tree, launch_evt, RUN_A4W4_PARENT)
+        if run_evt is None:
+            continue
+        inject_pseudo_op_above_cpu_op(
+            trace_tree, launch_evt, MFMA_MOE1_PSEUDO_OP, shape_donor_evt=run_evt
+        )
+        injected += 1
+
+    logger.info(f"Injected {injected} {MFMA_MOE1_PSEUDO_OP} pseudo ops")
+
+
+def _find_ancestor(trace_tree, evt: dict, name: str):
+    """Return the nearest ancestor of evt named ``name``, or None."""
+
     current = trace_tree.get_parent_event(evt)
     while current is not None:
-        if current.get("name") == FUSED_MOE_PARENT:
+        if current.get("name") == name:
             return current
         current = trace_tree.get_parent_event(current)
     return None

@@ -45,7 +45,6 @@ CATEGORY_ONLY_OP_MAPPING: Dict[str, str] = {
     "FusedRoPEFuncBackward": "RoPE_bwd",
     "CrossEntropyFunctionBackward": "CrossEntropy_bwd",
     # MoE auxiliary ops.
-    "aiter::moe_sorting_opus_fwd": "MoE_aux",
     "aiter::moe_align_block_size": "MoE_aux",
     "_moe_C::moe_align_block_size": "MoE_aux",
     "aiter::fused_moe_->_fused_dynamic_mxfp4_quant_moe_sort_kernel (Synthetic Op)": "MoE_aux",
@@ -62,11 +61,46 @@ CATEGORY_ONLY_OP_MAPPING: Dict[str, str] = {
 
 
 OP_CATEGORY_PATTERNS: List[Tuple[Pattern, str]] = [
+    # Fused Triton RMSNorm spells the op ``rms_norm``. This precedes the
+    # ``^triton`` catch-all, which would otherwise keep the kernel unlabeled
+    # for the RMSNorm series the projection costs.
+    (re.compile(r".*rms_norm", re.IGNORECASE), "RMSNorm"),
     (re.compile(r"^triton"), "triton"),
     (re.compile(r"^record_param_comms"), "record_param_comms"),
     # gsplat 3DGS kernels; ".*" matches the symbol behind a launcher/synthetic prefix (re.match).
     (re.compile(r".*gsplat::projection_ewa_3dgs_packed_fwd"), "GaussianSplat"),
     (re.compile(r".*gsplat::intersect_(tile|offset)_kernel"), "GaussianSplat"),
+    (
+        re.compile(
+            r".*->(fused_compress_attn|hca_compress_forward)_\w+ \(Synthetic Op\)"
+        ),
+        "InferenceAttention",
+    ),
+    # Device kernels of ops the registry keys by the launcher name. A graph
+    # launch keeps only the kernel symbol, so the exact op name never matches.
+    # rocBLAS skinny GEMM (vllm::rocm_unquantized_gemm dispatches wvSplitK).
+    (re.compile(r".*wvSplitK"), "GEMM"),
+    # Inkling short conv. The projection prices it as causal conv1d.
+    (re.compile(r".*sconv"), "CONV_fwd"),
+    # DaoAILab causal conv1d forward and single-token update, and the fused
+    # post-conv epilogue. The projection prices these as CONV_fwd. The trace
+    # key ``conv_`` labels the epilogue ``Conv``, which is not that series.
+    (re.compile(r".*causal_conv1d_(?:fwd|update)", re.IGNORECASE), "CONV_fwd"),
+    (re.compile(r".*post_conv", re.IGNORECASE), "CONV_fwd"),
+    # aiter add_rmsnorm / rmsnorm device kernels. Checked before group_quant
+    # so a norm fused with fp8 group quant stays a norm.
+    (re.compile(r".*rmsnorm", re.IGNORECASE), "RMSNorm"),
+    # moe_flydsl_stage1 / stage2. mfma_moe1 is the gated up GEMM (SiLU fused
+    # into the kernel); mfma_moe2 is the down GEMM. Both are A4W4 MFMA.
+    (re.compile(r".*mfma_moe"), "MoE_unfused"),
+    # fused_dynamic_mx_quant_moe_sort_hip. The sort indexes are not in the cost.
+    (re.compile(r".*fused_mx_quant_moe_sort"), "GroupQuant"),
+    # Act-mul fused with fp8 group quant, and the device symbol of
+    # dynamic_per_group_scaled_quant. The projection prices these as GroupQuant.
+    (re.compile(r".*group_quant", re.IGNORECASE), "GroupQuant"),
+    (re.compile(r".*per_group_scaled_quant", re.IGNORECASE), "GroupQuant"),
+    # moe_sorting_opus_fwd. The graph launch spells the device entry, not the op.
+    (re.compile(r".*(?:opus_moe_sorting|MoeSorting)"), "MoE_aux"),
 ]
 
 
@@ -291,10 +325,20 @@ unary_elemwise_ops = [
     "aten::clamp_max",
     "aten::clamp_max_",
     "aten::sigmoid",
-    "aten::rsqrt",
     "aten::silu",
     "aten::neg",
-    "aten::pow",
+    "aten::abs",
+    "aten::exp",
+    "aten::exp_",
+    "aten::log",
+    "aten::tanh",
+    "aten::tanh_",
+    "aten::rsqrt",
+    "aten::rsqrt_",
+    "aten::sqrt",
+    "aten::sqrt_",
+    "aten::reciprocal",
+    "aten::reciprocal_",
 ]
 
 binary_elemwise_ops = [
@@ -304,6 +348,8 @@ binary_elemwise_ops = [
     "aten::mul_",
     "aten::add",
     "aten::add_",
+    "aten::sub",
+    "aten::sub_",
     "aten::sigmoid_backward",
     "aten::threshold_backward",
 ]
@@ -395,8 +441,18 @@ bilinear_upsample_ops = [
 
 for op in unary_elemwise_ops:
     op_to_perf_model_class_map[op] = perf_model.aten_unary_elementwise
+for op in ("aten::pow", "aten::pow_"):
+    op_to_perf_model_class_map[op] = perf_model.aten_pow
+for op in ("aten::gelu", "aten::gelu_"):
+    op_to_perf_model_class_map[op] = perf_model.aten_gelu
+for op in ("aten::to", "aten::_to_copy"):
+    op_to_perf_model_class_map[op] = perf_model.aten_to
+for op in ("aten::pad",):
+    op_to_perf_model_class_map[op] = perf_model.aten_pad
 for op in binary_elemwise_ops:
     op_to_perf_model_class_map[op] = perf_model.aten_binary_elementwise
+for op in ("aten::eq", "aten::ne", "aten::lt", "aten::gt"):
+    op_to_perf_model_class_map[op] = perf_model.aten_comparison
 for op_name, op_class in norm_ops.items():
     op_to_perf_model_class_map[op_name] = op_class
 for op in reduce_ops:
@@ -407,6 +463,29 @@ for op in upsample_ops:
     op_to_perf_model_class_map[op] = perf_model.aten_upsample_nearest
 for op in bilinear_upsample_ops:
     op_to_perf_model_class_map[op] = perf_model.aten_upsample_bilinear
+
+# Embedding lookup is a gather: zero FLOPs, bytes for the gathered rows
+# (read and write) plus the index vector. Bag offsets are extra index reads.
+# Backward scatter-adds also re-read the updated row.
+data_movement_ops = {
+    "aten::embedding": perf_model.aten_embedding,
+    "aten::embedding_backward": perf_model.aten_embedding_dense_backward,
+    "aten::embedding_dense_backward": perf_model.aten_embedding_dense_backward,
+    "aten::embedding_bag": perf_model.aten_embedding_bag,
+    "aten::_embedding_bag": perf_model.aten_embedding_bag,
+    "aten::_embedding_bag_forward_only": perf_model.aten_embedding_bag,
+    "aten::_embedding_bag_dense_backward": perf_model.aten_embedding_bag_dense_backward,
+    "aten::index_select": perf_model.aten_index_select,
+    "aten::index_select_backward": perf_model.aten_index_select_backward,
+    "aten::gather": perf_model.aten_gather,
+    # tensor[indices], and the write side of the same indexing.
+    "aten::index": perf_model.aten_index,
+    "aten::index_put": perf_model.aten_index_put,
+    "aten::index_put_": perf_model.aten_index_put,
+    "aten::_index_put_impl_": perf_model.aten_index_put,
+}
+for op_name, op_class in data_movement_ops.items():
+    op_to_perf_model_class_map[op_name] = op_class
 
 # ---------------------------------------------------------------------------
 # Pattern-based matchers for perf models with generated kernel names.
@@ -437,6 +516,12 @@ def _match_triton_compiled(name):
         )
 
         return TritonCompiledPerfModel
+    if name.startswith("triton_tem_"):
+        from TraceLens.PerfModel.triton_compiled_perf_model import (
+            TritonTemplateGemmPerfModel,
+        )
+
+        return TritonTemplateGemmPerfModel
     return None
 
 

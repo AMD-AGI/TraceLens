@@ -8,7 +8,9 @@
 Performance models for RMSNorm pseudo-op extensions.
 """
 
+from TraceLens.PerfModel.kernel_name_parser import grouped_rmsnorm_group_size
 from TraceLens.PerfModel.perf_model import RMSNorm as CoreRMSNorm
+from TraceLens.PerfModel.utils import name2bpe
 
 
 class RMSNorm(CoreRMSNorm):
@@ -38,9 +40,9 @@ class aiter_rms_norm(RMSNorm):
     flops/bytes are inherited from RMSNorm (affine=True, training=False).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         # Normalization.__init__ calls self.get_param_details and sets all attrs
-        super().__init__(event, arch, python_path)
+        super().__init__(event, arch)
 
     @staticmethod
     def get_param_details(event):
@@ -103,6 +105,71 @@ class aiter_rmsnorm(RMSNorm):
             "is_affine": True,
             "is_training": False,
         }
+
+
+class aiter_fused_qk_rmsnorm(RMSNorm):
+    """
+    Performance model for aiter::_fused_qk_rmsnorm_kernel.
+
+    Fused Q+K affine RMSNorm (aiter / sglang). flops/bytes = RMSNorm(Q) + RMSNorm(K).
+
+    Signature: _fused_qk_rmsnorm_kernel(q, q_w, q_eps, k, k_w, k_eps, q_out, k_out)
+        q / q_out     — shape [M, N_q], dtype BFloat16
+        q_w           — shape [N_q],    dtype BFloat16 (affine scale)
+        q_eps         — float scalar
+        k / k_out     — shape [M, N_k], dtype BFloat16
+        k_w           — shape [N_k],    dtype BFloat16 (affine scale)
+        k_eps         — float scalar
+
+    Expected Input Dims from trace:
+        [q_shape, q_w_shape, q_eps, k_shape, k_w_shape, k_eps, q_out_shape, k_out_shape]
+        e.g. [(12, 2048), (2048,), (), (12, 512), (512,), (), (12, 2048), (12, 512)]
+
+    Expected Input type from trace:
+        [dtype_q, dtype_q_w, dtype_q_eps, dtype_k, dtype_k_w, dtype_k_eps, dtype_q_out, dtype_k_out]
+
+    get_param_details uses Q at [0]/[1]; K shape/channels from [3]/[4] in __init__.
+    """
+
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
+        dims = event["args"]["Input Dims"]
+        self.k_shape = tuple(dims[3])
+        self.k_num_channels = int(dims[4][0])
+        self.k_num_elems = 1
+        for d in self.k_shape:
+            self.k_num_elems *= int(d)
+
+    @staticmethod
+    def get_param_details(event):
+        op_shape = tuple(event["args"]["Input Dims"][0])  # q: [M, N_q]
+        dtype_in = event["args"]["Input type"][0]
+        stride_input = tuple(event["args"]["Input Strides"][0])
+        num_channels = event["args"]["Input Dims"][1][0]  # q_weight.shape[0]
+        return {
+            "op_shape": op_shape,
+            "dtype_in_out": (dtype_in, None),
+            "stride_input": stride_input,
+            "stride_output": None,
+            "num_channels": num_channels,
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+        }
+
+    def flops(self):
+        return super().flops() + self.flops_func(
+            self.k_num_elems, self.k_num_channels, self.is_affine
+        )
+
+    def bytes(self):
+        bytes_q = super().bytes()
+        bytes_k = (
+            self.k_num_elems * self.bpe_in
+            + self.k_num_elems * self.bpe_out
+            + (self.k_num_channels * self.bpe_in if self.is_affine else 0)
+        )
+        return bytes_q + bytes_k
 
 
 class aiter_rmsnorm2d_fwd_with_dynamicquant_ck(RMSNorm):
@@ -180,8 +247,8 @@ class aiter_rmsnorm_quant(RMSNorm):
     Bytes: read input (BF16) + weight (BF16), write out (FP8) + per-group FP32 scales.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
-        super().__init__(event, arch, python_path)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         try:
             self.group_size = int(event["args"]["Concrete Inputs"][5])
         except (KeyError, IndexError, ValueError, TypeError):
@@ -267,8 +334,8 @@ class fused_rms_mxfp4_quant(RMSNorm):
     via quant; bandwidth uses 0.5 B/elem for the FP4 packed tensor.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
-        super().__init__(event, arch, python_path)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         input_dims = event["args"]["Input Dims"]
 
         self.has_res1 = False
@@ -354,9 +421,9 @@ class vllm_rocm_aiter_rmsnorm_fp8_group_quant(RMSNorm):
     Concrete Inputs[3] = group_size (e.g. '128')
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         # Normalization.__init__ sets num_elems, num_channels, bpe_in, etc.
-        super().__init__(event, arch, python_path)
+        super().__init__(event, arch)
         self.group_size = int(event["args"]["Concrete Inputs"][3])
 
     @staticmethod
@@ -492,8 +559,8 @@ class vllm_rocm_aiter_rmsnorm_with_add_fp8_group_quant(RMSNorm):
     Concrete Inputs[4] = group_size (e.g. '128')
     """
 
-    def __init__(self, event, arch=None, python_path=None):
-        super().__init__(event, arch, python_path)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.group_size = int(event["args"]["Concrete Inputs"][4])
 
     @staticmethod
@@ -575,9 +642,9 @@ class vllm_rocm_aiter_triton_add_rmsnorm_pad(RMSNorm):
         Read x + residual + weight; write padded output + updated residual.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.x_pad_to_multiple = int(event["args"]["Concrete Inputs"][4])
-        super().__init__(event, arch, python_path)
+        super().__init__(event, arch)
 
         N = self.num_channels
         if self.x_pad_to_multiple > 0:
@@ -616,3 +683,131 @@ class vllm_rocm_aiter_triton_add_rmsnorm_pad(RMSNorm):
         bytes_write_out = M * self.n_out * self.bpe_in
         bytes_write_res = M * N * self.bpe_in
         return bytes_read + bytes_write_out + bytes_write_res
+
+
+class GroupedGemmaRMSNorm(RMSNorm):
+    """
+    Performance model for SGLang's grouped_gemma_rmsnorm
+    (surfaced in traces as sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm).
+
+    Gemma-style RMSNorm with the variance taken over each contiguous group of
+    group_size elements of the last dim:
+        out = input * rsqrt(mean(input^2) + eps) * (1 + weight)
+
+    Reference implementation:
+        sglang/python/sglang/kernels/ops/layernorm/grouped_gemma_rmsnorm.py
+
+    Signature: grouped_gemma_rmsnorm(input, weight, group_size, eps=1e-6, out=None) -> out
+        input      — shape [..., hidden_size], dtype BFloat16 or Float16
+        weight     — shape [hidden_size],      dtype same as input (scale, applied as 1 + weight)
+        group_size — int scalar (elements per variance group, divides hidden_size)
+        eps        — float scalar
+        out        — shape [..., hidden_size], dtype same as input (optional pre-allocated
+                     output; None allocates a new tensor)
+
+    The trace records only the tensor arguments, so group_size and eps are absent.
+
+    Expected Input Dims from trace:
+        [input_shape, weight_shape, out_shape]
+        e.g. [(2048, 10240), (10240,), ()]  (out not passed)
+
+    Expected Input type from trace:
+        [dtype_input, dtype_weight, dtype_out]
+        e.g. ['c10::BFloat16', 'c10::BFloat16', '']
+
+    group_size is read from the kernel template instead:
+        grouped_gemma_rmsnorm_kernel<2560l, false, __hip_bfloat16> -> group_size = 2560
+
+    FLOPs: RMSNorm (inherited) with each group as the normalized row, plus one add
+        per element for (1 + weight).
+    Bytes: read input, write out, read the full [hidden_size] weight once.
+
+    get_param_details uses input at index [0]; num_channels is group_size and
+    hidden_size is the last dim of input.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        op_shape = tuple(event["args"]["Input Dims"][0])  # input: [..., hidden_size]
+        return {
+            "op_shape": op_shape,
+            "dtype_in_out": (event["args"]["Input type"][0], None),
+            "stride_input": tuple(event["args"]["Input Strides"][0]),
+            "stride_output": None,
+            "num_channels": GroupedGemmaRMSNorm._group_size(event),
+            "hidden_size": op_shape[-1],
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+        }
+
+    def flops(self):
+        # RMSNorm's per-group reduction, plus one extra add per element for (1 + w).
+        return super().flops() + self.num_elems
+
+    def bytes(self):
+        # The weight spans the full hidden size, not one group.
+        return (
+            self.num_elems * (self.bpe_in + self.bpe_out)
+            + self.param_details["hidden_size"] * self.bpe_in
+        )
+
+    @staticmethod
+    def _group_size(event):
+        for kernel in event["kernel_details"]:
+            group_size = grouped_rmsnorm_group_size(kernel["name"])
+            if group_size is not None:
+                return group_size
+        raise ValueError(f"No grouped RMSNorm kernel under {event['name']}")
+
+
+class fused_norm_residual_triton(RMSNorm):
+    """Perf model for ``launcher_shapes::FusedPostNormResidualPreNorm_forward_triton``
+    (Muse-Spark), the shape-profiler cpu_op that launches
+    ``_fused_norm_residual_triton_kernel``.
+
+    Fused post-norm + residual-add + pre-norm:
+        new_stream = stream + rmsnorm(branch) * w_post   (fp32, written back)
+        out        = rmsnorm(new_stream) * w_pre         (bf16)
+
+    Input Dims / type recorded on the cpu_op (the affine weights and the two
+    outputs are modelled from the op, not recorded):
+        0  stream  [M, N]  fp32
+        1  branch  [M, N]  bf16
+
+    FLOPs: residual-add (``num_elems``) + two RMSNorms (inherited, x2).
+    Bytes: 2 * num_elems * (bpe_residual + bpe_hidden) + N * bpe_hidden.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        op_shape = tuple(dims[0])  # [M, N]
+        return {
+            "op_shape": op_shape,
+            "dtype_in_out": (types[1], types[1]),  # bf16 activation I/O
+            "stride_input": tuple(event["args"]["Input Strides"][0]),
+            "stride_output": None,
+            "num_channels": op_shape[-1],  # N (normalized dim)
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+            "_bpe_tensors": (name2bpe(types[0]), name2bpe(types[1])),
+        }
+
+    def flops(self):
+        # Residual add (num_elems) + TWO RMSNorms. The kernel runs both the
+        # post-norm (on branch) and the pre-norm (on new_stream); the base
+        # RMSNorm.flops() is one norm, so count it twice. (Confirmed against the
+        # compiled kernel: it executes ~2 norms + add worth of fp32 FLOPs; the
+        # rocprofv3 TOTAL_32_OPS counter under-reports because it does not
+        # double-count packed fp32 (v_pk_*) instructions -- see the PR doc.)
+        return self.num_elems + 2 * super().flops()
+
+    def bytes(self):
+        bpe0, bpe1 = self.param_details["_bpe_tensors"]
+        # each [M, N] tensor read once + its same-dtype output written once
+        data = 2 * self.num_elems * (bpe0 + bpe1)
+        weight = self.num_channels * self.bpe_out  # bf16 affine weight
+        return data + weight

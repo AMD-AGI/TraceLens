@@ -14,7 +14,7 @@ The TraceLens Agentic Profiling module drives LLM inference benchmarking and PyT
 
 ### 1. Install TraceLens
 
-Installing TraceLens makes the skill discoverable to the agentic runner.
+The skill ships inside the TraceLens package.
 
 **Local (no container):**
 
@@ -154,6 +154,10 @@ For ATOM, the equivalent knobs are the `ATOM_ENABLE_DETAILED_ANNOTATION` environ
 |-------------|--------------|
 | **Cluster + container** (default) | Commands wrapped with `ssh <node>`; Magpie launches a `--rm` container and bind-mounts the workspace at `/workspace` |
 | **Local** (`--run-mode local`) | Commands run directly; profiler-config paths use the host trace directory |
+
+## Trace Quality Check
+
+`python -m TraceLens.Agent.Analysis.triage.runner --bench-dir <benchmark-dir> [--out-dir <dir>]` checks a Magpie run before analysis. It verifies that the traces exist and include GPU kernels, CPU call stacks, inference annotations, the expected step count (AgentX: `num_steps`) and, when there are captures, graph launches. It checks the trace split through `split_manifest.json`, and reports the `benchmark_report.json` result, including the root-cause line when the benchmark failed. See the [triage README](../Analysis/triage/README.md).
 
 ## Trace Splitting and Handoff to Analysis
 

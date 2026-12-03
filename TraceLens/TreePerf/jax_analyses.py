@@ -12,7 +12,12 @@ from itertools import chain
 import pandas as pd
 
 from ..PerfModel import perf_model
-from ..PerfModel.utils import add_simulation_time_columns, build_perf_metrics_dict
+from ..PerfModel.op_projections import (
+    add_op_projection_outputs,
+    default_op_projections,
+    op_work,
+)
+from ..PerfModel.utils import build_perf_metrics_dict
 from ..util import DataLoader, JaxProfileProcessor, TraceEventUtils
 from .gpu_event_analyser import GPUEventAnalyser, JaxGPUEventAnalyser
 
@@ -69,21 +74,21 @@ class JaxAnalyses:
             # (e.g. create_gpu_summary) can index into it unconditionally
             # even when the fallback below catches every event.
             cur_categorized_list.setdefault(
-                TraceEventUtils.JaxOpKeys.UncategorizedEventKey, [0, 0]
+                TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey, [0, 0]
             )
 
             name = compute_event[TraceEventUtils.TraceKeys.Name]
             duration = compute_event[TraceEventUtils.TraceKeys.Duration]
 
             def _match_category(candidate):
-                """Return the first JaxOpKeys category whose substring
+                """Return the first KernelCategoryKeys category whose substring
                 filters match ``candidate``, or ``None``."""
                 if not isinstance(candidate, str) or not candidate:
                     return None
                 for (
                     category,
                     filters,
-                ) in TraceEventUtils.JaxOpKeys.ClassCategories.items():
+                ) in TraceEventUtils.KernelCategoryKeys.ClassCategories.items():
                     if any(f in candidate for f in filters):
                         return category
                 return None
@@ -106,7 +111,7 @@ class JaxAnalyses:
                     name = name.rstrip(string.digits)
                 add_event(
                     cur_categorized_list,
-                    TraceEventUtils.JaxOpKeys.UncategorizedEventKey,
+                    TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey,
                     duration,
                 )
                 add_event(cur_uncategorized_list, name, duration)
@@ -189,7 +194,9 @@ class JaxAnalyses:
         )
         uncategorized_df = JaxAnalyses.create_breakdown_df(
             uncategorized_times,
-            categorized_times[TraceEventUtils.JaxOpKeys.UncategorizedEventKey][1],
+            categorized_times[TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey][
+                1
+            ],
             num_gpus,
         )
         return (
@@ -200,10 +207,9 @@ class JaxAnalyses:
 
     @staticmethod
     def summarize_gpu_events(filename, save_preprocessed=False):
-        data = DataLoader.load_data(
-            filename_path=filename, save_preprocessed=save_preprocessed
+        events, _ = DataLoader.load_trace_events(
+            filename, save_preprocessed=save_preprocessed, framework="jax"
         )
-        events = data["traceEvents"]
         my_gpu_event_analyser = JaxGPUEventAnalyser(events)
         return JaxAnalyses.create_gpu_summary(my_gpu_event_analyser)
 
@@ -386,8 +392,7 @@ class JaxAnalyses:
     @staticmethod
     def summarize_gpu_communication_events(profile_filename, xla_filename):
         # summarizes communication events from a single step
-        data = DataLoader.load_data(profile_filename)
-        events = data["traceEvents"]
+        events, _ = DataLoader.load_trace_events(profile_filename, framework="jax")
         my_gpu_event_analyser = JaxGPUEventAnalyser(events)
         comm_xla_events = JaxAnalyses.process_communication_events_from_xla_dump(
             xla_filename
@@ -418,11 +423,11 @@ class JaxAnalyses:
         pb_file_name,
         module_name: str = "jit_train_step",
         arch: dict = None,
-        enable_origami: bool = False,
+        enable_origami_gemm: bool = False,
     ):
-        all_profile_events = DataLoader.load_data(filename_path=pb_file_name)[
-            "traceEvents"
-        ]
+        all_profile_events, _ = DataLoader.load_trace_events(
+            pb_file_name, framework="jax"
+        )
         metadata = TraceEventUtils.get_metadata(all_profile_events)
         events = TraceEventUtils.split_events_by_pid_tid(
             TraceEventUtils.non_metadata_events(all_profile_events)
@@ -474,7 +479,7 @@ class JaxAnalyses:
                 ],
                 False,
                 arch,
-                enable_origami=enable_origami,
+                enable_origami_gemm=enable_origami_gemm,
             )
             for event in gpu_0_gemms
         ]
@@ -534,13 +539,17 @@ class JaxAnalyses:
     @staticmethod
     def get_perf_model(event: dict):
         name = event[TraceEventUtils.TraceKeys.Name]
-        if any(f in name for f in TraceEventUtils.JaxOpKeys.GemmKeys):
+        if any(f in name for f in TraceEventUtils.KernelCategoryKeys.GemmKeys):
             return JaxAnalyses.JaxGemm
         return None
 
     @staticmethod
     def gemm_perf_metrics(
-        event, op_params, bwd: bool = False, arch=None, enable_origami: bool = False
+        event,
+        op_params,
+        bwd: bool = False,
+        arch=None,
+        enable_origami_gemm: bool = False,
     ):
         perf_model_class = JaxAnalyses.get_perf_model(event)
         # the class structure of the perf_model class doesn't make it easy to add additional parameters to the event,
@@ -549,26 +558,16 @@ class JaxAnalyses:
         event_copy[TraceEventUtils.JaxKernelEventArgs.hlo_op] = op_params
         # the perf model needs a kernel names field
         event_copy["kernel_names"] = [event[TraceEventUtils.TraceKeys.Name]]
-        perf_model = perf_model_class(
-            event_copy, arch=arch, enable_origami=enable_origami
-        )
+        perf_model = perf_model_class(event_copy, arch=arch)
 
-        gflops = (perf_model.flops() if not bwd else perf_model.flops_bwd()) / 1e9
+        work = op_work(perf_model, bwd)
         time = event[TraceEventUtils.TraceKeys.Duration]
 
-        bytes_moved = perf_model.bytes() if not bwd else perf_model.bytes_bwd()
-
-        # Return metrics
-        dict_metrics = build_perf_metrics_dict(gflops, bytes_moved, time)
-
-        if hasattr(perf_model, "get_simulation_time"):
-            add_simulation_time_columns(
-                dict_metrics,
-                perf_model.get_simulation_time(),
-                gflops,
-                bytes_moved,
-                time,
-            )
+        dict_metrics = build_perf_metrics_dict(work.gflops, work.bytes_moved, time)
+        dict_metrics["Compute Spec"] = work.compute_spec or ""
+        add_op_projection_outputs(
+            dict_metrics, default_op_projections(enable_origami_gemm), work, arch, time
+        )
 
         for key, value in perf_model.param_details.items():
             dict_metrics[f"param: {key}"] = value

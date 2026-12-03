@@ -11,27 +11,30 @@ Performance models for pseudo-op extensions.
 from math import prod
 
 from TraceLens.PerfModel.perf_model import BinaryElementwise
-from TraceLens.PerfModel.utils import name2bpe, torch_dtype_map
+from TraceLens.PerfModel.utils import (
+    dense_counted_tensor,
+    name2bpe,
+    torch_dtype_map,
+)
+from TraceLens.TraceUtils.utils.annotation_utils import (
+    add_logical_batch_size,
+)
 
-DTYPE_TO_BYTES = {
-    "Float8_e4m3fn": 1,
-    "Float8_e4m3fnuz": 1,
-    "Float8_e5m2": 1,
-    "Float8_e5m2fnuz": 1,
-    "FP8": 1,
-    "FP4": 0.5,
-    "BFloat16": 2,
-    "Float16": 2,
-    "Half": 2,
-    "Float32": 4,
-    "Float": 4,
-    "c10::BFloat16": 2,
-    "c10::Float8_e4m3fn": 1,
-    "c10::Float8_e4m3fnuz": 1,
-    "c10::Float4_e2m1fn_x2": 0.5,
-    "c10::Half": 2,
-    "c10::Float": 4,
-}
+
+def _weight_bpe_on_unpacked_k(dtype):
+    """Bytes per logical weight element when K has been unpacked.
+
+    ``name2bpe`` counts one traced ``Float4_e2m1fn_x2`` element: one byte,
+    two values. These models multiply by the unpacked K, so the logical
+    width is half of that.
+    """
+    bpe = name2bpe(dtype)
+    if bpe is None:
+        return None
+    key = str(dtype).strip().lower().split("::")[-1]
+    if key == "float4_e2m1fn_x2":
+        return bpe / 2
+    return bpe
 
 
 def _wider_compute_precision(input_dtype, weight_dtype):
@@ -43,8 +46,8 @@ def _wider_compute_precision(input_dtype, weight_dtype):
     dtype's matrix peak, not the weight dtype's. Falls back to the weight
     dtype when the wider spelling has no simulation equivalent.
     """
-    known = [d for d in (input_dtype, weight_dtype) if d in DTYPE_TO_BYTES]
-    wider = torch_dtype_map(max(known, key=DTYPE_TO_BYTES.get)) if known else None
+    known = [d for d in (input_dtype, weight_dtype) if name2bpe(d) is not None]
+    wider = torch_dtype_map(max(known, key=name2bpe)) if known else None
     return wider or torch_dtype_map(weight_dtype)
 
 
@@ -64,10 +67,9 @@ class FusedMoE:
     category = "MoE_fused"
     bwd_category = None
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
 
     @staticmethod
     def flops_func(num_tokens, hidden_dim, inter_dim, topk, gated):
@@ -169,8 +171,8 @@ class moe_aiter_fused_1stage(FusedMoE):
     TO DO: Expand support for other AITER MoE kernels.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
-        super().__init__(event, arch, python_path)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -238,13 +240,13 @@ class moe_aiter_fused_1stage(FusedMoE):
     def bytes(self):
         """Calculate bytes moved using the static bytes_func."""
 
-        input_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["input_dtype"], 2
-        )  # Default to 2
-        weight_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["weight_dtype"], 1
-        )  # Default to 1 (FP8)
-        output_bpe = input_bpe  # Output typically same as input
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        output_bpe = input_bpe
 
         return self.bytes_func(
             self.param_details["num_tokens"],
@@ -283,8 +285,8 @@ class moe_aiter_fused_blockscale(FusedMoE):
     Used by SGLang and other frameworks that call AITER's fused MoE directly (without a vLLM wrapper).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
-        super().__init__(event, arch, python_path)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -363,9 +365,15 @@ class moe_aiter_fused_blockscale(FusedMoE):
         )
 
     def bytes(self):
-        input_bpe = DTYPE_TO_BYTES.get(self.param_details["input_dtype"], 1)
-        weight_bpe = DTYPE_TO_BYTES.get(self.param_details["weight_dtype"], 1)
-        output_bpe = DTYPE_TO_BYTES.get(self.param_details["output_dtype"], 2)
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 1
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        output_bpe = name2bpe(self.param_details["output_dtype"])
+        if output_bpe is None:
+            output_bpe = 2
 
         return self.bytes_func(
             self.param_details["num_tokens"],
@@ -485,6 +493,86 @@ class UnfusedMoE_Up:
         return total_bytes
 
 
+class MoEStage1(UnfusedMoE_Up):
+    """
+    Base perf model for a MoE stage-1 kernel: one grouped GEMM computing the
+    gate(+up) projection over the top-k routed experts, with the activation
+    (e.g. SwiGLU) fused into its epilogue.
+
+    FLOPs and bytes come from ``UnfusedMoE_Up.flops_func`` / ``bytes_func``.
+    Subclasses only parse their event's arg layout in ``get_param_details``,
+    returning:
+
+        num_tokens, hidden_dim, inter_dim, num_experts, topk, gated
+        input_bpe, weight_bpe, output_bpe  bytes per element of each operand
+        compute_dtype                      dtype of the roofline peak (or None)
+        scale_block, scale_bpe             optional MX block scales: one scale
+                                           per ``scale_block`` values of the
+                                           activations and active weights
+
+    or ``{"_no_perf": True}`` when the event has no usable shapes.
+    """
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        raise NotImplementedError("MoEStage1 subclasses parse their own arg layout.")
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        return self.flops_func(
+            p["num_tokens"], p["hidden_dim"], p["inter_dim"], p["topk"], p["gated"]
+        )
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        total = self.bytes_func(
+            p["num_tokens"],
+            p["hidden_dim"],
+            p["inter_dim"],
+            p["num_experts"],
+            p["topk"],
+            p["gated"],
+            p["input_bpe"],
+            p["weight_bpe"],
+            p["output_bpe"],
+        )
+        if total is None or not p.get("scale_block"):
+            return total
+        # MX block scales on the activations and the active experts' weights.
+        M, K, N = p["num_tokens"], p["hidden_dim"], p["inter_dim"]
+        E, topk = p["num_experts"], p["topk"]
+        e_active = E * (1 - ((E - topk) / E) ** M)
+        gating_factor = 2 if p["gated"] else 1
+        scale_elems = (M * K + e_active * gating_factor * K * N) / p["scale_block"]
+        return total + scale_elems * p.get("scale_bpe", 1)
+
+    def get_compute_precision(self):
+        dtype = self.param_details.get("compute_dtype")
+        return torch_dtype_map(dtype) if dtype else None
+
+    def get_maf_type(self):
+        return "matrix"
+
+    def flops_bwd(self):
+        raise NotImplementedError(
+            f"Backward pass for {type(self).__name__} is not defined."
+        )
+
+    def bytes_bwd(self):
+        raise NotImplementedError(
+            f"Backward pass for {type(self).__name__} is not defined."
+        )
+
+
 class UnfusedMoE_Down:
     """
     Base class for Unfused MoE down projection operations.
@@ -582,7 +670,7 @@ class moe_triton_unfused_up(UnfusedMoE_Up):
     LIMITATION: Perf. model assumes that the inter_dim is equal to the hidden_dim. (Not available in Trace)
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.param_details = self.get_param_details(event)
 
@@ -674,13 +762,12 @@ class moe_triton_unfused_up(UnfusedMoE_Up):
         input_dtype = self.param_details["input_dtype"]
         weight_dtype = self.param_details["weight_dtype"]
 
-        if input_dtype not in DTYPE_TO_BYTES:
+        input_bpe = name2bpe(input_dtype)
+        weight_bpe = _weight_bpe_on_unpacked_k(weight_dtype)
+        if input_bpe is None:
             raise ValueError(f"Unknown input dtype '{input_dtype}'")
-        if weight_dtype not in DTYPE_TO_BYTES:
+        if weight_bpe is None:
             raise ValueError(f"Unknown weight dtype '{weight_dtype}'")
-
-        input_bpe = DTYPE_TO_BYTES[input_dtype]
-        weight_bpe = DTYPE_TO_BYTES[weight_dtype]
         output_bpe = input_bpe  # Output same dtype as input
 
         return self.bytes_func(
@@ -725,7 +812,7 @@ class moe_triton_unfused_down(UnfusedMoE_Down):
     LIMITATION: Perf. model assumes that the inter_dim is equal to the hidden_dim. (Not available in Trace)
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.param_details = self.get_param_details(event)
 
@@ -808,13 +895,12 @@ class moe_triton_unfused_down(UnfusedMoE_Down):
         input_dtype = self.param_details["input_dtype"]
         weight_dtype = self.param_details["weight_dtype"]
 
-        if input_dtype not in DTYPE_TO_BYTES:
+        input_bpe = name2bpe(input_dtype)
+        weight_bpe = _weight_bpe_on_unpacked_k(weight_dtype)
+        if input_bpe is None:
             raise ValueError(f"Unknown input dtype '{input_dtype}'")
-        if weight_dtype not in DTYPE_TO_BYTES:
+        if weight_bpe is None:
             raise ValueError(f"Unknown weight dtype '{weight_dtype}'")
-
-        input_bpe = DTYPE_TO_BYTES[input_dtype]
-        weight_bpe = DTYPE_TO_BYTES[weight_dtype]
         output_bpe = input_bpe  # Output same dtype as input
 
         return self.bytes_func(
@@ -854,10 +940,9 @@ class moe_aiter_unfused_up(UnfusedMoE_Up):
     Handles aiter::moe_cktile2stages_gemm1_ck launches (CK-tile 2-stage GEMM1).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -916,15 +1001,15 @@ class moe_aiter_unfused_up(UnfusedMoE_Up):
     def bytes(self):
         """Calculate bytes moved using the static bytes_func."""
 
-        input_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["input_dtype"], 2
-        )  # Default to 2
-        weight_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["weight_dtype"], 1
-        )  # Default to 1 (FP8)
-        output_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["output_dtype"], 2
-        )  # Output typically same as input
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        output_bpe = name2bpe(self.param_details["output_dtype"])
+        if output_bpe is None:
+            output_bpe = 2
 
         return self.bytes_func(
             self.param_details["num_tokens"],
@@ -962,10 +1047,9 @@ class moe_aiter_unfused_down(UnfusedMoE_Down):
     Handles aiter::moe_cktile2stages_gemm2_ck launches (CK-tile 2-stage GEMM2).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1021,15 +1105,15 @@ class moe_aiter_unfused_down(UnfusedMoE_Down):
     def bytes(self):
         """Calculate bytes moved using the static bytes_func."""
 
-        input_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["input_dtype"], 2
-        )  # Default to 2
-        weight_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["weight_dtype"], 1
-        )  # Default to 1 (FP8)
-        output_bpe = DTYPE_TO_BYTES.get(
-            self.param_details["output_dtype"], 2
-        )  # Output typically same as input
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        output_bpe = name2bpe(self.param_details["output_dtype"])
+        if output_bpe is None:
+            output_bpe = 2
 
         return self.bytes_func(
             self.param_details["num_tokens"],
@@ -1069,10 +1153,9 @@ class moe_aiter_ck_stage1(UnfusedMoE_Up):
     allowing direct extraction of hidden_dim and inter_dim from weight shapes.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1134,8 +1217,12 @@ class moe_aiter_ck_stage1(UnfusedMoE_Up):
         )
 
     def bytes(self):
-        input_bpe = DTYPE_TO_BYTES.get(self.param_details["input_dtype"], 2)
-        weight_bpe = DTYPE_TO_BYTES.get(self.param_details["weight_dtype"], 1)
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
         output_bpe = input_bpe
 
         return self.bytes_func(
@@ -1164,6 +1251,187 @@ class moe_aiter_ck_stage1(UnfusedMoE_Up):
         return "matrix"
 
 
+class moe_opus_stage1_a8w4(UnfusedMoE_Up):
+    """HBM bytes of the routed FP8 tokens, the active FP4 experts, and their scales; the padded sort buffers are not read."""
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.python_path = python_path
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        offset = 0
+        if (
+            dims
+            and dims[0]
+            and len(dims[0]) == 1
+            and len(dims) > 1
+            and dims[1]
+            and len(dims[1]) == 2
+        ):
+            offset = 1
+        try:
+            activation = dims[offset]
+            weight = dims[offset + 1]
+            out = dims[offset + 8]
+            num_tokens, hidden_packed = activation
+            num_experts, n_packed, k_packed = weight
+            if n_packed % 2 or "float4" not in str(types[offset + 1]).lower():
+                raise ValueError
+            inter_dim = n_packed // 2
+            hidden_dim = k_packed * 2
+            topk = out[1]
+        except (IndexError, TypeError, ValueError):
+            return {"_no_perf": True}
+        return add_logical_batch_size(
+            {
+                "num_tokens": num_tokens,
+                "hidden_dim": hidden_dim,
+                "inter_dim": inter_dim,
+                "num_experts": num_experts,
+                "topk": topk,
+                "gated": True,
+                "input_dtype": types[offset] if len(types) > offset else "",
+                "weight_dtype": types[offset + 1],
+                "output_dtype": types[offset + 8] if len(types) > offset + 8 else "",
+                "a_scale_shape": tuple(dims[offset + 2]) if dims[offset + 2] else (),
+                "w_scale_shape": tuple(dims[offset + 3]) if dims[offset + 3] else (),
+                "out_scale_shape": (
+                    tuple(dims[offset + 9])
+                    if len(dims) > offset + 9 and dims[offset + 9]
+                    else ()
+                ),
+                "scale_dtype": types[offset + 2] if len(types) > offset + 2 else "",
+            },
+            event,
+        )
+
+    def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return self.flops_func(
+            self.param_details["num_tokens"],
+            self.param_details["hidden_dim"],
+            self.param_details["inter_dim"],
+            self.param_details["topk"],
+            True,
+        )
+
+    def bytes(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        output_bpe = name2bpe(self.param_details["output_dtype"])
+        scale_bpe = name2bpe(self.param_details["scale_dtype"])
+        if None in {input_bpe, weight_bpe, output_bpe, scale_bpe}:
+            return None
+        total = self.bytes_func(
+            self.param_details["num_tokens"],
+            self.param_details["hidden_dim"],
+            self.param_details["inter_dim"],
+            self.param_details["num_experts"],
+            self.param_details["topk"],
+            True,
+            input_bpe,
+            weight_bpe,
+            output_bpe,
+        )
+        if total is None:
+            return None
+        M = self.param_details["num_tokens"]
+        topk = self.param_details["topk"]
+        E = self.param_details["num_experts"]
+        a_scale = self.param_details["a_scale_shape"]
+        w_scale = self.param_details["w_scale_shape"]
+        out_scale = self.param_details["out_scale_shape"]
+        if a_scale:
+            total += M * a_scale[-1] * scale_bpe
+        if w_scale and E:
+            active = E * (1 - ((E - topk) / E) ** M)
+            total += active * (prod(w_scale) / E) * scale_bpe
+        if out_scale:
+            total += M * topk * out_scale[-1] * scale_bpe
+        return total
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return torch_dtype_map("mxfp4")
+
+    def get_maf_type(self):
+        return "matrix"
+
+
+class mfma_moe1_silu_mul(MoEStage1):
+    """Perf model for ``pseudo_op::mfma_moe1_silu_mul`` (Muse-Spark).
+
+    MXFP4 MoE stage-1: the grouped gate+up projection fused with SwiGLU
+    (``silu_mul``) over the top-k routed experts -- one
+    ``mfma_moe1_silu_mul_afp4_wfp4_fp4_*`` kernel launched via ``run_a4w4 ->
+    flydsl_moe_stage1``. fp4 activations x fp4 weights with e8m0 MX scales.
+
+    ``launcher_shapes::run_a4w4`` (the shape-profiler cpu_op) launches the whole
+    MXFP4 MoE -- quant, sort, this stage-1 kernel, stage-2 and finalize -- so the
+    stage-1 kernel is isolated under the pseudo op (see
+    TraceLens/Trace2Tree/extensions/moe_flydsl_pseudo_ops.py), the same level as
+    ``pseudo_op::moe_flydsl_stage1``. The pseudo op inherits run_a4w4's
+    Input Dims / type:
+        0  x / hidden  [num_tokens, hidden]   bf16
+        1  scores      [num_tokens, top_k]    float
+        2  ids         [num_tokens, top_k]    int
+        3  norm_weight [hidden]               bf16
+    num_tokens / hidden / top_k are read from these; the intermediate size and
+    expert count stay Muse-Spark constants (N = 4096, 32 local experts on an
+    EP=8 rank).
+
+    FLOPs (:class:`MoEStage1`, gated gate+up):
+        2 * (num_tokens * top_k) * hidden * (2 * inter)
+    Bytes (:class:`MoEStage1`): fp4 activations + active experts' fp4 weights,
+    bf16 output, plus the e8m0 MX scales (1 per 32 fp4 values).
+    """
+
+    NUM_EXPERTS = 32  # TEMPORARY HARDCODE: local expert shard on this EP=8 rank (global 256 / 8); weights are hidden in the experts object so not derivable from args  # fmt: skip
+    INTER_DIM = 4096  # TEMPORARY HARDCODE: moe_intermediate_size
+    MX_BLOCK = 32  # TEMPORARY HARDCODE: MXFP4 block (1 e8m0 / 32 fp4)
+    INPUT_BPE = 0.5  # TEMPORARY HARDCODE: fp4 activation dtype
+    WEIGHT_BPE = 0.5  # TEMPORARY HARDCODE: fp4 weight dtype
+    OUTPUT_BPE = 2  # TEMPORARY HARDCODE: bf16 output dtype
+    SCALE_BPE = 1  # TEMPORARY HARDCODE: e8m0 scale dtype
+
+    @classmethod
+    def get_param_details(cls, event):
+        # run_a4w4 tensor args: x (num_tokens, hidden), scores/ids
+        # (num_tokens, top_k), norm_weight (hidden).
+        dims = (event.get("args") or {}).get("Input Dims")
+        try:
+            num_tokens, hidden = dims[0][0], dims[0][1]
+            topk = dims[1][1]
+        except (IndexError, TypeError):
+            return {"_no_perf": True}
+        if num_tokens <= 0 or hidden <= 0 or topk <= 0:
+            return {"_no_perf": True}
+        return {
+            "num_tokens": num_tokens * topk,  # routed token-expert rows
+            "hidden_dim": hidden,
+            "inter_dim": cls.INTER_DIM,
+            "num_experts": cls.NUM_EXPERTS,
+            "topk": 1,
+            "gated": True,
+            "input_bpe": cls.INPUT_BPE,
+            "weight_bpe": cls.WEIGHT_BPE,
+            "output_bpe": cls.OUTPUT_BPE,
+            "compute_dtype": "mxfp4",
+            "scale_block": cls.MX_BLOCK,
+            "scale_bpe": cls.SCALE_BPE,
+        }
+
+
 class moe_aiter_ck_stage2(UnfusedMoE_Down):
     """
     Performance model for AITER CK-based unfused MoE stage2 (down projection).
@@ -1173,10 +1441,9 @@ class moe_aiter_ck_stage2(UnfusedMoE_Down):
     at different arg positions: inter_states[0], w1[1], w2[2], ..., out[6].
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1230,8 +1497,12 @@ class moe_aiter_ck_stage2(UnfusedMoE_Down):
         )
 
     def bytes(self):
-        input_bpe = DTYPE_TO_BYTES.get(self.param_details["input_dtype"], 2)
-        weight_bpe = DTYPE_TO_BYTES.get(self.param_details["weight_dtype"], 1)
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
         output_bpe = input_bpe
 
         return self.bytes_func(
@@ -1313,67 +1584,34 @@ def _flydsl_extract_param_details(event):
     }
 
 
-class moe_flydsl_stage1(UnfusedMoE_Up):
+class moe_flydsl_stage1(MoEStage1):
     """
     Performance model for pseudo_op::moe_flydsl_stage1 (up/gate projection).
 
     Injected below the flydsl stage1 wrapper under each aiter::fused_moe_ event
     (see TraceLens/Trace2Tree/extensions/moe_flydsl_pseudo_ops.py). Shapes are
-    inherited from the parent aiter::fused_moe_ op.
+    inherited from the parent aiter::fused_moe_ op; the FLOPs / bytes are the
+    shared :class:`MoEStage1` ones.
     """
-
-    def __init__(self, event, arch=None, python_path=None):
-        self.event = event
-        self.arch = arch
-        self.python_path = python_path
-        self.param_details = self.get_param_details(event)
 
     @staticmethod
     def get_param_details(event):
-        return _flydsl_extract_param_details(event)
-
-    def flops(self):
-        return self.flops_func(
-            self.param_details["num_tokens"],
-            self.param_details["hidden_dim"],
-            self.param_details["inter_dim"],
-            self.param_details["topk"],
-            self.param_details["gated"],
-        )
-
-    def bytes(self):
-        input_bpe = DTYPE_TO_BYTES.get(self.param_details["input_dtype"], 2)
-        weight_bpe = DTYPE_TO_BYTES.get(self.param_details["weight_dtype"], 1)
-        output_bpe = input_bpe
-
-        return self.bytes_func(
-            self.param_details["num_tokens"],
-            self.param_details["hidden_dim"],
-            self.param_details["inter_dim"],
-            self.param_details["num_experts"],
-            self.param_details["topk"],
-            self.param_details["gated"],
-            input_bpe,
-            weight_bpe,
-            output_bpe,
-        )
-
-    def flops_bwd(self):
-        raise NotImplementedError("Backward pass for flydsl MoE is not defined.")
-
-    def bytes_bwd(self):
-        raise NotImplementedError("Backward pass for flydsl MoE is not defined.")
-
-    def get_compute_precision(self):
-        # flydsl A4W4 MoE GEMMs (moe_gemm1_0/moe_gemm2_0)
-        # consume FP4 activations + FP4 weights via native MXFP4 MFMA scaled
-        # instructions; the BF16 hidden_states are quantized to FP4 before the
-        # matmul. Roof against the FP4 matrix peak.
-        dtype = self.param_details.get("weight_dtype")
-        return torch_dtype_map(dtype) if dtype else None
-
-    def get_maf_type(self):
-        return "matrix"
+        p = _flydsl_extract_param_details(event)
+        input_bpe = name2bpe(p["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(p["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        p["input_bpe"] = input_bpe
+        p["weight_bpe"] = weight_bpe
+        p["output_bpe"] = input_bpe
+        # flydsl A4W4 MoE GEMMs (moe_gemm1_0/moe_gemm2_0) consume FP4
+        # activations + FP4 weights via native MXFP4 MFMA scaled instructions;
+        # the BF16 hidden_states are quantized to FP4 before the matmul. Roof
+        # against the weight dtype's matrix peak.
+        p["compute_dtype"] = p["weight_dtype"]
+        return p
 
 
 class moe_flydsl_stage2(UnfusedMoE_Down):
@@ -1385,10 +1623,9 @@ class moe_flydsl_stage2(UnfusedMoE_Down):
     inherited from the parent aiter::fused_moe_ op.
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1404,8 +1641,12 @@ class moe_flydsl_stage2(UnfusedMoE_Down):
         )
 
     def bytes(self):
-        input_bpe = DTYPE_TO_BYTES.get(self.param_details["input_dtype"], 2)
-        weight_bpe = DTYPE_TO_BYTES.get(self.param_details["weight_dtype"], 1)
+        input_bpe = name2bpe(self.param_details["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        weight_bpe = _weight_bpe_on_unpacked_k(self.param_details["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
         output_bpe = input_bpe
 
         return self.bytes_func(
@@ -1472,10 +1713,9 @@ class moe_triton_invoke_grouped_gemm:
     category = "MoE_unfused"
     bwd_category = None
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1528,9 +1768,16 @@ class moe_triton_invoke_grouped_gemm:
 
     def bytes(self):
         p = self.param_details
-        input_bpe = DTYPE_TO_BYTES.get(p["input_dtype"], 2)
-        weight_bpe = DTYPE_TO_BYTES.get(p["weight_dtype"], 1)
-        output_bpe = DTYPE_TO_BYTES.get(p["output_dtype"], 2)
+        input_bpe = name2bpe(p["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
+        # K is the traced weight dimension, already K_packed for Float4.
+        weight_bpe = name2bpe(p["weight_dtype"])
+        if weight_bpe is None:
+            weight_bpe = 1
+        output_bpe = name2bpe(p["output_dtype"])
+        if output_bpe is None:
+            output_bpe = 2
 
         if None in {input_bpe, weight_bpe, output_bpe}:
             return None
@@ -1591,7 +1838,7 @@ class moe_gptq_awq_up(UnfusedMoE_Up):
         MoE GEMM gated  - True for up projection (SwiGLU)
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.param_details = self.get_param_details(event)
 
@@ -1630,7 +1877,9 @@ class moe_gptq_awq_up(UnfusedMoE_Up):
 
     def bytes(self):
         p = self.param_details
-        input_bpe = DTYPE_TO_BYTES.get(p["input_dtype"], 2)
+        input_bpe = name2bpe(p["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
         return self.bytes_func(
             p["num_tokens"],
             p["hidden_dim"],
@@ -1679,7 +1928,7 @@ class moe_gptq_awq_down(UnfusedMoE_Down):
         MoE GEMM gated  - False for down projection
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.param_details = self.get_param_details(event)
 
@@ -1714,7 +1963,9 @@ class moe_gptq_awq_down(UnfusedMoE_Down):
 
     def bytes(self):
         p = self.param_details
-        input_bpe = DTYPE_TO_BYTES.get(p["input_dtype"], 2)
+        input_bpe = name2bpe(p["input_dtype"])
+        if input_bpe is None:
+            input_bpe = 2
         return self.bytes_func(
             p["num_tokens"],
             p["hidden_dim"],
@@ -1835,10 +2086,9 @@ class BiasedGroupedTopk:
     bwd_category = None
     sheet_category = "MoE_aux"
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1905,10 +2155,9 @@ class MoeSortScatterGather:
     bwd_category = None
     sheet_category = "MoE_aux"
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
 
     @staticmethod
@@ -1953,3 +2202,327 @@ class MoeSortScatterGather:
 
     def get_maf_type(self):
         return "vector"
+
+
+def _next_pow2(n):
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def _moe_sort_block_size(sorted_len, max_blocks, pairs, topk):
+    """Invert ``sorted_ids = pairs + num_experts * block_size - topk``."""
+    for block in (16, 32, 64, 128, 256):
+        if (sorted_len + block - 1) // block != max_blocks:
+            continue
+        expert_slots = sorted_len - pairs + topk
+        if expert_slots > 0 and expert_slots % block == 0:
+            return block, expert_slots // block
+    return None, None
+
+
+def _compact_sort_ops(p2):
+    """Integer ops in the compact P x P ranking tile."""
+    return 9 * p2 * p2 + 5 * p2
+
+
+def _distributed_sort_ops(pairs, p2, num_experts):
+    """Integer ops in the distributed sort used when P > 64."""
+    p_chunk = 64
+    e_ceil = -(-num_experts // p_chunk) * p_chunk
+    n_chunks = e_ceil // p_chunk
+
+    def chunk_ops():
+        return 2 * p2 * p_chunk + p_chunk
+
+    per_chunk_cta = chunk_ops() * (1 + n_chunks) + 2 * p_chunk * p_chunk
+    per_pair = 4 * p2 + n_chunks * chunk_ops()
+    return n_chunks * per_chunk_cta + pairs * per_pair
+
+
+class SglangMoeSortingSmall(MoeSortScatterGather):
+    """HBM bytes of the routed pairs and the compiled pad stores; the unused tail of sorted_ids is not written."""
+
+    @staticmethod
+    def get_param_details(event):
+        details = MoeSortScatterGather.get_param_details(event)
+        dims = event.get("args", {}).get("Input Dims") or []
+        if len(dims) >= 5 and dims[0] and dims[2] and dims[4]:
+            rows, topk = dims[0]
+            pairs = rows * topk
+            block, num_experts = _moe_sort_block_size(
+                dims[2][0], dims[4][0], pairs, topk
+            )
+            details.update(
+                {
+                    "rows": rows,
+                    "topk": topk,
+                    "pairs": pairs,
+                    "block_size": block,
+                    "num_experts": num_experts,
+                    "compact": bool(block and pairs <= 64 and pairs <= 2 * block),
+                }
+            )
+        return add_logical_batch_size(details, event)
+
+    def flops(self):
+        pairs = self.param_details.get("pairs")
+        block = self.param_details.get("block_size")
+        num_experts = self.param_details.get("num_experts")
+        if not pairs or not block or not num_experts:
+            return None
+        p2 = _next_pow2(pairs)
+        if self.param_details.get("compact"):
+            return _compact_sort_ops(p2)
+        return _distributed_sort_ops(pairs, p2, num_experts)
+
+    def bytes(self):
+        if not dense_counted_tensor(self.event, (0, 1)):
+            return None
+        pairs = self.param_details.get("pairs")
+        block = self.param_details.get("block_size")
+        if not pairs or not block:
+            return None
+        p2 = _next_pow2(pairs)
+        pad = _next_pow2(pairs * block)
+        # ids and weights, int32 and fp32.
+        pair_bytes = pairs * 4 + pairs * 4
+        pad_bytes = pad * 4 + pad * 4
+        expert_bytes = 2 * p2 * 4
+        num_valid_bytes = 8
+        dims = self.event.get("args", {}).get("Input Dims") or []
+        types = self.event.get("args", {}).get("Input type") or []
+        moe_bytes = 0
+        if len(dims) > 6 and dims[6] and prod(dims[6]) > 0:
+            bpe = name2bpe(types[6]) if len(types) > 6 else None
+            if bpe is None:
+                return None
+            moe_bytes = prod(dims[6]) * bpe
+        return pair_bytes + pad_bytes + expert_bytes + num_valid_bytes + moe_bytes
+
+    def get_compute_precision(self):
+        return None
+
+
+class moe_sorting_opus_fwd(MoeSortScatterGather):
+    """Linear integer work over routed pairs and block-padded slots; HBM is those slots, moe_buf, and workspace."""
+
+    @staticmethod
+    def get_param_details(event):
+        details = MoeSortScatterGather.get_param_details(event)
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        concrete = args.get("Concrete Inputs") or []
+        if not dims or not dims[0] or len(dims[0]) < 2:
+            return add_logical_batch_size(details, event)
+        try:
+            rows, topk = dims[0]
+        except (TypeError, ValueError):
+            return add_logical_batch_size(details, event)
+        if not rows or not topk:
+            return add_logical_batch_size(details, event)
+        pairs = rows * topk
+        block, num_experts = None, None
+        sorted_len = dims[2][0] if len(dims) > 2 and dims[2] else None
+        if sorted_len and len(dims) > 4 and dims[4]:
+            block, num_experts = _moe_sort_block_size(
+                sorted_len, dims[4][0], pairs, topk
+            )
+        if (not block or not num_experts) and len(concrete) > 8:
+            try:
+                num_experts = int(concrete[7])
+                block = int(concrete[8])
+            except (TypeError, ValueError):
+                block, num_experts = None, None
+        written = None
+        if block and sorted_len:
+            # Empty experts are not stored. pairs * block bounds the padded slots.
+            written = min(sorted_len, pairs * block)
+        details.update(
+            {
+                "rows": rows,
+                "topk": topk,
+                "pairs": pairs,
+                "block_size": block,
+                "num_experts": num_experts,
+                "written": written,
+            }
+        )
+        return add_logical_batch_size(details, event)
+
+    def flops(self):
+        pairs = self.param_details.get("pairs")
+        experts = self.param_details.get("num_experts")
+        written = self.param_details.get("written")
+        if not pairs or not experts or not written:
+            return None
+        dims = self.event.get("args", {}).get("Input Dims") or []
+        moe_elems = (
+            prod(dims[6]) if len(dims) > 6 and dims[6] and prod(dims[6]) > 0 else 0
+        )
+        return 2 * pairs + experts + 2 * written + moe_elems
+
+    def bytes(self):
+        if not dense_counted_tensor(self.event, (0, 1)):
+            return None
+        pairs = self.param_details.get("pairs")
+        written = self.param_details.get("written")
+        block = self.param_details.get("block_size")
+        if not pairs or not written or not block:
+            return None
+        dims = self.event.get("args", {}).get("Input Dims") or []
+        types = self.event.get("args", {}).get("Input type") or []
+        moe_bytes = _optional_tensor_bytes(dims, types, 6)
+        workspace_bytes = _optional_tensor_bytes(dims, types, 11)
+        if moe_bytes is None or workspace_bytes is None:
+            return None
+        return (
+            pairs * 8
+            + written * 8
+            + ((written + block - 1) // block) * 4
+            + 8
+            + moe_bytes
+            + workspace_bytes
+        )
+
+    def get_compute_precision(self):
+        return None
+
+
+def _optional_tensor_bytes(dims, types, index):
+    if len(dims) <= index or not dims[index] or prod(dims[index]) <= 0:
+        return 0
+    if index >= len(types):
+        return None
+    bpe = name2bpe(types[index])
+    if bpe is None:
+        return None
+    return prod(dims[index]) * bpe
+
+
+class compact_a4_experts:
+    """Perf model for ``launcher_shapes::compact_a4_experts`` (Muse-Spark MXFP4
+    MoE), the shape-profiler cpu_op. It covers the whole op, so the report emits
+    one row for all of its kernels. The launcher fires three kernels:
+    ``_route_quant_a4`` (quantize activations + route) and two ``_expert_a4``
+    GEMMs (gate+up with SwiGLU, then down). fp4 activations x fp4 expert weights
+    with e8m0 MX scales, bf16 output. Weight-/bandwidth-bound.
+
+    Launcher Input Dims / type:
+        0 act         [num_tokens, hidden]              bf16
+        1 ids         [num_tokens, top_k]               int
+        2 w1 (gate+up)[num_experts, 2*inter, hidden/2]  fp4 (uint8-packed)
+        3 w2 (down)   [num_experts, hidden, inter/2]    fp4
+        4 w1 scale    [num_experts, 2*inter, hidden/32] e8m0
+        5 w2 scale    [num_experts, hidden, inter/32]   e8m0
+        6 act_q       [num_tokens, hidden/2]            fp4
+        7 act scale   [num_tokens, hidden/32]           e8m0
+
+    num_rows = num_tokens * top_k.
+    FLOPs (the two expert GEMMs; ``_route_quant_a4`` is elementwise, negligible):
+        2 * num_rows * hidden * (2*inter + inter).
+    Bytes -- summed over the three kernels:
+        route_quant  read bf16 act, write fp4 act_q + e8m0 scale  (only when the
+                     activations are actually quantized -- else it just routes)
+        gate+up      read act_q+scale, read active w1+scale, write intermediate
+        down         read intermediate, read active w2+scale, write bf16 output
+    Per-expert weights are discounted to the active experts (E_active,
+    uniform-routing estimate), since only routed experts' weights are loaded.
+    """
+
+    category = "MoE_unfused"
+    bwd_category = None
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            dims = event["args"]["Input Dims"]
+            types = event["args"]["Input type"]
+            num_tokens, hidden = dims[0][0], dims[0][1]
+            top_k = dims[1][1]
+            num_experts = dims[2][0]
+            two_inter = dims[2][1]
+            return {
+                "num_tokens": num_tokens,
+                "hidden": hidden,
+                "top_k": top_k,
+                "num_experts": num_experts,
+                "two_inter": two_inter,
+                "inter": two_inter // 2,
+                "num_rows": num_tokens * top_k,
+                "dims": dims,
+                "types": types,
+            }
+        except (IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        rows, hidden, two_inter, inter = (
+            p["num_rows"],
+            p["hidden"],
+            p["two_inter"],
+            p["inter"],
+        )
+        return 2 * rows * hidden * (two_inter + inter)
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        dims, types = p["dims"], p["types"]
+        topk, M = p["top_k"], p["num_tokens"]
+        rows, inter, hidden = p["num_rows"], p["inter"], p["hidden"]
+        E = p["num_experts"] * 8  # TEMPORARY HARDCODE: this trace is typically run with EP=8. Scaling local shards -> global shards  # fmt: skip
+        # Only the routed experts' weights are read from HBM (uniform-routing
+        # estimate of the active fraction).
+        active = (1 - ((E - topk) / E) ** M) if E else 1.0
+
+        # Bytes of each recorded operand (layout: 0 act, 2 w1, 3 w2, 4 w1_scale,
+        # 5 w2_scale, 6 act_q, 7 act_scale).
+        bpe = [name2bpe(t) or 0 for t in types]
+        act = prod(dims[0]) * bpe[0]  # bf16 activations
+        act_q = prod(dims[6]) * bpe[6]  # quantized fp4 activations
+        act_scale = prod(dims[7]) * bpe[7]  # e8m0 activation scale
+        w1 = prod(dims[2]) * bpe[2]  # gate+up weight (fp4)
+        w1_scale = prod(dims[4]) * bpe[4]
+        w2 = prod(dims[3]) * bpe[3]  # down weight (fp4)
+        w2_scale = prod(dims[5]) * bpe[5]
+        out = rows * hidden * (bpe[0] or 2)  # bf16 output
+        # Intermediate (gate+up output re-quantized to fp4 + scale): scale the
+        # quantized activations from [num_tokens, hidden] to [num_rows, inter].
+        interm = (
+            (act_q + act_scale) * (rows / M) * (inter / hidden) if M and hidden else 0.0
+        )
+
+        total = 0.0
+        # route_quant: quantize activations (bf16 -> fp4 + scale), only when the
+        # input is higher precision than the quantized form (else it just routes).
+        if bpe[6] and bpe[0] > bpe[6]:
+            total += act + act_q + act_scale  # read bf16 act, write fp4 act_q + scale
+        # gate+up: read quantized act + active w1, write intermediate
+        total += act_q + act_scale + active * (w1 + w1_scale) + interm
+        # down: read intermediate + active w2, write bf16 output
+        total += interm + active * (w2 + w2_scale) + out
+        return total
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return torch_dtype_map("mxfp4")
+
+    def get_maf_type(self):
+        return "matrix"
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward not defined for compact_a4_experts.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward not defined for compact_a4_experts.")

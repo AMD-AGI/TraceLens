@@ -5,16 +5,20 @@
 ###############################################################################
 
 import ast
-import math
-import os
-import re
-import subprocess
-import sys
 import warnings
 from math import prod
 
 from .kernel_name_parser import gemm_name_parser
-from .utils import name2bpe, optional_float, parse_bool, torch_dtype_map
+from .op_flops import OP_FLOPS_PER_ELEM, op_flops_per_elem, pow_flops_per_elem
+from .utils import (
+    MXFP4_GROUP_SIZE,
+    name2bpe,
+    optional_float,
+    optional_tensor_passed,
+    parse_bool,
+    scalar_type_bpe,
+    torch_dtype_map,
+)
 
 
 # 1. GEMM
@@ -26,16 +30,12 @@ class GEMM:
 
     category = "GEMM"
     bwd_category = None
-    cache_gemm_results = {}  # This is used to cache gemm results
-    _origami_import_error_printed = False
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
+    def __init__(self, event, arch=None):
         self.event = event
         # parse kernel info (e.g. transpose) before kernel params since it can be needed
         self.parsed_kernel_info = None
         self.arch = arch
-        self.python_path = python_path
-        self.enable_origami = enable_origami
         kernel_names = []
         if "kernel_names" in event and len(event["kernel_names"]) > 0:
             kernel_names = event["kernel_names"]
@@ -60,21 +60,6 @@ class GEMM:
             self.param_details["K"],
         )
         self.bias = self.param_details["bias"]
-
-        if arch is not None:
-            dtype = self.param_details.get("simulation_dtype")
-            if dtype is None:
-                dtype = torch_dtype_map(self.param_details["dtype_A_B"][0])
-            self.simulation_time, self.simulation_cmd = GEMM.get_simulation_time_func(
-                arch,
-                self.M,
-                self.N,
-                self.K,
-                self.B,
-                dtype,
-                self.python_path,
-                enable_origami=enable_origami,
-            )
 
     @staticmethod
     def get_param_details(event):
@@ -154,188 +139,6 @@ class GEMM:
         )
         bytes_bias_grad = self.M * self.N if self.bias else 0
         return bytes_input_grad + bytes_weight_grad + bytes_bias_grad
-
-    @staticmethod
-    def get_simulation_time_func(
-        arch,
-        M,
-        N,
-        K,
-        B,
-        dtype,
-        python_path=None,
-        force_to_l1=False,
-        num_cus=None,
-        enable_origami=False,
-    ):
-        if "GEMM_SIMULATOR_PATH" in os.environ:
-            if not os.path.exists(os.environ.get("GEMM_SIMULATOR_PATH")):
-                raise ValueError(
-                    f"GEMM_SIMULATOR_PATH does not exist: {os.environ.get('GEMM_SIMULATOR_PATH')}"
-                )
-            missing_inputs = []
-            if M is None:
-                missing_inputs.append("M")
-            if N is None:
-                missing_inputs.append("N")
-            if K is None:
-                missing_inputs.append("K")
-            if B is None:
-                B = 1
-            if dtype is None:
-                missing_inputs.append("dtype")
-            if "name" not in arch:
-                missing_inputs.append("arch['name']")
-            assert (
-                not missing_inputs
-            ), f"Invalid inputs: {', '.join(missing_inputs)} are missing or None"
-            # assume that gemm simulator path is given in the environment variable GEMM_SIMULATOR_PATH
-            GEMM_SIMULATOR_PATH = os.environ.get("GEMM_SIMULATOR_PATH")
-            GEMM_SIMULATOR_PATH, gemm_executable = os.path.split(GEMM_SIMULATOR_PATH)
-
-            cmd = [
-                gemm_executable,
-                "-b",
-                str(B),
-                "-m",
-                str(M),
-                "-n",
-                str(N),
-                "-k",
-                str(K),
-                "--dtype",
-                dtype,
-                "-d",
-                "1",
-                "-a",
-                arch["name"],
-            ]
-
-            # Windows does need a python executable for running the gemm simulator
-            if not python_path and os.name == "nt":
-                raise AssertionError(
-                    "Python executable path need to be specified in Windows for running the GEMM simulator."
-                )
-            # Add the python executable path if it is given
-            if python_path:
-                cmd.insert(0, python_path)
-            else:
-                cmd.insert(0, "python")  # default to python3
-
-            if "freq_mhz" in arch:
-                cmd.append("--freq_mhz")
-                cmd.append(str(arch["freq_mhz"]))
-
-            if num_cus:
-                cmd.append("--cus")
-                cmd.append(str(num_cus))
-
-            if "mem_bw_gbps" in arch:
-                cmd.append("--hbm_bw")
-                # In case of flash attention when everything happens in cache, we change the
-                # memory bw to l1 bandwidth so as to simulate the same
-                mem_bw = arch["mem_bw_gbps"] if not force_to_l1 else arch["l1_bw_gbps"]
-                if num_cus and num_cus != arch["num_cus"]:
-                    mem_bw = round(mem_bw / arch["num_cus"] * num_cus)
-                cmd.append(str(mem_bw))
-
-            # Check if the result is already in the cache
-            cache_key = tuple(cmd)
-            if cache_key in GEMM.cache_gemm_results:
-                return GEMM.cache_gemm_results[cache_key], " ".join(cmd)
-
-            # Run the command
-            result = subprocess.run(
-                cmd, cwd=GEMM_SIMULATOR_PATH, capture_output=True, text=True
-            )
-            stdout = result.stdout
-            stderr = result.stderr
-            log = re.findall(r"Time=\d+\.\d+", stdout)
-            if len(log) > 0:
-                simulation_time = float(re.sub("Time=", "", str(log[0])))
-                # Cache the result
-                GEMM.cache_gemm_results[cache_key] = simulation_time
-                return simulation_time, " ".join(cmd)
-            else:
-                raise AssertionError("Failed to simulate ", cmd, stdout, stderr)
-        else:
-            if not enable_origami:
-                return None, None
-            # try to use Origami for estimating performance
-            try:
-                # assumes this PR has completed
-                # https://github.com/ROCm/rocm-libraries/pull/3903
-                import origami
-
-                from .origami_helper import OrigamiHelper
-
-                # origami simulation requires an architecture file including GPU name and clock speed
-                # clock can be from https://rocm.blogs.amd.com/software-tools-optimization/measuring-max-achievable-flops-part2/README.html
-                # for example: {"name": "MI300X", "freq_mhz": 1207}
-
-                dtype_map = {
-                    "fp32": origami.data_type_t.Float,
-                    "fp16": origami.data_type_t.Half,
-                    "bf16": origami.data_type_t.BFloat16,
-                    "fp64": origami.data_type_t.Double,
-                    "fp8": origami.data_type_t.Float8_fnuz,
-                }
-                origami_dtype = dtype_map.get(dtype)
-                if origami_dtype is None:
-                    warnings.warn(
-                        f"Unsupported dtype '{dtype}' for Origami simulation; skipping simulation.",
-                        RuntimeWarning,
-                    )
-                    return None, None
-                dtype = origami_dtype
-
-                hardware = OrigamiHelper.get_hardware(arch)
-                if num_cus is not None:
-                    hardware.N_CU = num_cus
-                if force_to_l1:
-                    # origami will have an FA model really soon
-                    # until it is available, just make the L1 and L2 really big
-                    hardware.lds_capacity = 1024 * 1024 * 1024 * 1024
-                    hardware.L2_capacity = 1024 * 1024 * 1024 * 1024
-
-                # todo - allow user to override num_cus and other properties
-                helper = OrigamiHelper(M, N, K, B, dtype, dtype, dtype, hardware)
-
-                simulation_time = helper.get_simulation_time()
-                return (
-                    simulation_time,
-                    f"Origami simulation for M:{M},N:{N},K:{K},B:{B},dtype:{dtype}, arch:{arch}",
-                )
-
-            except ImportError as e:
-                if not GEMM._origami_import_error_printed:
-                    print(
-                        "TraceLens: enable_origami is set but the 'origami' package "
-                        f"could not be imported: {e}. Install rocm-origami (or ensure "
-                        "the Origami Python bindings are on PYTHONPATH), or disable "
-                        "Origami simulation.",
-                        file=sys.stderr,
-                    )
-                    GEMM._origami_import_error_printed = True
-                return None, None
-
-    def get_simulation_time(self):
-        simulation_time = None
-        if self.arch is not None:
-            dtype = self.param_details.get("simulation_dtype")
-            if dtype is None:
-                dtype = torch_dtype_map(self.param_details["dtype_A_B"][0])
-            simulation_time, self.simulation_cmd = GEMM.get_simulation_time_func(
-                self.arch,
-                self.M,
-                self.N,
-                self.K,
-                self.B,
-                dtype,
-                self.python_path,
-                enable_origami=self.enable_origami,
-            )
-        return simulation_time
 
 
 class aten_mm(GEMM):
@@ -488,12 +291,11 @@ class aten_scaled_mm(GEMM):
                 f"Data sizes of A and B are different: {dtype_A_B} for aten_scaled_mm. "
             )
         self.bpe = bpeA  # or bpeB, they are the same
-        # assumption:
-        # for fp8 the output dtype is fp16
-        # for fp16, bf16, fp32 the output dtype is the same as the input dtype
-        if self.bpe == 1:
+        # fp8 and a packed FP4 element are one byte, and both write an
+        # fp16/bf16 result. fp16, bf16, and fp32 keep the input width.
+        if self.bpe is not None and self.bpe <= 1:
             out_bpe = 2
-        elif self.bpe in [2, 4]:
+        elif self.bpe in (2, 4):
             out_bpe = self.bpe
         else:
             out_bpe = None
@@ -723,9 +525,6 @@ class tex_ts_te_gemm_ts(GEMM):
 
     """
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
-
     def get_param_details(self, event):
         input_dims = event["args"]["Input Dims"]
 
@@ -861,7 +660,7 @@ class CONV:
     category = "CONV_fwd"
     bwd_category = "CONV_bwd"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.param_details = self.get_param_details(event)
         self.x_shape, self.w_shape = (
@@ -1026,7 +825,8 @@ class CONV:
             out_shape, x_shape, w_shape, False, bytes_per_element
         )
         # for bias we read the output gradient and write the bias gradient
-        bytes_bias_grad = prod(out_shape) + out_shape[1] if bias else 0
+        elems_bias_grad = prod(out_shape) + out_shape[1] if bias else 0
+        bytes_bias_grad = elems_bias_grad * bytes_per_element
         return bytes_input_grad + bytes_weight_grad + bytes_bias_grad
 
     def bytes_bwd(self, bytes_per_element):
@@ -1173,8 +973,12 @@ class aten_conv_bwd(CONV):
         ndims = len(input_shape) - 2
         filter_shape = tuple(input_dims[2])
 
-        # Check if bias gradient is computed (from output_mask)
-        bias = len(input_dims) > 3 and input_dims[3] and len(input_dims[3]) > 0
+        # Check if bias gradient is computed (from output_mask).
+        # bias_sizes and output_mask are int/bool lists, so the profiler
+        # records them in Concrete Inputs and leaves Input Dims empty.
+        output_mask_arg = concrete_inputs[10] if len(concrete_inputs) > 10 else ""
+        output_mask = [x.strip() for x in output_mask_arg.strip("[]").split(",")]
+        bias = len(output_mask) == 3 and output_mask[2] == "True"
 
         stride_arg = concrete_inputs[4]
         stride = (
@@ -1270,9 +1074,9 @@ class ConvBias_(CONV):
     # Cache to store forward pass parameters for backward pass lookup
     fwd_pass_cache = {}
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         # Call parent init first
-        super().__init__(event, arch, python_path, **kwargs)
+        super().__init__(event, arch, **kwargs)
 
         # Cache forward pass parameters for backward pass using sequence number
         seq_num = event["args"].get("Sequence number")
@@ -1482,9 +1286,9 @@ class ConvBiasReLU_(CONV):
     # Cache to store forward pass parameters for backward pass lookup
     fwd_pass_cache = {}
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         # Call parent init first
-        super().__init__(event, arch, python_path, **kwargs)
+        super().__init__(event, arch, **kwargs)
 
         # Cache forward pass parameters for backward pass using sequence number
         seq_num = event["args"].get("Sequence number")
@@ -1689,11 +1493,7 @@ class Softmax:
 
     @staticmethod
     def flops_func(M, N, B=1):
-        # softmax is O(N) for each element, so total is O(N^2)
-        # 3 ops : Exponent, Division and Addition
-        # Let's assume for now exponent and division are implement by LUT and hence
-        # take 1 cycle
-        return B * M * (3 * N)
+        return B * M * N * OP_FLOPS_PER_ELEM["softmax"]
 
     @staticmethod
     def bytes_func(M, N, bytes_per_element, B=1):
@@ -1754,20 +1554,18 @@ class SDPA:
     category = "SDPA_fwd"
     bwd_category = "SDPA_bwd"
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
+    def __init__(self, event, arch=None):
         # S = QK^T
         # P = softmax(S)
         # O = PV
         self.event = event
         self.param_details = self.get_param_details(event)
         self.arch = arch
-        self.python_path = python_path
-        self.enable_origami = enable_origami
         self.B, self.N_Q, self.H_Q, self.N_KV, self.H_KV, self.d_h_qk, self.d_h_v = (
             self.param_details[key]
             for key in ["B", "N_Q", "H_Q", "N_KV", "H_KV", "d_h_qk", "d_h_v"]
         )
-        # Head dimension alias for roofline / simulation helpers (see get_simulation_time).
+        # Head dimension alias for roofline and the SDPA tile model (sdpa_tile.py).
         self.d_h = self.d_h_qk
 
     @staticmethod
@@ -1811,16 +1609,91 @@ class SDPA:
         return "matrix"
 
     @staticmethod
-    def bytes_func(B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element):
+    def bytes_func(
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
+    ):
+        # One attention moves
+        #   (Q + Out) * bytes_per_element + (K + V) * kv_bpe
+        # where
+        #   Q   = B * N_Q * H_Q * d_h_qk
+        #   Out = B * N_Q * H_Q * d_h_v
+        #   K   = B * N_KV * H_KV * d_h_qk
+        #   V   = B * N_KV * H_KV * d_h_v
+        # Q and the output use the activation width. K and V are the cache, so
+        # they use kv_bytes_per_element when it is set: an fp8 cache is 1 byte
+        # while a bfloat16 Q stays 2. Unset, K and V use bytes_per_element too.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         elems_q_read = B * N_Q * H_Q * d_h_qk
         elems_k_read = B * N_KV * H_KV * d_h_qk
         elems_v_read = B * N_KV * H_KV * d_h_v
         elems_out_write = B * N_Q * H_Q * d_h_v
-        total_elems_moved = elems_q_read + elems_k_read + elems_v_read + elems_out_write
-        return total_elems_moved * bytes_per_element
+        return (elems_q_read + elems_out_write) * bytes_per_element + (
+            elems_k_read + elems_v_read
+        ) * kv_bpe
 
-    # TODO make bytes_per_element based on profile info
-    def bytes(self, bytes_per_element=2):
+    # Where Q, K and V sit in the traced "Input type" list. A subclass whose op
+    # takes other tensors first (dout, out, a KV cache) overrides this.
+    qkv_input_idx = (0, 1, 2)
+    _DEFAULT_BYTES_PER_ELEMENT = 2
+
+    def traced_bytes_per_element(self):
+        """Element widths the trace records: ``(q_bpe, kv_bpe)``.
+
+        ``q_bpe`` is the width of Q. The output and, in backward, dout and dQ
+        share it. ``kv_bpe`` is the width of K and V, and of dK and dV. K and V
+        share one width in the byte formulas, so the wider of the two is used
+        if the trace gives them different dtypes. Either is ``None`` when the
+        trace does not say. A missing KV width is the Q width.
+        """
+        args = (self.event or {}).get("args") or {}
+        types = args.get("Input type") or []
+
+        def width(idx):
+            return name2bpe(types[idx]) if idx < len(types) else None
+
+        q_idx, k_idx, v_idx = self.qkv_input_idx
+        q_bpe = width(q_idx)
+        kv_widths = [w for w in (width(k_idx), width(v_idx)) if w is not None]
+        kv_bpe = max(kv_widths) if kv_widths else None
+        if q_bpe is None:
+            # Ops that record one dtype for the whole call.
+            dtypes = self.param_details.get("dtype_A_B") or [None]
+            q_bpe = name2bpe(dtypes[0])
+        if kv_bpe is None:
+            kv_bpe = q_bpe
+        return q_bpe, kv_bpe
+
+    def _resolve_bytes_per_element(self, bytes_per_element, kv_bytes_per_element):
+        """Fill in ``(bytes_per_element, kv_bytes_per_element)`` from the trace.
+
+        A caller who passes ``bytes_per_element`` and no KV width gets one
+        width for every tensor, as before. A caller who passes neither gets
+        the widths the trace records, or 2 bytes where it records none.
+        """
+        if bytes_per_element is not None:
+            return bytes_per_element, kv_bytes_per_element
+        q_bpe, kv_bpe = self.traced_bytes_per_element()
+        if q_bpe is None:
+            q_bpe = kv_bpe if kv_bpe is not None else self._DEFAULT_BYTES_PER_ELEMENT
+        if kv_bytes_per_element is not None:
+            kv_bpe = kv_bytes_per_element
+        return q_bpe, kv_bpe
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func(
             self.B,
             self.N_Q,
@@ -1831,6 +1704,7 @@ class SDPA:
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
 
     @staticmethod
@@ -1872,9 +1746,31 @@ class SDPA:
 
     @staticmethod
     def bytes_bwd_func(
-        B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
     ):
-        # This will be done for recompute in flash attention
+        # One attention backward moves
+        #   (Q + dOut + dQ) * bytes_per_element + (K + V + dK + dV) * kv_bpe
+        # where
+        #   Q  = dQ = B * N_Q * H_Q * d_h_qk
+        #   dOut    = B * N_Q * H_Q * d_h_v
+        #   K  = dK = B * N_KV * H_KV * d_h_qk
+        #   V  = dV = B * N_KV * H_KV * d_h_v
+        # Q, dOut and dQ use the activation width. K, V and their gradients use
+        # kv_bytes_per_element when it is set. Unset, they use bytes_per_element.
+        # This is the recompute-in-flash-attention traffic: Q, K and V are read
+        # again and the probabilities are not stored.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         elems_q_read = B * N_Q * H_Q * d_h_qk
         elems_k_read = B * N_KV * H_KV * d_h_qk
         elems_v_read = B * N_KV * H_KV * d_h_v
@@ -1885,16 +1781,11 @@ class SDPA:
         elems_k_grad_write = B * N_KV * H_KV * d_h_qk
         elems_v_grad_write = B * N_KV * H_KV * d_h_v
 
-        total_elems_moved = (
-            elems_q_read
-            + elems_k_read
-            + elems_v_read
-            + elems_o_grad_read
-            + elems_q_grad_write
-            + elems_k_grad_write
-            + elems_v_grad_write
+        q_side_elems = elems_q_read + elems_o_grad_read + elems_q_grad_write
+        kv_side_elems = (
+            elems_k_read + elems_v_read + elems_k_grad_write + elems_v_grad_write
         )
-        return total_elems_moved * bytes_per_element
+        return q_side_elems * bytes_per_element + kv_side_elems * kv_bpe
 
     def flops_bwd(self):
         return self.flops_bwd_func(
@@ -1911,8 +1802,10 @@ class SDPA:
 
     # @staticmethod
     # def bytes_bwd_func(B, N_Q, H, d_k, N_K, dropout, causal, flash_impl, bytes_per_element):
-    def bytes_bwd(self, bytes_per_element=2):
-        # Same as forward for now
+    def bytes_bwd(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_bwd_func(
             self.B,
             self.N_Q,
@@ -1923,299 +1816,8 @@ class SDPA:
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
-
-    @staticmethod
-    def get_simulation_time_func(
-        arch,
-        dtype,
-        python_path,
-        dtype_A_B,
-        bytes,
-        B,
-        H_Q,
-        N_Q,
-        N_KV,
-        d_h,
-        fa=True,
-        enable_origami=False,
-    ):
-        force_to_l1 = False
-        block_N_Q = N_Q
-        block_N_KV = N_KV
-
-        if fa:
-            force_to_l1 = True
-            # Every Q tile block goes through full K and V, so we keep block_N_KV same
-            # and Q tile size is 128 for all the cases observed
-            block_N_Q = min(128, N_Q)
-            # block_N_KV = min(self.N_KV, self.N_KV)
-
-        num_blocks_N_Q = math.ceil(N_Q / block_N_Q)
-        # num_blocks_N_KV = math.ceil(N_KV / block_N_KV)
-        total_num_blocks = num_blocks_N_Q * B * H_Q
-        num_waves = math.ceil(total_num_blocks / arch["num_cus"])
-
-        qkt_time, _ = GEMM.get_simulation_time_func(
-            arch,
-            M=block_N_Q,
-            K=d_h,
-            N=block_N_KV,
-            B=1,
-            dtype=dtype,
-            python_path=python_path,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-            enable_origami=enable_origami,
-        )
-        if qkt_time is None:
-            return None
-        qkt_time = num_waves * qkt_time
-
-        softmax_time = num_waves * Softmax.get_time(
-            arch,
-            block_N_Q,
-            block_N_KV,
-            name2bpe(dtype_A_B),
-            1,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-        )
-        pv_time, _ = GEMM.get_simulation_time_func(
-            arch,
-            M=block_N_Q,
-            K=block_N_KV,
-            N=d_h,
-            B=1,
-            dtype=dtype,
-            python_path=python_path,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-            enable_origami=enable_origami,
-        )
-        if pv_time is None:
-            return None
-        pv_time = num_waves * pv_time
-
-        mem_time = (
-            bytes
-            / N_Q
-            / N_KV
-            * block_N_Q
-            * block_N_KV
-            / (arch["mem_bw_gbps"] * 1000)
-            * num_waves
-        )
-        return qkt_time + softmax_time + pv_time + mem_time
-
-    def get_simulation_time(self):
-        simulated_time = None
-        if self.arch is not None:
-            try:
-                dtype = self.param_details.get("simulation_dtype")
-                if dtype is None:
-                    dtype = torch_dtype_map(self.param_details["dtype_A_B"][0])
-                bytes = self.bytes(name2bpe(self.param_details["dtype_A_B"][0]))
-                fa = True if type(self).__name__ == "flash_attention" else False
-                simulated_time = SDPA.get_simulation_time_func(
-                    self.arch,
-                    dtype,
-                    self.python_path,
-                    self.param_details["dtype_A_B"][0],
-                    bytes,
-                    self.B,
-                    self.H_Q,
-                    self.N_Q,
-                    self.N_KV,
-                    self.d_h,
-                    fa,
-                    enable_origami=self.enable_origami,
-                )
-            except Exception:
-                # Origami/GEMM may not support all dtypes on a given arch JSON; omit simulated time.
-                simulated_time = None
-        return simulated_time
-
-    @staticmethod
-    def get_simulation_time_bwd_func(
-        arch,
-        dtype,
-        python_path,
-        dtype_A_B,
-        bytes,
-        B,
-        H_Q,
-        N_Q,
-        N_KV,
-        d_h,
-        fa=True,
-        enable_origami=False,
-    ):
-        force_to_l1 = False
-        block_N_Q = N_Q
-        block_N_KV = N_KV
-        qkt_time = 0
-        pv_time = 0
-
-        if fa:
-            force_to_l1 = True
-            # ∇Q is tiled — but it is not partitioned exclusively across thread blocks the same way ∇K and ∇V are.
-            # Instead, multiple thread blocks may contribute to the same ∇Q tile, which is why atomics are needed on ∇Q
-            block_N_Q = min(N_Q, N_Q)
-            block_N_KV = min(128, N_KV)
-
-        num_blocks_N_KV = math.ceil(N_KV / block_N_KV)
-        # Partition happens on ∇K and ∇V and not ∇Q
-        total_num_blocks = num_blocks_N_KV * B * H_Q
-        num_waves = math.ceil(total_num_blocks / arch["num_cus"])
-
-        qkt_fwd_time, _ = GEMM.get_simulation_time_func(
-            arch,
-            M=block_N_Q,
-            K=d_h,
-            N=block_N_KV,
-            B=1,
-            dtype=dtype,
-            python_path=python_path,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-            enable_origami=enable_origami,
-        )
-        if qkt_fwd_time is None:
-            return None
-
-        qkt_fwd_time = num_waves * qkt_fwd_time
-
-        # B = B * H_Q, M = N_Q, N = d_H, K = N_KV
-        pv_fwd_time, _ = GEMM.get_simulation_time_func(
-            arch,
-            M=block_N_Q,
-            K=block_N_KV,
-            N=d_h,
-            B=1,
-            dtype=dtype,
-            python_path=python_path,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-            enable_origami=enable_origami,
-        )
-        if pv_fwd_time is None:
-            return None
-        pv_fwd_time = num_waves * pv_fwd_time
-
-        if fa:
-            # In case of flash attention we have to recompute
-            # B = B * H_Q, M = N_Q, N = N_KV, K = d_H
-            qkt_time = qkt_fwd_time
-            pv_time = pv_fwd_time
-
-        # We don't need to go to the gemm simulator to calculate these,
-        # as we already have the times
-        p_grad_time = qkt_fwd_time
-        v_grad_time = pv_fwd_time
-        q_grad_time = pv_fwd_time
-        k_grad_time = pv_fwd_time
-
-        # p_grad_time = pv_fwd_time
-        # v_grad_time = qkt_fwd_time
-        # q_grad_time = qkt_fwd_time
-        # k_grad_time = qkt_fwd_time
-
-        softmax_time = num_waves * Softmax.get_time(
-            arch,
-            block_N_Q,
-            block_N_KV,
-            name2bpe(dtype_A_B),
-            1,
-            force_to_l1=force_to_l1,
-            num_cus=1,
-        )
-
-        # We assume that we use atomics for adding up the gradients together
-        atomic_latency_global_ns = 400  # ns for global memory
-        atomic_latency_local_ns = 40  # ns for shared memory/ L1
-        # This is the tile size for ∇K. For every tile of ∇Q, we need to accumulate the contributions
-        # from all the ∇K blocks
-        k_tile = block_N_KV
-        warp_size = 64
-
-        # Shared-memory tile reduction:
-        # Each block uses atomics only once per (k_tile × d)
-        # This optimization won't be there for now possibly?
-        num_k_tiles = math.ceil(block_N_KV / k_tile)
-
-        # Warp-level reduction:
-        # Each warp atomics once per d vector
-        # warps_per_block = (block_N_Q * self.d_h) // warp_size
-        warp_reduction_updates_per_block_global = math.ceil(
-            num_k_tiles * math.ceil(d_h / warp_size)
-        )
-        total_updates_global = warp_reduction_updates_per_block_global * num_waves
-
-        warp_reduction_updates_per_block_local = math.ceil(
-            k_tile * math.ceil(d_h / warp_size)
-        )
-        total_updates_local = warp_reduction_updates_per_block_local * num_waves
-
-        # Total atomic time (serialized across all blocks)
-        total_atomic_time_us = (
-            atomic_latency_global_ns * total_updates_global
-            + atomic_latency_local_ns * total_updates_local
-        ) / 1e3
-
-        # We have to read the first block and write the last block
-        mem_time = (
-            bytes
-            / N_Q
-            / N_KV
-            * block_N_Q
-            * block_N_KV
-            / (arch["mem_bw_gbps"] * 1000)
-            * num_waves
-        )
-        simulated_time = (
-            qkt_time
-            + pv_time
-            + p_grad_time
-            + v_grad_time
-            + q_grad_time
-            + k_grad_time
-            + softmax_time
-            + total_atomic_time_us
-            + mem_time
-        )
-        return simulated_time
-
-    def get_simulation_time_bwd(self):
-        simulated_time = None
-        if self.arch is not None:
-            try:
-                dtype = self.param_details.get("simulation_dtype")
-                if dtype is None:
-                    dtype = torch_dtype_map(self.param_details["dtype_A_B"][0])
-
-                bytes = self.bytes_bwd(name2bpe(self.param_details["dtype_A_B"][0]))
-                fa = type(self).__name__ in (
-                    "flash_attention",
-                    "flash_attention_backward",
-                )
-                simulated_time = SDPA.get_simulation_time_bwd_func(
-                    self.arch,
-                    dtype,
-                    self.python_path,
-                    self.param_details["dtype_A_B"][0],
-                    bytes,
-                    self.B,
-                    self.H_Q,
-                    self.N_Q,
-                    self.N_KV,
-                    self.d_h,
-                    fa,
-                    enable_origami=self.enable_origami,
-                )
-            except Exception:
-                simulated_time = None
-        return simulated_time
 
 
 def extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx):
@@ -2316,9 +1918,7 @@ class flash_attention_backward(SDPA):
     """Backward pass for flash_attn::_flash_attn_backward. Argument order: dout, q, k, v, ..."""
 
     category = "SDPA_bwd"
-
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2367,15 +1967,13 @@ class flash_attention_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=None):
-        if bytes_per_element is None:
-            bytes_per_element = name2bpe(self.param_details["dtype_A_B"][0])
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class flash_attention_varlen_forward(SDPA):
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q, self.num_seqs_kv, self.max_seqlen_q, self.max_seqlen_kv = (
             self.param_details[key]
             for key in ["num_seqs_q", "num_seqs_kv", "max_seqlen_q", "max_seqlen_kv"]
@@ -2478,9 +2076,10 @@ class flash_attention_varlen_forward(SDPA):
 
 class flash_attention_varlen_backward(SDPA):
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q, self.num_seqs_kv, self.max_seqlen_q, self.max_seqlen_kv = (
             self.param_details[key]
             for key in ["num_seqs_q", "num_seqs_kv", "max_seqlen_q", "max_seqlen_kv"]
@@ -2581,8 +2180,8 @@ class flash_attention_varlen_backward(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aten__scaled_dot_product_cudnn_attention(SDPA):
@@ -2829,8 +2428,8 @@ class aiter__flash_attn_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class flash_attn_v3_forward(SDPA):
@@ -2868,6 +2467,7 @@ class flash_attn_v3_forward(SDPA):
 
 
 class aiter__fmha_v3_forward(SDPA):
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2903,6 +2503,7 @@ class aiter__fmha_v3_forward(SDPA):
 
 class aiter__fmha_v3_backward(SDPA):
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2938,8 +2539,8 @@ class aiter__fmha_v3_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 def _parse_aiter_mha_fwd_args(event):
@@ -3001,6 +2602,7 @@ class aiter__mha_bwd(SDPA):
     # q[1], k[2], v[3] — raw shape (B, N, H, d_h) in bnhd order; bhnd_idx=(0,2,1,3) extracts B,H,N,d_h.
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -3035,8 +2637,8 @@ class aiter__mha_bwd(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aiter__fmha_v3_bwd(SDPA):
@@ -3050,6 +2652,7 @@ class aiter__fmha_v3_bwd(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -3058,8 +2661,8 @@ class aiter__fmha_v3_bwd(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 def _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0):
@@ -3252,8 +2855,8 @@ class aiter__fmha_v3_varlen_fwd(SDPA):
     inference flows that inject chunk annotations.
     """
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3303,8 +2906,10 @@ class aiter__fmha_v3_varlen_forward(SDPA):
     arg indices shift by +1.
     """
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    qkv_input_idx = (1, 2, 3)
+
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3350,9 +2955,10 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3392,8 +2998,8 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aiter__fmha_v3_varlen_backward(SDPA):
@@ -3404,9 +3010,10 @@ class aiter__fmha_v3_varlen_backward(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (2, 3, 4)
 
-    def __init__(self, event, arch=None, python_path=None, enable_origami=False):
-        super().__init__(event, arch, python_path, enable_origami=enable_origami)
+    def __init__(self, event, arch=None):
+        super().__init__(event, arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3443,8 +3050,8 @@ class aiter__fmha_v3_varlen_backward(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aten___flash_attention_forward(SDPA):
@@ -3569,14 +3176,31 @@ class vllm_unified_attention_with_output(SDPA):
         return ctx_flops_qk + ctx_flops_pv + gen_flops_qk + gen_flops_pv
 
     def bytes_func_vllm(
-        self, B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element
+        self,
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
     ):
+        # Prefill moves (Q + Out) * bytes_per_element + (K + V) * kv_bpe, with
+        # Q, Out, K and V counted over the context tokens. See SDPA.bytes_func.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         ## Prefill
         elems_q_read = B * self.param_details["sum_ctx_tokens"] * H_Q * d_h_qk
         elems_k_read = B * self.param_details["sum_ctx_tokens"] * H_KV * d_h_qk
         elems_v_read = B * self.param_details["sum_ctx_tokens"] * H_KV * d_h_v
         elems_out_write = B * self.param_details["sum_ctx_tokens"] * H_Q * d_h_v
-        total_elems_moved = elems_q_read + elems_k_read + elems_v_read + elems_out_write
+        total_bytes_moved = (elems_q_read + elems_out_write) * bytes_per_element + (
+            elems_k_read + elems_v_read
+        ) * kv_bpe
         # Decode - this will not be used as needs additional information from vLLM engine
 
         # elems_q_read = B * 1 * self.param_details["sum_gen_tokens"] * H_Q * d_h_qk
@@ -3584,11 +3208,12 @@ class vllm_unified_attention_with_output(SDPA):
         # elems_v_read = B * 1024 * self.param_details["sum_gen_tokens"] * H_KV * d_h_v
         # elems_out_write = B * 1 * self.param_details["sum_gen_tokens"]*  H_Q * d_h_v
         # total_elems_moved += elems_q_read + elems_k_read + elems_v_read + elems_out_write
-        return total_elems_moved * bytes_per_element
+        return total_bytes_moved
 
-    # TODO make bytes_per_element based on profile info
-    def bytes(self, bytes_per_element=2):
-
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func_vllm(
             self.B,
             self.N_Q,
@@ -3599,6 +3224,7 @@ class vllm_unified_attention_with_output(SDPA):
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
 
 
@@ -3633,12 +3259,404 @@ class evoformer_attention(SDPA):
         }
 
 
+class IndexedCopy:
+    """Copy the rows an index selects. An embedding lookup is one producer of this.
+
+    There are no multiply-adds. Bytes are the gathered rows read from the
+    table, those same rows written out, and the index vector that selects
+    them. Duplicate indices are not coalesced: each copy pays for its row again.
+
+    ``kind`` selects how a trace event maps onto ``(tokens, hidden)``:
+
+    * ``rows`` — ``aten::embedding`` and embedding-bag. The value tensor's
+      last dimension is the row width and the index tensor counts rows.
+    * ``index_select`` — one axis of the input is replaced by the index.
+    * ``index`` — ``aten::index`` / ``aten::index_put``. Integer indices
+      replace that many leading axes; the tail is the row that is copied.
+      A trace that records the index list as an empty placeholder charges a
+      read and a write of the indexed tensor.
+    * ``gather`` — one gathered element per index element.
+    * ``gathered`` — the value tensor is already the gathered result
+      (embedding and index-select backward).
+    """
+
+    category = "IndexedCopy"
+    bwd_category = None
+    kind = "rows"
+    # Forward reads the row and writes it. Dense backward also reads the
+    # row it scatter-adds into.
+    value_copies = 2
+    count_all_index_tensors = False
+
+    _INDEX_DTYPES = frozenset({"long int", "long", "int", "int32", "int64"})
+
+    def __init__(self, event, arch=None, **kwargs):
+        del kwargs
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+        self.tokens = self.param_details["tokens"]
+        self.hidden = self.param_details["hidden"]
+        self.bpe_row = name2bpe(self.param_details["dtype_row"])
+        self.bpe_index = name2bpe(self.param_details["dtype_index"])
+        self.bpe_out = name2bpe(self.param_details["dtype_out"])
+        if self.bpe_out is None:
+            self.bpe_out = self.bpe_row
+
+    @classmethod
+    def get_param_details(cls, event):
+        if cls.kind in {"index", "index_put"}:
+            return cls._index_param_details(event)
+        values, indices = cls._split_tensors(event)
+        if not values or not indices:
+            raise ValueError(f"{cls.__name__} needs a value tensor and an index tensor")
+        value_shape, row_dtype = values[0]
+        index_shape, index_dtype = indices[0]
+        tokens = prod(index_shape)
+        if cls.kind == "gather":
+            hidden = 1
+            out_dtype = row_dtype
+            if len(values) > 1 and prod(values[1][0]) == tokens:
+                out_dtype = values[1][1]
+        elif cls.kind == "index_select":
+            dim = cls._concrete_dim(event, len(value_shape))
+            if value_shape[dim] == 0:
+                hidden = 0
+            else:
+                gathered = prod(value_shape) // value_shape[dim] * tokens
+                hidden = gathered // tokens if tokens else 0
+            out_dtype = values[1][1] if len(values) > 1 else row_dtype
+        elif cls.kind == "gathered":
+            gathered = prod(value_shape)
+            hidden = gathered // tokens if tokens else 0
+            out_dtype = row_dtype
+        else:
+            hidden = value_shape[-1]
+            out_dtype = row_dtype
+        if cls.count_all_index_tensors:
+            index_elems = sum(prod(shape) for shape, _dtype in indices)
+        else:
+            index_elems = tokens
+        return {
+            "tokens": tokens,
+            "hidden": hidden,
+            "index_elems": index_elems,
+            "dtype_row": row_dtype,
+            "dtype_index": index_dtype,
+            "dtype_out": out_dtype,
+        }
+
+    @classmethod
+    def _split_tensors(cls, event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        values = []
+        indices = []
+        for i, shape in enumerate(dims):
+            if not shape or not isinstance(shape, (list, tuple)):
+                continue
+            try:
+                parsed = tuple(int(dim) for dim in shape)
+            except (TypeError, ValueError):
+                continue
+            dtype = types[i] if i < len(types) else None
+            if isinstance(dtype, str) and dtype.lower() in cls._INDEX_DTYPES:
+                indices.append((parsed, dtype))
+            else:
+                values.append((parsed, dtype))
+        return values, indices
+
+    @staticmethod
+    def _concrete_dim(event, rank):
+        concrete = (event.get("args") or {}).get("Concrete Inputs") or []
+        for item in concrete:
+            if isinstance(item, int):
+                dim = item
+            elif isinstance(item, str) and item.strip().lstrip("-").isdigit():
+                dim = int(item.strip())
+            else:
+                continue
+            if dim < 0:
+                dim += rank
+            if 0 <= dim < rank:
+                return dim
+        return 0
+
+    @classmethod
+    def _index_param_details(cls, event):
+        """``self[indices]`` or ``index_put(self, indices, values)``.
+
+        A TensorList of indices is stored nested (``[[2, 128], []]``). Kineto
+        often records that list as an empty placeholder, in which case the
+        only known traffic is the indexed tensor itself.
+        """
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        tensors = []
+        index_shapes = []
+        index_dtype = None
+        for i, shape in enumerate(dims):
+            dtype = types[i] if i < len(types) else None
+            nested = cls._tensor_list_shapes(shape)
+            if nested is not None:
+                index_shapes.extend(nested)
+                if nested and index_dtype is None:
+                    index_dtype = dtype if cls._is_index_dtype(dtype) else "long int"
+                continue
+            parsed = cls._flat_shape(shape)
+            if parsed is None:
+                continue
+            tensors.append((parsed, dtype))
+        if not tensors:
+            raise ValueError(f"{cls.__name__} needs the tensor being indexed")
+        # The first tensor is the table, even when it stores integers. Later
+        # integer tensors are indices. ``index_put`` writes a values tensor
+        # after the index list, and that tensor is an integer as often as not.
+        value_shape, row_dtype = tensors[0]
+        rest = tensors[1:]
+        values_tensor = None
+        if cls.kind == "index_put" and rest:
+            values_tensor = rest[-1]
+            rest = rest[:-1]
+        for shape, dtype in rest:
+            if cls._is_index_dtype(dtype) or not dtype:
+                index_shapes.append(shape)
+                if cls._is_index_dtype(dtype):
+                    index_dtype = dtype
+                elif index_dtype is None:
+                    index_dtype = "long int"
+        out_dtype = row_dtype
+        if index_shapes:
+            tokens = cls._broadcast_numel(index_shapes)
+            index_elems = sum(prod(shape) for shape in index_shapes)
+            if values_tensor is not None:
+                out_dtype = values_tensor[1]
+                gathered = prod(values_tensor[0])
+            else:
+                n_index = len(index_shapes)
+                tail = value_shape[n_index:] if n_index < len(value_shape) else ()
+                gathered = tokens * (prod(tail) if tail else 1)
+            hidden = gathered // tokens if tokens else 0
+        elif values_tensor is not None:
+            # Indices were not recorded. The values tensor is the payload.
+            tokens = prod(values_tensor[0])
+            hidden = 1
+            index_elems = 0
+            index_dtype = "long int"
+            out_dtype = values_tensor[1]
+        else:
+            # The index list was not recorded. Charge the indexed tensor.
+            tokens = prod(value_shape)
+            hidden = 1
+            index_elems = 0
+            index_dtype = "long int"
+        copies = cls.value_copies
+        if cls.kind == "index_put" and cls._accumulate(event):
+            copies = 3
+        return {
+            "tokens": tokens,
+            "hidden": hidden,
+            "index_elems": index_elems,
+            "dtype_row": row_dtype,
+            "dtype_index": index_dtype,
+            "dtype_out": out_dtype,
+            "value_copies": copies,
+        }
+
+    @classmethod
+    def _is_index_dtype(cls, dtype):
+        return isinstance(dtype, str) and dtype.lower() in cls._INDEX_DTYPES
+
+    @staticmethod
+    def _flat_shape(shape):
+        if not isinstance(shape, (list, tuple)) or not shape:
+            return None
+        if not all(
+            isinstance(dim, (int, float)) and not isinstance(dim, bool) for dim in shape
+        ):
+            return None
+        return tuple(int(dim) for dim in shape)
+
+    @staticmethod
+    def _tensor_list_shapes(shape):
+        """Shapes inside a TensorList, or None when ``shape`` is not one.
+
+        Empty entries are ``None`` indices (a slice) and are skipped.
+        """
+        if not isinstance(shape, (list, tuple)) or not shape:
+            return None
+        if all(
+            isinstance(dim, (int, float)) and not isinstance(dim, bool) for dim in shape
+        ):
+            return None
+        shapes = []
+        for item in shape:
+            if item in (None, [], (), ""):
+                continue
+            if not isinstance(item, (list, tuple)) or not item:
+                return None
+            if not all(
+                isinstance(dim, (int, float)) and not isinstance(dim, bool)
+                for dim in item
+            ):
+                return None
+            shapes.append(tuple(int(dim) for dim in item))
+        return shapes
+
+    @staticmethod
+    def _broadcast_numel(shapes):
+        rank = max(len(shape) for shape in shapes)
+        aligned = [(1,) * (rank - len(shape)) + tuple(shape) for shape in shapes]
+        dims = []
+        for axis in range(rank):
+            sizes = [shape[axis] for shape in aligned]
+            dims.append(max(sizes))
+        return prod(dims)
+
+    @staticmethod
+    def _accumulate(event):
+        concrete = (event.get("args") or {}).get("Concrete Inputs") or []
+        if not concrete:
+            return False
+        last = concrete[-1]
+        if isinstance(last, bool):
+            return last
+        return isinstance(last, str) and last.strip().lower() == "true"
+
+    @staticmethod
+    def flops_func(tokens, hidden):
+        del tokens, hidden
+        return 0
+
+    def flops(self):
+        return self.flops_func(self.tokens, self.hidden)
+
+    def flops_bwd(self):
+        return 0
+
+    @staticmethod
+    def bytes_func(
+        tokens,
+        hidden,
+        row_bpe,
+        index_bpe,
+        out_bpe=None,
+        index_elems=None,
+        value_copies=2,
+    ):
+        if None in {row_bpe, index_bpe}:
+            return None
+        if out_bpe is None:
+            out_bpe = row_bpe
+        if index_elems is None:
+            index_elems = tokens
+        gathered = tokens * hidden
+        if value_copies <= 2:
+            payload = gathered * row_bpe + gathered * out_bpe
+        else:
+            payload = gathered * row_bpe + gathered * out_bpe * (value_copies - 1)
+        return payload + index_elems * index_bpe
+
+    def bytes(self):
+        return self.bytes_func(
+            self.tokens,
+            self.hidden,
+            self.bpe_row,
+            self.bpe_index,
+            out_bpe=self.bpe_out,
+            index_elems=self.param_details["index_elems"],
+            value_copies=self.param_details.get("value_copies", self.value_copies),
+        )
+
+    def bytes_bwd(self, bytes_per_element=None):
+        row_bpe = bytes_per_element if bytes_per_element is not None else self.bpe_row
+        out_bpe = bytes_per_element if bytes_per_element is not None else self.bpe_out
+        return self.bytes_func(
+            self.tokens,
+            self.hidden,
+            row_bpe,
+            self.bpe_index,
+            out_bpe=out_bpe,
+            index_elems=self.param_details["index_elems"],
+            value_copies=max(self.value_copies, 3),
+        )
+
+    def get_compute_precision(self):
+        dtype = self.param_details.get("dtype_row")
+        return torch_dtype_map(dtype) if dtype else None
+
+    def get_maf_type(self):
+        return "vector"
+
+
+class aten_embedding(IndexedCopy):
+    """``aten::embedding(weight[V, H], indices[*]) -> [*, H]``."""
+
+
+class aten_embedding_dense_backward(IndexedCopy):
+    """Scatter-add of ``grad[* , H]`` into the table. Reads the grad row and
+    reads plus writes the table row it updates."""
+
+    kind = "rows"
+    value_copies = 3
+
+
+class aten_embedding_bag(IndexedCopy):
+    """``embedding_bag(weight[V, H], indices[N], offsets[B])``. Offsets are
+    extra index traffic; per-sample weights are not counted."""
+
+    count_all_index_tensors = True
+
+
+class aten_embedding_bag_dense_backward(aten_embedding_bag):
+    value_copies = 3
+
+
+class aten_index_select(IndexedCopy):
+    """``index_select(input, dim, index)``. The selected slice is copied."""
+
+    kind = "index_select"
+
+
+class aten_index_select_backward(IndexedCopy):
+    """Scatter of ``grad`` back to the selected input rows."""
+
+    kind = "gathered"
+    value_copies = 3
+
+
+class aten_gather(IndexedCopy):
+    """``gather``: one element read and written per index element.
+
+    ``aten::embedding`` lowers to this in some builds. The index tensor then
+    has the output shape, so the index traffic is one index per element
+    rather than one index per row.
+    """
+
+    kind = "gather"
+
+
+class aten_index(IndexedCopy):
+    """``aten::index``: ``self[indices]``, including a TensorList of indices."""
+
+    kind = "index"
+
+
+class aten_index_put(IndexedCopy):
+    """``index_put`` writes ``values`` at ``indices``. ``accumulate=True``
+    re-reads the updated elements."""
+
+    kind = "index_put"
+
+
 class UnaryElementwise:
     category = "elementwise"
     bwd_category = None
     sheet_category = "UnaryElementwise"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -3655,8 +3673,8 @@ class UnaryElementwise:
             self.bpe_out = self.bpe_in
 
     @staticmethod
-    def flops_func(nelems):
-        return nelems
+    def flops_func(nelems, flops_per_elem=1):
+        return flops_per_elem * nelems
 
     def flops(self):
         return self.flops_func(self.nelems)
@@ -3681,6 +3699,10 @@ class UnaryElementwise:
 
 
 class aten_unary_elementwise(UnaryElementwise):
+    """A traced unary ATen op, priced per element from ``OP_FLOPS_PER_ELEM``."""
+
+    def flops(self):
+        return self.flops_func(self.nelems, op_flops_per_elem(self.event["name"]))
 
     @staticmethod
     def get_param_details(event):
@@ -3700,6 +3722,49 @@ class aten_unary_elementwise(UnaryElementwise):
             "stride_input": stride_input,
             "stride_output": stride_output,
         }
+
+
+class aten_pow(aten_unary_elementwise):
+    """``aten::pow`` and ``aten::pow_``.
+
+    ``Concrete Inputs[1]`` holds a scalar exponent. Tensor exponents leave it
+    empty and pay the general ``exp(y * log(x))`` cost.
+    """
+
+    def flops(self):
+        concrete = self.event["args"].get("Concrete Inputs") or ()
+        try:
+            exponent = float(concrete[1])
+        except (IndexError, TypeError, ValueError):
+            exponent = None
+        return self.flops_func(self.nelems, pow_flops_per_elem(exponent))
+
+
+class aten_gelu(aten_unary_elementwise):
+    """``aten::gelu`` and ``aten::gelu_``; ``Concrete Inputs[1]`` is ``approximate``."""
+
+    def flops(self):
+        concrete = self.event["args"].get("Concrete Inputs") or ()
+        approximate = concrete[1] if len(concrete) > 1 else ""
+        op = "gelu_tanh" if "tanh" in str(approximate) else "gelu"
+        return self.flops_func(self.nelems, op_flops_per_elem(op))
+
+
+class aten_to(aten_unary_elementwise):
+    """``aten::to`` and ``aten::_to_copy``: a dtype or device copy.
+
+    No arithmetic. Bytes are the source width plus the destination width.
+    ``Concrete Inputs[1]`` is the ``ScalarType`` ordinal of a dtype cast. A
+    value that is not an ordinal keeps the source width, which is a same-dtype
+    copy onto another device.
+    """
+
+    def __init__(self, event, arch=None, **kwargs):
+        super().__init__(event, arch, **kwargs)
+        concrete = (event.get("args") or {}).get("Concrete Inputs") or ()
+        dest = scalar_type_bpe(concrete[1] if len(concrete) > 1 else None)
+        if dest is not None:
+            self.bpe_out = dest
 
 
 class aten_replication_pad(UnaryElementwise):
@@ -3743,6 +3808,19 @@ class aten_replication_pad(UnaryElementwise):
         nelems_in = prod(self.param_details["input_shape"])
         nelems_out = self.nelems  # prod(output_shape) from base class
         return nelems_in * self.bpe_in + nelems_out * self.bpe_out
+
+
+class aten_pad(aten_replication_pad):
+    """``aten::pad`` copies the input into a padded buffer.
+
+    No arithmetic. ``Concrete Inputs[1]`` holds the pad widths, innermost
+    dimension first, the same order ``aten_replication_pad`` reads. Bytes read
+    the input and write the padded output.
+    """
+
+    @staticmethod
+    def flops_func(nelems):
+        return 0
 
 
 class aten_upsample_nearest(UnaryElementwise):
@@ -3797,7 +3875,7 @@ class BinaryElementwise:
     bwd_category = None
     sheet_category = "BinaryElementwise"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -3815,22 +3893,30 @@ class BinaryElementwise:
         dtype_in1, dtype_in2, dtype_out = self.dtype_in1_in2_out
         self.bpe_in1 = name2bpe(dtype_in1)
         self.bpe_in2 = name2bpe(dtype_in2)
-        if dtype_out is not None:
-            self.bpe_out = name2bpe(dtype_out)
-        elif self.bpe_in1 and self.bpe_in2:
-            in1_is_tensor = self.param_details["shape_in1"] != ()
-            in2_is_tensor = self.param_details["shape_in2"] != ()
-            if in1_is_tensor and in2_is_tensor:
-                # cast to higher precision if both are tensors
-                self.bpe_out = max(self.bpe_in1, self.bpe_in2)
-            else:
-                self.bpe_out = self.bpe_in1
-        else:
-            self.bpe_out = None
+        self.bpe_out = self.output_bpe(
+            self.param_details["shape_in1"],
+            self.param_details["shape_in2"],
+            self.bpe_in1,
+            self.bpe_in2,
+            dtype_out,
+        )
 
     @staticmethod
-    def flops_func(nelems_out):
-        return nelems_out
+    def output_bpe(shape_in1, shape_in2, bpe_in1, bpe_in2, dtype_out):
+        """Bytes per element of the output: its own dtype when given, else the
+        wider input when both inputs are tensors, else input 1's."""
+        if dtype_out is not None:
+            return name2bpe(dtype_out)
+        if not (bpe_in1 and bpe_in2):
+            return None
+        if shape_in1 != () and shape_in2 != ():
+            # cast to higher precision if both are tensors
+            return max(bpe_in1, bpe_in2)
+        return bpe_in1
+
+    @staticmethod
+    def flops_func(nelems_out, flops_per_elem=1):
+        return flops_per_elem * nelems_out
 
     def flops(self):
         return self.flops_func(self.nelems_out)
@@ -3878,6 +3964,10 @@ class BinaryElementwise:
 
 
 class aten_binary_elementwise(BinaryElementwise):
+    """A traced binary ATen op, priced per output from ``OP_FLOPS_PER_ELEM``."""
+
+    def flops(self):
+        return self.flops_func(self.nelems_out, op_flops_per_elem(self.event["name"]))
 
     @staticmethod
     def get_param_details(event):
@@ -3905,10 +3995,22 @@ class aten_binary_elementwise(BinaryElementwise):
         }
 
 
+class aten_comparison(aten_binary_elementwise):
+    """``aten::eq``, ``ne``, ``lt``, and ``gt``: the output is a bool tensor."""
+
+    def __init__(self, event, arch=None, **kwargs):
+        super().__init__(event, arch, **kwargs)
+        self.bpe_out = name2bpe("bool")
+
+
 class liger_silu_mul_function(BinaryElementwise):
     # LigerSiLUMulFunction(a, b)  — from linkedin/Liger-Kernel (swiglu.py)
     # Fused Triton kernel: output = SiLU(a) * b
     # a, b: same shape; output has the same shape and dtype.
+
+    def flops(self):
+        per_elem = op_flops_per_elem("silu") + op_flops_per_elem("mul")
+        return self.flops_func(self.nelems_out, per_elem)
 
     @staticmethod
     def get_param_details(event):
@@ -3941,10 +4043,9 @@ class Reduce:
     bwd_category = None
     sheet_category = "Reduce"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         self.num_input_elems = self.param_details["num_input_elems"]
         self.num_output_elems = self.param_details["num_output_elems"]
@@ -3968,18 +4069,14 @@ class Reduce:
             self.bpe_out = self.bpe_in
 
     @staticmethod
-    def flops_func(num_input_elems, num_output_elems, reduce_type="sum"):
-        # Each input element is read and combined: ~1 op per input element.
-        # Sum/mean: N-1 adds (and 1 div for mean) over reduced dimension(s).
-        # Max/min: N-1 comparisons. Norm: N muls + N-1 adds + 1 sqrt.
-        # Use num_input_elems as the dominant term for roofline modeling.
-        return num_input_elems
+    def flops_func(num_input_elems, flops_per_elem=1):
+        # Per-output finishing work (the mean's divide, the norm's sqrt) is one
+        # op per reduced row and is left out.
+        return flops_per_elem * num_input_elems
 
     def flops(self):
         return self.flops_func(
-            self.num_input_elems,
-            self.num_output_elems,
-            self.param_details.get("reduce_type", "sum"),
+            self.num_input_elems, op_flops_per_elem(self.event.get("name", ""))
         )
 
     def get_compute_precision(self):
@@ -4190,11 +4287,10 @@ class GroupedGemm:
     category = "GroupedGEMM_fwd"
     bwd_category = "GroupedGEMM_bwd"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.param_details = self.get_param_details(event)
         self.arch = arch
-        self.python_path = python_path
         self.M, self.K, self.G, self.N = (
             self.param_details[key] for key in ["M", "K", "G", "N"]
         )
@@ -4484,6 +4580,243 @@ class primus_turbo_grouped_gemm_variable_k(GroupedGemm):
         )
 
 
+def _mxfp4_act_buffer_bytes(M, I):
+    """Bytes written for the row-wise and col-wise MXFP4 copies (+ E8M0 scales)
+    of an [M, I] activation, as emitted by the fused GLU / dGLU quantisation
+    epilogues (primus_turbo ``_alloc_act_buffers``):
+
+        2 copies x ( M*I/2   fp4 data,  two values per byte
+                   + M*I/32  e8m0 scales, one per 32-element block )
+
+    Kernel tile-alignment padding of the buffers is not modelled.
+    """
+    return 2 * (M * I // 2 + M * I // MXFP4_GROUP_SIZE)
+
+
+class primus_turbo_grouped_gemm_fp4(primus_turbo_grouped_gemm):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Fixed-K grouped MXFP4 GEMM, NT: C[g] = A[g] @ B[g]^T. Used for the MoE-MLP
+    fc2 forward (down) and the fc1 dgrad.
+
+    Signature: grouped_gemm_fp4_impl(a, b, a_scales, b_scales, group_lens,
+                                     group_offs, trans_a, trans_b, out_dtype, ...)
+        a         -- [M, K/2]     Float4_e2m1fn_x2 (two FP4 values per byte)
+        b         -- [G, N, K/2]  Float4_e2m1fn_x2
+        a_scales  -- [M, K/32]    Float8_e8m0fnu
+        b_scales  -- [G, N, K/32] Float8_e8m0fnu
+        group_lens [G], group_offs [G+1] -- long
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), (131072, 92), (32, 2880, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N, with K = 2 * dims[0][1] (unpacked). K is the padded K the
+        kernel runs on (hidden 2880 is stored padded to 2944).
+
+    Roofline -- bytes moved:
+        GroupedGemm.bytes_func with bpe_in = 0.5 (FP4, per unpacked element):
+            (M*K + G*N*K) * 0.5          read A, B
+          + M * N * 2                    write out[M, N] BF16
+        + (M + G*N) * K/32               read A, B E8M0 scales
+
+    Notes:
+        Parsing reuses primus_turbo_grouped_gemm._extract_impl_dims, which matches
+        [[M, K/2], [G, N, K/2]] since both operands store K packed. out_dtype is a
+        scalar arg (not in Input Dims); the kernel only supports BF16/FP16, so BF16
+        is assumed. The group tables (a few hundred bytes) are ignored, as in the
+        BF16 parent.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm.get_param_details(event)
+        pd["K"] *= 2  # Float4_e2m1fn_x2 packs two FP4 values per byte
+        # bytes per unpacked element = bytes per packed element / 2
+        pd["bpe_in"] = name2bpe(event["args"]["Input type"][0]) / 2
+        pd["bpe_out"] = name2bpe("c10::BFloat16")
+        return pd
+
+    def _scale_bytes(self):
+        return (self.M + self.G * self.N) * (self.K // MXFP4_GROUP_SIZE)
+
+    def bytes(self):
+        # GroupedGemm.bytes(): (M*K + G*N*K) * bpe_in + M*N * bpe_out
+        return super().bytes() + self._scale_bytes()
+
+
+class primus_turbo_grouped_gemm_fp4_glu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_glu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc1 forward: grouped MXFP4 GEMM X @ W1^T (W1 = gate||up, N = 2*I)
+    with the GLU activation and its MXFP4 quantisation fused into the epilogue.
+    The GEMM output is written as the BF16 ``intermediate`` [M, N] (kept for the
+    backward), so the parent output term M*N*2 covers it.
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ..., (M,) probs, ...]
+        e.g. [(131072, 1472), (32, 5760, 1472), (131072, 92), (32, 5760, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N  (GLU elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes (operands, scales, intermediate write)
+        + M * 4                            read probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, N/2)        write activation, row + col MXFP4
+    """
+
+    def bytes(self):
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, self.N // 2)  # write activation
+        )
+
+
+class primus_turbo_grouped_gemm_fp4_dglu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_dglu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc2 dgrad: grouped MXFP4 GEMM dY @ W2 giving the gradient wrt the
+    activation [M, I] (here N = I), fused with the GLU backward (against the saved
+    intermediate [M, 2I]) and the MXFP4 quantisation of grad_l1 [M, 2I]. The GEMM
+    output never leaves registers, so bpe_out = 0 and the real outputs are
+    added in bytes().
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, I, K/2), (M, K/32), (G, I, K/32), (G,), (G+1,), ...,
+         (M,) probs, (M, 2I) intermediate, ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), ..., (131072,), (131072, 5760)]
+
+    Roofline -- FLOPs:
+        2 * M * K * I  (GLU backward elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes with bpe_out = 0 (operands, scales)
+        + M * 4                            read probs[M] fp32
+        + M * 2I * 2                       read intermediate[M, 2I] BF16
+        + M * 4                            write grad_probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, 2I)         write grad_l1, row + col MXFP4
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm_fp4.get_param_details(event)
+        pd["bpe_out"] = 0  # d_act is consumed in registers by the fused epilogue
+        return pd
+
+    def bytes(self):
+        # here N = I (the activation width); grad_l1 / intermediate are [M, 2N]
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + self.M * 2 * self.N * 2  # read intermediate[M, 2N] BF16
+            + self.M * 4  # write grad_probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, 2 * self.N)  # write grad_l1
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_fp4(primus_turbo_grouped_gemm_variable_k):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP weight gradient: C[g][out, in] = lhs[:, g] @ rhs[:, g]^T, contracting
+    over the tokens routed to expert g (the variable K). Returns grad_W[G, out, in].
+
+    Signature: grouped_gemm_fp4_variable_k_impl(a, b, a_scales, b_scales,
+               group_lens, group_offs, trans_a, trans_b, trans_c, out_dtype, ...)
+        a  -- [out, T/2]  Float4_e2m1fn_x2 (feature-major, tokens packed)
+        b  -- [in,  T/2]  Float4_e2m1fn_x2
+        a_scales [out, T/32], b_scales [in, T/32] -- Float8_e8m0fnu
+
+    Expected Input Dims from trace:
+        [(out, T/2), (in, T/2), (out, T/32), (in, T/32), (G,), (G+1,), ...]
+        e.g. [(2880, 69632), (2880, 69632), (2880, 4352), (2880, 4352), (32,), (33,), ...]
+
+    Roofline -- FLOPs:
+        2 * M * K * N with M = out = dims[0][0], N = in = dims[1][0],
+        K = T = 2 * dims[0][1] (tokens, including the per-expert 256-row padding
+        of the col-wise layout).
+
+    Roofline -- bytes moved:
+            (M + N) * K * 0.5            read lhs, rhs (FP4)
+          + (M + N) * K/32               read lhs, rhs E8M0 scales
+          + G * M * N * 2                write grad_W[G, M, N] BF16
+
+    Notes:
+        GroupedGemm.bytes_func does not fit: it assumes one shared activation, G
+        per-expert weights and an [M, N] output, whereas the wgrad reads two
+        token-major operands and writes G per-expert outputs.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        return {
+            "M": dims[0][0],  # out-features
+            "N": dims[1][0],  # in-features
+            "K": dims[0][1] * 2,  # tokens (contract), FP4-packed
+            "G": dims[4][0],  # group_lens
+            "bpe_in": name2bpe(types[0]) / 2,  # per unpacked FP4 element
+            "bpe_out": name2bpe("c10::BFloat16"),
+        }
+
+    def flops(self):
+        return 2 * self.M * self.K * self.N
+
+    def bytes(self):
+        M, N, K, G = self.M, self.N, self.K, self.G
+        return (
+            (M + N) * K * self.bpe_in
+            + (M + N) * (K // MXFP4_GROUP_SIZE)
+            + G * M * N * self.bpe_out
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_accum_fp4(
+    primus_turbo_grouped_gemm_variable_k_fp4
+):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_accum_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Same wgrad as grouped_gemm_fp4_variable_k_impl, but accumulates into an
+    existing grad_W buffer (``out += ...``, beta = 1, mutates_args={"out"}), so
+    grad_W is read as well as written.
+
+    Expected Input Dims from trace:
+        as grouped_gemm_fp4_variable_k_impl, plus (G, out, in) BF16 ``out``
+        e.g. [..., (32, 2880, 2880), ...]
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_variable_k_fp4 bytes
+        + G * M * N * 2                  read grad_W[G, M, N] BF16 (accumulate)
+    """
+
+    def bytes(self):
+        # accumulate: grad_W is read as well as written
+        return super().bytes() + self.G * self.M * self.N * self.bpe_out
+
+
 # Jax Perf Models
 def jax_dtype2bpe(name):
     """
@@ -4505,20 +4838,20 @@ def jax_dtype2bpe(name):
 
 def jax_dtype_map(dtype):
     """
-    This function maps a Jax data type to the gemm simulator data type.
+    This function maps a Jax data type to the TraceLens precision name.
     Args:
         dtype (str): The name of the Jax data type.
     Returns:
-        str: The name of the gemm simulator data type.
+        str: The precision name, such as "fp16".
     """
-    dict_jax_dtype2gemmsimulator = {
+    dict_jax_dtype2precision = {
         "f32": "fp32",
         "f16": "fp16",
         "bf16": "bf16",
         "f8": "fp8",
         "fp8": "fp8",
     }
-    return dict_jax_dtype2gemmsimulator.get(dtype.lower(), None)
+    return dict_jax_dtype2precision.get(dtype.lower(), None)
 
 
 def dtype_jax2torch(dtype):
@@ -4674,7 +5007,7 @@ class jax_conv:
         int: the number of flops
     """
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.param_details = self.get_param_details(event)
         self.x_shape = self.param_details["input_shape"]
@@ -4765,7 +5098,7 @@ class Normalization:
     bwd_category = "NORM_bwd"
     sheet_category = "Normalization"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -4843,9 +5176,10 @@ class Normalization:
             # could potentially be log_n for sum-reduce but is not
             param_compute += num_elems * 3
 
-        # compute 1/std = inverse(sqrt(running_var + eps))
-        # for non-training this is called in native_batch_norm etc and for training this is computed once and saved for several uses
-        param_compute += num_channels * 3
+        # 1/std = rsqrt(running_var + eps), once per channel.
+        param_compute += num_channels * (
+            op_flops_per_elem("add") + op_flops_per_elem("rsqrt")
+        )
 
         actual_compute = 2 * num_elems
         return param_compute + actual_compute
@@ -5006,8 +5340,8 @@ class BatchNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
-        is_training = bool(event["args"]["Concrete Inputs"][5])
+        is_affine = optional_tensor_passed(args_input_dims[2])
+        is_training = parse_bool(event["args"]["Concrete Inputs"][5])
         dtype_out = None
         stride_output = None
         # batch norm is defined to have exactly 1 batch dimension and the num_channels is dimension 1
@@ -5055,14 +5389,14 @@ class BatchNormBwd(Normalization):
             has_output = True
             is_training = False  # by assertion
         else:
-            is_training = bool(event["args"]["Concrete Inputs"][7])
+            is_training = parse_bool(event["args"]["Concrete Inputs"][7])
         op_shape = tuple(args_input_dims[input_index])
         # batch norm is defined to have exactly 1 batch dimension and the num_channels is dimension 1
         num_channels = op_shape[1]
         dtype_in = event["args"]["Input type"][input_index]
         stride_input = tuple(event["args"]["Input Strides"][input_index])
         output_mask = [has_output]
-        is_affine = args_input_dims[is_affine_index] is not None
+        is_affine = optional_tensor_passed(args_input_dims[is_affine_index])
         dtype_out = None
         stride_output = None
         return {
@@ -5116,10 +5450,10 @@ class LayerNorm(Normalization):
         # concrete_inputs[2] is a string containg [a, b, c, d]... where a,b,c,d are ints
         # could use ast or json.reads but this is simpler
         num_channels = prod(parse_list(concrete_inputs[1], int))
-        has_bias = args_input_dims[3] is not None
+        has_bias = optional_tensor_passed(args_input_dims[3])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5218,7 +5552,7 @@ class GroupNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5255,7 +5589,7 @@ class GroupNormBwd(Normalization):
         op_shape = tuple(args_input_dims[1])
         dtype_in = event["args"]["Input type"][1]
         stride_input = tuple(event["args"]["Input Strides"][1])
-        is_affine = args_input_dims[5] is not None
+        is_affine = optional_tensor_passed(args_input_dims[4])
         is_training = True
         dtype_out = None
         stride_output = None
@@ -5308,11 +5642,11 @@ class InstanceNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         # The "use_input_stats" argument means that we need to calculate stats from the batch,
         # effectively the same as how we use training in other cases
         # layernorm actually calls batchnorm and sets is_training to use_input_stats
-        is_training = bool(concrete_inputs[5])
+        is_training = parse_bool(concrete_inputs[5])
         dtype_out = None
         stride_output = None
         return {
@@ -5365,7 +5699,7 @@ class RMSNorm(Normalization):
         op_shape = tuple(args_input_dims[0])
         dtype_in = event["args"]["Input type"][0]
         stride_input = tuple(event["args"]["Input Strides"][0])
-        is_affine = args_input_dims[2] is not None
+        is_affine = optional_tensor_passed(args_input_dims[2])
         dtype_out = None
         stride_output = None
         num_channels = prod(parse_list(concrete_inputs[1], int))
@@ -5380,17 +5714,23 @@ class RMSNorm(Normalization):
             "is_training": False,
         }
 
-    # RMS norm is different enough from everything else that we are not using the base implementation
-    # flops is prod(dims that are not part of normalized_shape) * (2 * num_channels + 2) to compute rsqt
-    # multiply rsqt by each elem, then if weight is not null multiply weight by each elem
-    # sample code: https://github.com/pytorch/pytorch/blob/9f1d4f078298856a78e2ef4692061fada6cf567b/torch/_decomp/decompositions.py#L1808
+    # x^2, mean, rsqrt(variance + eps), scale, and the weight multiply when affine.
+    # https://github.com/pytorch/pytorch/blob/9f1d4f078298856a78e2ef4692061fada6cf567b/torch/_decomp/decompositions.py#L1808
+    @staticmethod
+    def flops_func(num_elems, num_channels, is_affine):
+        rows = num_elems / num_channels
+        per_row = num_channels * (
+            op_flops_per_elem("pow")
+            + op_flops_per_elem("mean")
+            + op_flops_per_elem("mul")
+        )
+        per_row += op_flops_per_elem("add") + op_flops_per_elem("rsqrt")
+        if is_affine:
+            per_row += num_channels * op_flops_per_elem("mul")
+        return rows * per_row
+
     def flops(self):
-        non_normalized_elems = self.num_elems / self.num_channels
-        flops = non_normalized_elems * (2 * self.num_channels + 2)  # compute rsqt
-        flops += self.num_elems * (
-            2 if self.is_affine else 1
-        )  # apply weight if affine, apply rms in any case
-        return flops
+        return self.flops_func(self.num_elems, self.num_channels, self.is_affine)
 
     def bytes(self):
         # assume caching works, read input, write output, read weight if affine
@@ -5421,7 +5761,7 @@ class RMSNormBwd(Normalization):
         op_shape = tuple(args_input_dims[1])
         dtype_in = event["args"]["Input type"][1]
         stride_input = tuple(event["args"]["Input Strides"][1])
-        is_affine = args_input_dims[4] is not None
+        is_affine = optional_tensor_passed(args_input_dims[4])
         dtype_out = None
         stride_output = None
         num_channels = prod(parse_list(concrete_inputs[2], int))
@@ -5496,10 +5836,9 @@ class MoEComm:
     category = "MoE_comm_fwd"
     bwd_category = "MoE_comm_bwd"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         self.num_tokens = self.param_details["num_tokens"]
         self.hidden_dim = self.param_details["hidden_dim"]
@@ -5569,10 +5908,9 @@ class CausalConv1d:
     category = "SSM_fwd"
     bwd_category = None
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         input_types = event["args"].get("Input type", [])
         dtype = input_types[0] if input_types else "c10::BFloat16"
@@ -5653,10 +5991,9 @@ class FusedRoPE:
     category = "RoPE_fwd"
     bwd_category = None
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         input_types = event["args"].get("Input type", [])
         dtype = input_types[0] if input_types else "c10::BFloat16"
@@ -5712,16 +6049,16 @@ class CrossEntropy:
       Input Dims[0] = (batch, 1, vocab_size)  — logits
       Input Dims[1] = (batch, 1)              — targets
 
-    FLOPS ≈ 5 × batch × vocab_size (exp + sum + log + subtract + lookup per element).
+    FLOPS: exp, sum, log, and subtract per logit, from ``OP_FLOPS_PER_ELEM``.
+    The target lookup moves no arithmetic.
     """
 
     category = "CrossEntropy_fwd"
     bwd_category = None
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         input_types = event["args"].get("Input type", [])
         dtype = input_types[0] if input_types else "c10::BFloat16"
@@ -5742,7 +6079,13 @@ class CrossEntropy:
 
     def flops(self):
         p = self.param_details
-        return 5 * p["batch"] * p["vocab_size"]
+        per_logit = (
+            op_flops_per_elem("exp")
+            + op_flops_per_elem("sum")
+            + op_flops_per_elem("log")
+            + op_flops_per_elem("sub")
+        )
+        return per_logit * p["batch"] * p["vocab_size"]
 
     def bytes(self):
         if self.bpe is None:
@@ -5809,10 +6152,9 @@ class MambaSSD:
     category = "SSM_fwd"
     bwd_category = "SSM_bwd"
 
-    def __init__(self, event, arch=None, python_path=None, **kwargs):
+    def __init__(self, event, arch=None, **kwargs):
         self.event = event
         self.arch = arch
-        self.python_path = python_path
         self.param_details = self.get_param_details(event)
         input_types = event["args"].get("Input type", [])
         dtype = input_types[0] if input_types else "c10::BFloat16"
@@ -6271,10 +6613,10 @@ class hipblaslt_gemm_fp4(GEMM):
         assert (
             bpeA is not None and bpeB is not None
         ), f"Data types of A and B are not supported: {dtype_A_B}"
-        # FP4 operand bytes use the packed shape directly (bpe=1, K_packed=K/2).
-        # GEMM.bytes_func computes M*K*bpe + K*N*bpe; for the FP4 path we
-        # bypass it and compute bytes explicitly so we can fold in the
-        # E8M0 block-wise scales which add ~3% to the operand bandwidth.
+        # K is the unpacked element count. A traced Float4 element is one
+        # byte, so operand bytes use the packed shape (K_packed = K/2).
+        # GEMM.bytes_func cannot fold in the E8M0 block scales, which add
+        # about 3% to the operand bandwidth.
         M, N, K = self.M, self.N, self.K
         block = self.MXFP4_BLOCK_SIZE
         scales_per_row = (K + block - 1) // block
@@ -6399,13 +6741,6 @@ class aiter_gemm_a4w4(GEMM):
     The internal `aiter::_gemm_a4w4_asm` cpu_op (the leaf launching the GPU
     kernel) uses the same first 4 slots plus an output tensor at slot 4;
     both events share this class. See `op_to_perf_model_class_map`.
-
-    `primus_turbo::gemm_fp4_impl` (the dispatcher wrapper around either this
-    op or `hipblaslt_gemm_fp4`) is intentionally NOT registered: it is a
-    pass-through that never launches a kernel of its own, so the tree-perf
-    leaf-walker attributes all GPU time to the inner cpu_op (this class or
-    `hipblaslt_gemm_fp4`) and the dispatcher contributes 0 GPU time to any
-    category breakdown.
     """
 
     @staticmethod
@@ -6460,6 +6795,98 @@ class aiter_gemm_a4w4(GEMM):
         # param_details (dtype_A_B, dtype_scaleA, dtype_scaleB), all of which
         # this class populates identically.
         return hipblaslt_gemm_fp4.bytes(self)
+
+
+class gemm_fp4_impl(GEMM):
+    """
+    primus_turbo::gemm_fp4_impl — MXFP4 GEMM dispatcher.
+
+    When this op appears as the leaf cpu_op (no inner ``hipblaslt_gemm_fp4``
+    or ``aiter_gemm_a4w4`` children), it dispatches directly to the
+    MFMA_F32_32x32x64_F4 matrix instruction on gfx950.
+
+    Dual MXFP4 GEMM: Y[M, N] = dequant(A[M, K]) @ dequant(B[N, K]).T
+    where A and B are FP4 E2M1 packed as Float4_e2m1fn_x2 (two values per byte)
+    with per-32-element E8M0 block scales.
+
+    Roofline calculation -- FLOPs:
+        FLOPs = 2 * M * N * K   (standard GEMM)
+
+    Roofline calculation -- Bytes:
+        bytes_A      = M * K * 0.5                # FP4 packed
+        bytes_B      = N * K * 0.5                # FP4 packed
+        bytes_output = M * N * bpe(output)         # BF16 -> 2 bytes
+        bytes_bias   = N * bpe(bias) if bias
+        bytes_A_scale = dims[1] elems * bpe(types[1])   # E8M0 per-group scales
+        bytes_B_scale = dims[4] elems * bpe(types[4])   # E8M0 per-group scales
+
+    Expected Input Dims from trace:
+        [[M, K//2], [M, K//32], [], [N, K//2], [N, K//32],
+         [], [], [], [], [], [], [N]_or_[], []_or_[M,K//32], []_or_[N,K//32]]
+
+    Expected Input type from trace:
+        [Float4_e2m1fn_x2, Float8_e8m0fnu, Scalar, Float4_e2m1fn_x2,
+         Float8_e8m0fnu, Scalar, ...]
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"].get("Input type", []) or []
+        concrete = event["args"].get("Concrete Inputs", []) or []
+        M = dims[0][0]
+        K_packed = dims[0][1]
+        K = K_packed * 2  # Float4_e2m1fn_x2 packs two FP4 values per byte
+        N = dims[3][0]
+        has_bias = len(dims) > 11 and len(dims[11]) > 0
+        return {
+            "B": 1,
+            "M": M,
+            "N": N,
+            "K": K,
+            "bias": has_bias,
+            "dtype_A_B": (
+                types[0],
+                types[3],
+                concrete[6] if len(concrete) > 6 else None,
+            ),
+            "bias_dtype": types[11] if has_bias else None,
+            "a_scale_shape": tuple(dims[1]),
+            "b_scale_shape": tuple(dims[4]),
+            "scale_dtype": types[1],
+            "has_out_scales": (len(dims) > 12 and dims[12] and len(dims[12]) > 0),
+        }
+
+    def bytes(self, bpe_mat1=None, bpe_mat2=None, bpe_bias=None, bpe_output=None):
+        dtype_A_B = self.param_details["dtype_A_B"]
+        M, N, K = self.M, self.N, self.K
+        bpe_A = name2bpe(dtype_A_B[0])
+        bpe_B = name2bpe(dtype_A_B[1])
+        bpe_output = scalar_type_bpe(dtype_A_B[2])
+        bytes_A = M * (K // 2) * bpe_A
+        bytes_B = N * (K // 2) * bpe_B
+        bytes_output = M * N * bpe_output
+        bytes_bias = (
+            N * name2bpe(self.param_details["bias_dtype"])
+            if self.param_details["bias"]
+            else 0
+        )
+        bpe_scale = name2bpe(self.param_details["scale_dtype"])
+        bytes_a_scale = prod(self.param_details["a_scale_shape"]) * bpe_scale
+        bytes_b_scale = prod(self.param_details["b_scale_shape"]) * bpe_scale
+        return (
+            bytes_A
+            + bytes_B
+            + bytes_output
+            + bytes_bias
+            + bytes_a_scale
+            + bytes_b_scale
+        )
+
+    def get_compute_precision(self):
+        return torch_dtype_map(
+            "mxfp4"
+        )  # Compute precision not in trace; determined by GPU MFMA instruction selection.
 
 
 __all__ = [name for name in globals() if not name.startswith("_")]

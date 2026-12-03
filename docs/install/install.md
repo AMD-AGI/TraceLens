@@ -25,7 +25,7 @@ Confirm you have the following before installing TraceLens.
   by the profiling tools that *produce* the traces (for example, `rocprofv3`).
   See the [compatibility matrix](../reference/compatibility.md) for details.
 
-- Python 3.6 or later (3.10 recommended). Confirm your version:
+- Python 3.10 or later. Confirm your version:
 
   ```bash
   python3 --version
@@ -66,6 +66,36 @@ suite. The `[dev]` extra installs the development and test dependencies, and
 git clone https://github.com/AMD-AGI/TraceLens.git && cd TraceLens
 pip install -e '.[dev,jax]'
 python -m pytest tests/ -v
+```
+
+### Optional: Visualizer (Model Explorer export)
+
+Install the CPU-only LLM architecture visualizer and its `huggingface_hub`
+dependency with the `[Visualizer]` extra:
+
+```bash
+pip install -e ".[Visualizer]"
+```
+
+The extra installs the current CPU PyTorch wheel from the PyTorch CPU index.
+PyPI's `torch` package is the CUDA build, which this extra does not use.
+
+This installs the `TraceLens.ModelUtils` and `TraceLens.Visualizer.model_explorer_export` packages and adds these commands to your `PATH`:
+
+- `visualize_model_in_explorer` (alias: `TraceLens_visualize_model_in_explorer`), the Model Explorer export
+- `TraceLens_model_roofline_projection`, the trace-free roofline projection
+- `TraceLens_e2e_roofline_plot`, the end-to-end roofline figure from a projection and a profile
+
+See `TraceLens/Visualizer/README.md` for the export CLI. The
+model visualizer agent that drives this command is
+`TraceLens/Agent/Visualizer/`; see
+[Visualize a model](../how-to/visualize-model.md).
+
+For development on the visualizer, combine extras:
+
+```bash
+pip install -e ".[Visualizer,dev]"
+python3 -m pytest tests/Visualizer/ tests/ModelUtils/
 ```
 
 ## Optional: `traceconv` for `.pftrace` input

@@ -13,21 +13,16 @@ from . import (
     moe_perf_model_extensions,
     attention_perf_model_extensions,
     perf_model_extensions,
+    primus_flux_perf_model_extensions,
     rmsnorm_perf_model_extensions,
     custom_collectives_perf_model_extensions,
     gsplat_perf_model_extensions,
 )
 
 
-def get_pseudo_op_mappings():
-    """
-    Return a dictionary mapping pseudo-op names to their performance model classes.
-
-    Returns:
-        dict: Mapping of pseudo-op names to performance model classes
-    """
-
-    pseudo_op_mappings = {
+def _get_moe_mappings():
+    """MoE op registrations."""
+    return {
         # MoE pseudo ops - Fused
         "pseudo_op::moe_aiter_fused_1stage": moe_perf_model_extensions.moe_aiter_fused_1stage,
         # MoE aiter 2 stage (cktile)
@@ -50,10 +45,24 @@ def get_pseudo_op_mappings():
         "pseudo_op::moe_flydsl_stage2": moe_perf_model_extensions.moe_flydsl_stage2,
         "sglang_profiler::fused_moe_triton_kernels_invoke_fused_moe_kernel": moe_perf_model_extensions.moe_triton_invoke_grouped_gemm,
         "aiter::biased_grouped_topk_hip": moe_perf_model_extensions.BiasedGroupedTopk,
+        "sglang_profiler::topk__post_process_topk_ids": moe_perf_model_extensions.sglang_fused_append_shared_experts,
         "aiter::moe_sorting_fwd": moe_perf_model_extensions.MoeSortScatterGather,
         "aiter::mxfp4_moe_sort_hip": moe_perf_model_extensions.MoeSortScatterGather,
-        # Attention pseudo ops
+        "sglang_profiler::moe_sorting_small__run_small_sort": moe_perf_model_extensions.SglangMoeSortingSmall,
+        "sglang_profiler::fused_moe_triton_kernels_fused_append_shared_experts": moe_perf_model_extensions.sglang_fused_append_shared_experts,
+        "aiter::_opus_moe_stage1_a8w4_fwd_raw": moe_perf_model_extensions.moe_opus_stage1_a8w4,
+        "aiter::moe_sorting_opus_fwd": moe_perf_model_extensions.moe_sorting_opus_fwd,
+        "aiter::topk_softplus": perf_model_extensions.topk_softplus,
+        "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
+        "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,
+    }
+
+
+def _get_attention_mappings():
+    """Attention op registrations."""
+    return {
         "vllm::unified_attention_with_output": attention_perf_model_extensions.vllm_unified_attention_with_output,
+        "vllm::rocm_aiter_sparse_attn_indexer": attention_perf_model_extensions.rocm_aiter_sparse_attn_indexer,
         "aiter::mha_varlen_fwd": attention_perf_model_extensions.mha_varlen_fwd,
         # Prefer the annotation-aware inference extension when annotations are
         # present; it falls back to the core SDPA model for plain training rows.
@@ -63,20 +72,39 @@ def get_pseudo_op_mappings():
         "pseudo_mla_decode_fwd": attention_perf_model_extensions.mla_decode_fwd,
         "pseudo_mla_prefill_fwd": attention_perf_model_extensions.pseudo_mla_prefill_fwd,
         "aiter::pa_decode_gluon": attention_perf_model_extensions.pa_decode_gluon,
+        "aiter::mla_decode_v4_asm": attention_perf_model_extensions.mla_decode_v4_asm,
+        "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)": attention_perf_model_extensions.mla_decode_v4_stage2_asm,
+        "pseudo_vllm_sparse_attn_decode": attention_perf_model_extensions.vllm_sparse_attn_decode,
         # DeepSeek-V4 sparse paged decode (mode-specific pseudo ops)
         "pseudo_v4_paged_decode_swa": attention_perf_model_extensions.pseudo_v4_paged_decode_swa,
         "pseudo_v4_paged_decode_csa": attention_perf_model_extensions.pseudo_v4_paged_decode_csa,
         "pseudo_v4_paged_decode_hca": attention_perf_model_extensions.pseudo_v4_paged_decode_hca,
         "aiter::pa_sparse_prefill_opus_fwd": attention_perf_model_extensions.pa_sparse_prefill_opus_fwd,
         "sglang_profiler::tilelang_kernel_tilelang_sparse_fwd": attention_perf_model_extensions.mla_tilelang_sparse_fwd,
-        ## Misc ops
+        "sgl_kernel::fast_topk_transform_fused": attention_perf_model_extensions.sgl_kernel_fast_topk_transform_fused,
+        "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
+        "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
+        # DeepSeek-V4 MXFP4 indexer logits
+        "aiter::_fwd_sched_raw": attention_perf_model_extensions.pa_mqa_logits_mxfp4,
+        "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
+        "sgl_kernel::fast_topk": attention_perf_model_extensions.sgl_kernel_fast_topk,
+        "fused_k_norm_rope_q_flashmla": attention_perf_model_extensions.fused_k_norm_rope_q_flashmla,
+        # FlydSL Flash Attention (Flux v26.7 training)
+        "flux_flydsl::attn_fwd": primus_flux_perf_model_extensions.flux_flydsl_attn_fwd,
+        "flux_flydsl::attn_fwd_split": primus_flux_perf_model_extensions.flux_flydsl_attn_fwd_split,
+        "flux_flydsl::attn_bwd": primus_flux_perf_model_extensions.flux_flydsl_attn_bwd,
+        "flux_flydsl::attn_bwd_split": primus_flux_perf_model_extensions.flux_flydsl_attn_bwd_split,
+    }
+
+
+def _get_gemm_mappings():
+    """GEMM and quantized GEMM op registrations."""
+    return {
         "aiter::batched_gemm_a16wfp4_": perf_model_extensions.batched_gemm_a16wfp4,
-        "aiter::dynamic_per_token_scaled_quant": perf_model_extensions.per_group_quant,
-        "aiter::dynamic_per_group_scaled_quant": perf_model_extensions.per_group_quant,
-        "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
-        "aiter::mixed_sample_outer_exponential": perf_model_extensions.mixed_sample_outer_exponential,
         "sglang_profiler::fp8_utils_gemm_a8w8_blockscale": perf_model_extensions.gemm_a8w8_blockscale,
         "sglang_profiler::gemm_a8w8_blockscale_gemm_a8w8_blockscale": perf_model_extensions.gemm_a8w8_blockscale,
+        "sglang_profiler::gemm_a8w8_blockscale_gemm_a8w8_blockscale_preshuffle": perf_model_extensions.gemm_a8w8_blockscale_preshuffle,
+        "aiter::gemm_a8w8_blockscale_bpreshuffle": perf_model_extensions.gemm_a8w8_blockscale_bpreshuffle,
         "vllm::rocm_aiter_triton_gemm_a8w8_blockscale": perf_model_extensions.gemm_a8w8_blockscale,
         "aiter::gemm_a8w8_blockscale_ck": perf_model_extensions.gemm_a8w8_blockscale,
         "aiter::gemm_a8w8_blockscale_cktile": perf_model_extensions.gemm_a8w8_blockscale,
@@ -88,76 +116,136 @@ def get_pseudo_op_mappings():
         "aiter::gemm_a8w8_bpreshuffle_ck": perf_model_extensions.gemm_a8w8_blockscale,
         "aiter::gemm_a8w8_bpreshuffle": perf_model_extensions.gemm_a8w8_blockscale,
         "vllm::_rocm_aiter_preshuffled_per_token_w8a8_gemm": perf_model_extensions.gemm_a8w8_blockscale,
+        "aiter::_gemm_a8w8_blockscale_bpreshuffle_asm": perf_model_extensions.gemm_a8w8_blockscale,
         "vllm::rocm_unquantized_gemm": perf_model_extensions.vllm_rocm_unquantized_gemm,
         "aiter::gemm_a16w16": perf_model_extensions.gemm_a16w16,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip,
+        "aiter::fused_dynamic_mx_quant_moe_sort_hip_bounded": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip_bounded,
+        "aiter::_opus_bmm_a8w8_mxscale_raw": perf_model_extensions.opus_bmm_a8w8_mxscale_raw,
+        "aiter::batched_gemm_a8w8_mxscale_bpreshuffle": perf_model_extensions.batched_gemm_a8w8_mxscale_bpreshuffle,
+        "aiter::_mxfp8_mxfp8_gemm_asm": perf_model_extensions.mxfp8_mxfp8_gemm_asm,
         "aiter::fused_qk_rope_concat_and_cache_mla": perf_model_extensions.fused_qk_rope_concat_and_cache_mla,
         "aiter::gemm_a16w16_atomic_": perf_model_extensions.gemm_a16w16_atomic_,
         "aiter::_gemm_a16w16_asm": perf_model_extensions.gemm_a16w16_asm,
         "sglang_profiler::gemm_kernels_flydsl_hgemm": perf_model_extensions.gemm_a16w16_atomic_,
         "aiter::gemm_afp4wfp4_": perf_model_extensions.gemm_afp4wfp4,
+        "aiter::_opus_bmm_a8w8_mxscale_raw": perf_model_extensions.opus_bmm_a8w8_mxscale_raw,
         "sglang_profiler::batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant_batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant": perf_model_extensions.batched_gemm_a8w8,
-        ## Quantization ops
-        "vllm::triton_per_token_group_quant_fp8": perf_model_extensions.vllm_triton_per_token_group_quant_fp8,
-        "sglang_profiler::fused_mxfp4_quant_fused_flatten_mxfp4_quant": perf_model_extensions.fused_flatten_mxfp4_quant,
-        "aiter::dynamic_per_tensor_quant": perf_model_extensions.per_group_quant,
-        ## RoPE ops
-        "aiter::rope_cached_positions_2c_fwd_impl": perf_model_extensions.aiter_rope_cached_positions_2c_fwd_impl,
-        "sgl_kernel::rotary_embedding": perf_model_extensions.sgl_kernel_rotary_embedding,
-        ## Activation ops
-        "aiter::silu_and_mul": perf_model_extensions.aiter_silu_and_mul,
-        "_C::silu_and_mul": perf_model_extensions.aiter_silu_and_mul,
-        "sgl_kernel::silu_and_mul": perf_model_extensions.sgl_kernel_silu_and_mul,
-        "aiter::gelu_and_mul": perf_model_extensions.aiter_gelu_and_mul,
-        "aiter::gelu_tanh_and_mul": perf_model_extensions.aiter_gelu_tanh_and_mul,
-        ## RMSNorm ops
+        "primus_turbo::gemm_fp4_impl": _core_perf_model.gemm_fp4_impl,
+        "primus_turbo::grouped_gemm_fp4_glu_impl": _core_perf_model.primus_turbo_grouped_gemm_fp4_glu,
+        "primus_turbo::grouped_gemm_fp4_impl": _core_perf_model.primus_turbo_grouped_gemm_fp4,
+        "primus_turbo::grouped_gemm_fp4_dglu_impl": _core_perf_model.primus_turbo_grouped_gemm_fp4_dglu,
+        "primus_turbo::grouped_gemm_fp4_variable_k_impl": _core_perf_model.primus_turbo_grouped_gemm_variable_k_fp4,
+        "primus_turbo::grouped_gemm_fp4_variable_k_accum_impl": _core_perf_model.primus_turbo_grouped_gemm_variable_k_accum_fp4,
+        "primus_flux::a6w4_mm_qa": primus_flux_perf_model_extensions.a6w4_mm_qa,
+        "primus_flux::a6w4_mm_qa_prequant_w": primus_flux_perf_model_extensions.a6w4_mm_qa_prequant_w,
+    }
+
+
+def _get_norm_mappings():
+    """RMSNorm and normalization op registrations."""
+    return {
         "aiter::rms_norm": rmsnorm_perf_model_extensions.aiter_rms_norm,
         "aiter::rmsnorm": rmsnorm_perf_model_extensions.aiter_rmsnorm,
         "aiter::rmsnorm2d_fwd_ck": rmsnorm_perf_model_extensions.aiter_rms_norm,
         "aiter::rmsnorm2d_fwd_with_add_ck": rmsnorm_perf_model_extensions.aiter_rmsnorm2d_fwd_with_add_ck,
         "aiter::add_rmsnorm": rmsnorm_perf_model_extensions.aiter_rmsnorm2d_fwd_with_add_ck,
         "aiter::rmsnorm2d_fwd_with_dynamicquant_ck": rmsnorm_perf_model_extensions.aiter_rmsnorm2d_fwd_with_dynamicquant_ck,
+        "aiter::_fused_qk_rmsnorm_kernel": rmsnorm_perf_model_extensions.aiter_fused_qk_rmsnorm,
         "vllm::rocm_aiter_rmsnorm_fp8_group_quant": rmsnorm_perf_model_extensions.vllm_rocm_aiter_rmsnorm_fp8_group_quant,
         "vllm::rocm_aiter_rmsnorm_with_add_fp8_group_quant": rmsnorm_perf_model_extensions.vllm_rocm_aiter_rmsnorm_with_add_fp8_group_quant,
         "vllm::rocm_aiter_triton_add_rmsnorm_pad": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
         "sglang_profiler::fused_mxfp4_quant_fused_rms_mxfp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "aiter::_fuse_rmsnorm_fp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
-        ## Collective ops
+        "sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm": rmsnorm_perf_model_extensions.GroupedGemmaRMSNorm,
+        ## Fused RMSNorm + per-group dynamic FP8 quant.
+        "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
+        "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
+        ## AITER GroupNorm (same math as aten::group_norm, different event layout)
+        "aiter::_groupnorm_run": _core_perf_model.GroupNorm,
+    }
+
+
+def _get_collective_mappings():
+    """Collective communication op registrations."""
+    return {
         "aiter::fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm,
         "aiter::fused_allreduce_rmsnorm_": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
+        "sglang_profiler::communication_op_tensor_model_parallel_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
+        "vllm::rocm_aiter_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
         "_C_custom_ar::all_reduce": custom_collectives_perf_model_extensions.custom_ar_all_reduce,
         "aiter::reduce_scatter": custom_collectives_perf_model_extensions.aiter_reduce_scatter,
         "aiter::all_gather_reg": custom_collectives_perf_model_extensions.aiter_all_gather_reg,
         "sgl_kernel::all_reduce_reg": custom_collectives_perf_model_extensions.sgl_kernel_all_reduce_reg,
         "sgl_kernel::qr_all_reduce": custom_collectives_perf_model_extensions.sgl_kernel_qr_all_reduce,
         "sglang::reg_all_gather_into_tensor": custom_collectives_perf_model_extensions.sgl_kernel_reg_all_gather_into_tensor,
+        "record_param_comms": custom_collectives_perf_model_extensions.record_param_comms_all_reduce,
+        "sglang::inplace_all_reduce": custom_collectives_perf_model_extensions.vllm_all_reduce,
         "_C_custom_ar::qr_all_reduce": custom_collectives_perf_model_extensions.custom_ar_qr_all_reduce,
-        ## GDN attention ops
-        "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
-        "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
-        ## KV cache ops
+        "vllm::all_reduce": custom_collectives_perf_model_extensions.vllm_all_reduce,
+    }
+
+
+def _get_misc_mappings():
+    """Quantization, RoPE, activation, KV cache, and other op registrations."""
+    return {
+        "aiter::dynamic_per_token_scaled_quant": perf_model_extensions.per_group_quant,
+        "aiter::dynamic_per_group_scaled_quant": perf_model_extensions.per_group_quant,
+        "aiter::mixed_sample_outer_exponential": perf_model_extensions.mixed_sample_outer_exponential,
+        "aiter::fused_dynamic_mx_quant_moe_sort_hip": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip,
+        "aiter::fused_dynamic_mx_quant_moe_sort_hip_bounded": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip_bounded,
+        "aiter::fused_qk_rope_concat_and_cache_mla": perf_model_extensions.fused_qk_rope_concat_and_cache_mla,
+        "vllm::triton_per_token_group_quant_fp8": perf_model_extensions.vllm_triton_per_token_group_quant_fp8,
+        "sglang_profiler::fused_mxfp4_quant_fused_flatten_mxfp4_quant": perf_model_extensions.fused_flatten_mxfp4_quant,
+        "aiter::dynamic_per_tensor_quant": perf_model_extensions.per_group_quant,
+        "aiter::rope_cached_positions_2c_fwd_impl": perf_model_extensions.aiter_rope_cached_positions_2c_fwd_impl,
+        "sgl_kernel::rotary_embedding": perf_model_extensions.sgl_kernel_rotary_embedding,
+        "aiter::silu_and_mul": perf_model_extensions.aiter_silu_and_mul,
+        "_C::silu_and_mul": perf_model_extensions.aiter_silu_and_mul,
+        "sgl_kernel::silu_and_mul": perf_model_extensions.sgl_kernel_silu_and_mul,
+        "aiter::gelu_and_mul": perf_model_extensions.aiter_gelu_and_mul,
+        "aiter::gelu_tanh_and_mul": perf_model_extensions.aiter_gelu_tanh_and_mul,
         "sglang::store_cache": perf_model_extensions.sglang_store_cache,
         "aiter::fused_qk_rope_cat_and_cache_mla": perf_model_extensions.aiter_fused_qk_rope_cat_and_cache_mla,
-        "sglang_profiler::fused_moe_triton_kernels_fused_append_shared_experts": moe_perf_model_extensions.sglang_fused_append_shared_experts,
+        "sglang_profiler::fused_bmm_rope_kv_cache_fused_fp8_bmm_rope_cat_and_cache_mla": perf_model_extensions.fused_fp8_bmm_rope_cat_and_cache_mla,
         "sglang_profiler::quant_dynamic_mxfp4_quant": perf_model_extensions.sglang_quant_dynamic_mxfp4_quant,
         "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": perf_model_extensions.aiter_fused_dynamic_mxfp4_quant_moe_sort_hip,
         "aiter::dynamic_per_group_scaled_quant_fp4": perf_model_extensions.aiter_dynamic_per_group_scaled_quant_fp4,
-        "aiter::_gemm_a8w8_blockscale_bpreshuffle_asm": perf_model_extensions.gemm_a8w8_blockscale,
         "aiter::mhc_post": perf_model_extensions.mhc_post,
+        "sglang_profiler::hc_combine_hc_combine_split": perf_model_extensions.sglang_hc_combine_split,
         "aiter::mhc_pre_gemm_sqrsum": perf_model_extensions.mhc_pre_gemm_sqrsum,
         "aiter::mhc_pre_big_fuse_rmsnorm": perf_model_extensions.mhc_pre_big_fuse_rmsnorm,
         "aiter::mhc_fused_post_pre_gemm_sqrsum": perf_model_extensions.mhc_fused_post_pre_gemm_sqrsum,
-        "aiter::topk_softplus": perf_model_extensions.topk_softplus,
-        ## Fused RMSNorm + per-group dynamic FP8 quant.
-        "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
-        ## AITER GroupNorm (same math as aten::group_norm, different event layout)
-        "aiter::_groupnorm_run": _core_perf_model.GroupNorm,
         ## gsplat 3DGS autograd ops (carry tensor shapes in the trace);
         # projection/intersect kernels are matched by substring in torch_op_mapping.
         "_SphericalHarmonics": gsplat_perf_model_extensions.gsplat_spherical_harmonics,
         "_RasterizeToPixels": gsplat_perf_model_extensions.gsplat_rasterize_to_pixels,
+        "primus_flux::quantize_mxfp4_h16_dual": primus_flux_perf_model_extensions.quantize_mxfp4_h16_dual,
+        ## Muse-Spark: launcher_shapes:: cpu_ops recorded by the shape profiler.
+        "launcher_shapes::muse_extend_attention": attention_perf_model_extensions.muse_extend,
+        "launcher_shapes::muse_extend_attention_fly": attention_perf_model_extensions.muse_extend_fly,
+        "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton": rmsnorm_perf_model_extensions.fused_norm_residual_triton,
+        "launcher_shapes::bf16_splitk_gemm_partials": perf_model_extensions.bf16_splitk_gemm_partials,
+        "launcher_shapes::compact_a4_experts": moe_perf_model_extensions.compact_a4_experts,
+        # Stage-1 kernel of launcher_shapes::run_a4w4 (moe_flydsl_pseudo_ops.py).
+        "pseudo_op::mfma_moe1_silu_mul": moe_perf_model_extensions.mfma_moe1_silu_mul,
     }
 
+
+def get_pseudo_op_mappings():
+    """
+    Return a dictionary mapping pseudo-op names to their performance model classes.
+
+    Returns:
+        dict: Mapping of pseudo-op names to performance model classes
+    """
+    pseudo_op_mappings = {}
+    pseudo_op_mappings.update(_get_moe_mappings())
+    pseudo_op_mappings.update(_get_attention_mappings())
+    pseudo_op_mappings.update(_get_gemm_mappings())
+    pseudo_op_mappings.update(_get_norm_mappings())
+    pseudo_op_mappings.update(_get_collective_mappings())
+    pseudo_op_mappings.update(_get_misc_mappings())
     return pseudo_op_mappings
 
 
@@ -173,29 +261,31 @@ def get_pseudo_op_category_only_mappings():
     """
 
     return {
-        # MoE sorting / permutation auxiliary kernels.
-        # Reference: aiter/aiter/ops/triton/moe_op_mxfp4.py (mxfp4_moe_sort_hip,
-        # fused_dynamic_mxfp4_quant_moe_sort_hip). Memory-bound shuffle/sort ops
-        # with negligible FLOPs; we only classify them.
+        # MoE sort/permutation aux kernels (aiter moe_op_mxfp4.py); memory-bound, negligible FLOPs, classify only.
         "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": "MoE_aux",
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
         "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::get_mla_metadata_v1": "InferenceAttention",
-        # DeepSeek-V4 sparse-attention indexer (lightning indexer + top-k). Its
-        # FLOPs/bytes depend on the per-forward KV context length, which is not
-        # present in the trace Input Dims, so it is classified only (no roofline).
-        # Reference: ATOM/atom/model_ops/module_dispatch_ops.py (indexer_score_topk),
-        # aiter kernel cp_gather_indexer_k_quant_cache_kernel.
+        # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
         "aiter::indexer_score_topk": "InferenceAttention",
-        # DeepSeek-V4 attention synthetic child ops with FIXED names (no shape
-        # params).
+        # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
+        "sglang_profiler::topk_topk_transform_paged_v2": "InferenceAttention",
+        # vLLM per-row top-k walks logits[row, 0:seq_len] where seq_len is a device tensor, so classify only.
+        "_C::top_k_per_row_decode": "InferenceAttention",
+        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, false, true>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, true, false>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
+        # Shapeless graph-launch orphan of the vLLM all-reduce; the tensor-bearing parent is modeled.
+        "hipGraphLaunch->void aiter::ar_ll_gfx9<std::bfloat16_t, 8, 256>(std::bfloat16_t* const*, std::bfloat16_t*, std::bfloat16_t const*, unsigned long, int, unsigned int*, unsigned long) [clone .kd] (Synthetic Op)": "CustomCollective",
+        # Fallback when the sparse partial/reduce kernels have no tensor-bearing python parent.
+        "hipModuleLaunchKernel->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
+        # DeepSeek-V4 attention synthetic child ops with fixed names (no shape params).
         "aiter::v4_attention_with_output->_inverse_rope_gptj_kernel (Synthetic Op)": "FusedRoPE",
         "aiter::v4_attention_with_output->_update_compressor_states_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::v4_attention_with_output->_swa_write_kernel (Synthetic Op)": "InferenceAttention",
-        # DeepSeek-V4 attention synthetic child ops whose names embed shape/
-        # template params (D512/D128, H32/H64, RD64, KB32, NW4/NW8, ...). Listed
-        # by exact full name; add new shape variants here as they appear in
-        # traces. Reference: ATOM flydsl v4 attention kernels.
+        # DeepSeek-V4 attention synthetic child ops with shape/template params in the name; add new variants as they appear (ATOM flydsl v4 attention kernels).
         "aiter::v4_attention_with_output->qk_norm_rope_H32_D512_RD64_flydsl (Synthetic Op)": "FusedRoPE",
         "aiter::v4_attention_with_output->qk_norm_rope_H64_D512_RD64_flydsl (Synthetic Op)": "FusedRoPE",
         "aiter::v4_attention_with_output->hca_norm_rope_scatter_D512_RD64_R128_KB1_rmsbf16_flydsl (Synthetic Op)": "FusedRoPE",
@@ -203,8 +293,7 @@ def get_pseudo_op_category_only_mappings():
         "aiter::v4_attention_with_output->fused_compress_attn_D128_RD64_R4_OVL_SS8_KB32_Q_ue8m0_psh_rmsbf16_pf_flydsl (Synthetic Op)": "InferenceAttention",
         "aiter::v4_attention_with_output->hca_compress_forward_D512_R128_NW4_SL256_S128_flydsl (Synthetic Op)": "InferenceAttention",
         "aiter::v4_attention_with_output->hca_compress_forward_D512_R128_NW8_SL128_S128_flydsl (Synthetic Op)": "InferenceAttention",
-        # DeepSeek-V4 fused all-gather (custom collective); one entry per world
-        # size (template arg). Add new world sizes/dtypes here as needed.
+        # DeepSeek-V4 fused all-gather (custom collective); one entry per world size/dtype template arg, add new variants as needed.
         "aiter::allgather_lastdim<std::bfloat16_t, 2>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int, int, int) (Synthetic Op)": "CustomCollective",
         "aiter::allgather_lastdim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int, int, int) (Synthetic Op)": "CustomCollective",
     }

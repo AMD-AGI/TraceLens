@@ -24,6 +24,8 @@ subtrees:
   - file: how-to/generate-reports
     title: Generate reports
     entries:
+    - file: how-to/generate-perf-report-from-config
+      title: Reports from a YAML config
     - file: how-to/generate-perf-report-pytorch
       title: PyTorch performance report
     - file: how-to/generate-perf-report-pytorch-inference
@@ -38,6 +40,10 @@ subtrees:
       title: Collective-communication report
     - file: how-to/compare-perf-reports
       title: Compare performance reports
+  - file: how-to/split-traces
+    title: Split traces into iterations, steady state, and phases
+  - file: how-to/analyze-idle-time
+    title: Analyze GPU idle time
   - file: how-to/compare-traces
     title: Compare two traces
   - file: how-to/event-replay
@@ -50,12 +56,18 @@ subtrees:
     title: Index a corpus of traces
   - file: how-to/perf-model-without-trace
     title: Model op performance without a trace
+  - file: how-to/generate-model-roofline-projection
+    title: Project a model's roofline from its checkpoint
   - file: how-to/nccl-analysis
     title: Analyze collective communication
   - file: how-to/origami-integration
     title: Estimate kernel times with Origami
+  - file: how-to/map-kernel-source
+    title: Map a GPU kernel to its source
   - file: how-to/agent
     title: Agentic performance analysis with the TraceLens Agent
+  - file: how-to/visualize-model
+    title: Visualize a model with the TraceLens Agent
 
 - caption: Concepts
   entries:
@@ -78,6 +90,8 @@ subtrees:
     title: API reference
   - file: reference/perf-report-columns
     title: Performance report columns
+  - file: reference/idle-time-columns
+    title: Idle time sheets
   - file: reference/trace-index-schema
     title: TraceIndex catalog schema
   - url: https://rocm.docs.amd.com/projects/hyperloom/en/latest/index.html

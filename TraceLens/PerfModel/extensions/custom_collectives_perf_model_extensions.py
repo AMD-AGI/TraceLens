@@ -9,7 +9,8 @@ Performance models for custom collective operation extensions.
 """
 
 from math import prod
-from TraceLens.PerfModel.utils import name2bpe
+from TraceLens.PerfModel.perf_model import RMSNorm
+from TraceLens.PerfModel.utils import dense_counted_tensor, name2bpe
 
 
 class CustomCollective:
@@ -38,7 +39,7 @@ class aiter_fused_allreduce_rmsnorm(CustomCollective):
     Bytes: memory traffic per GPU (read inp+res_inp+weight, write res_out+out).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -60,13 +61,10 @@ class aiter_fused_allreduce_rmsnorm(CustomCollective):
         }
 
     def flops(self):
-        # Residual add: num_elems (allreduced_inp + res_inp -> res_out)
-        add_flops = self.num_elems
-        # RMSNorm (affine=True, training=False) — same formula as RMSNorm.flops()
-        non_norm_elems = self.num_elems // self.num_channels
-        rms_flops = non_norm_elems * (2 * self.num_channels + 2)  # compute rsqrt
-        rms_flops += self.num_elems * 2  # apply weight
-        return add_flops + rms_flops
+        # Residual add, then the same affine RMSNorm the standalone model prices.
+        return self.num_elems + RMSNorm.flops_func(
+            self.num_elems, self.num_channels, True
+        )
 
     def bytes(self):
         # memory traffic per GPU (inter-GPU allreduce bandwidth is separate)
@@ -128,7 +126,7 @@ class custom_ar_all_reduce(CustomCollective):
     Bytes: memory traffic per GPU (read inp + write out).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -152,6 +150,36 @@ class custom_ar_all_reduce(CustomCollective):
 
     def bytes(self):
         # memory traffic per GPU: read inp + write out
+        return 2 * self.num_elems * self.bpe_in
+
+
+class vllm_all_reduce(custom_ar_all_reduce):
+    """HBM bytes of the local BF16 shard read and the reduced shard write; peer and IPC traffic are omitted."""
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+        shape = self.param_details["op_shape"]
+        self.num_elems = prod(shape) if shape else 0
+        self.bpe_in = name2bpe(self.param_details["dtype_in"]) if shape else None
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"].get("Input type") or []
+        shape = tuple(dims[0]) if dims and dims[0] else ()
+        return {
+            "op_shape": shape,
+            "dtype_in": types[0] if types else "",
+            "stride_input": (),
+        }
+
+    def bytes(self):
+        if not self.num_elems or self.bpe_in is None:
+            return None
+        if not dense_counted_tensor(self.event, (0,)):
+            return None
         return 2 * self.num_elems * self.bpe_in
 
 
@@ -272,7 +300,7 @@ class aiter_reduce_scatter(CustomCollective):
     Bytes: memory traffic per GPU (read inp + write out).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -319,7 +347,7 @@ class aiter_all_gather_reg(CustomCollective):
     Bytes: memory traffic per GPU (read inp shard + write full out).
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -385,7 +413,7 @@ class sgl_kernel_reg_all_gather_into_tensor(CustomCollective):
         for the per-rank `op_shape` (shard). dtype is taken from Input type[0].
     """
 
-    def __init__(self, event, arch=None, python_path=None):
+    def __init__(self, event, arch=None):
         self.event = event
         self.arch = arch
         self.param_details = self.get_param_details(event)
@@ -409,3 +437,44 @@ class sgl_kernel_reg_all_gather_into_tensor(CustomCollective):
 
     def bytes(self):
         return (self.num_elems + self.num_elems_out) * self.bpe_in
+
+
+class record_param_comms_all_reduce(custom_ar_all_reduce):
+    """
+    Performance model for record_param_comms (torch.distributed collective wrapper).
+
+    PyTorch records one such event for every c10d collective, with its metadata in
+    named args: "Collective name", "dtype", "In msg nelems". Only "allreduce" is
+    modeled; other collectives raise NotImplementedError.
+
+    Expected args from trace (allreduce):
+        {"Collective name": "allreduce", "dtype": "BFloat16",
+         "In msg nelems": 5242880, ...}
+
+    flops/bytes inherited from custom_ar_all_reduce (FLOPs=0; bytes per GPU =
+    2 * num_elems * bpe_in for the local read+write).
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        args = event["args"]
+        return {
+            "collective": args.get("Collective name"),
+            "op_shape": (args.get("In msg nelems"),),
+            "dtype_in": args.get("dtype"),
+            "stride_input": (),
+        }
+
+    def _check_all_reduce(self):
+        if self.param_details["collective"] != "allreduce":
+            raise NotImplementedError(
+                f"{self.param_details['collective']} is not modeled"
+            )
+
+    def flops(self):
+        self._check_all_reduce()
+        return super().flops()
+
+    def bytes(self):
+        self._check_all_reduce()
+        return super().bytes()
