@@ -24,6 +24,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 from ..PerfModel.jax_op_mapping import jax_op_to_perf_model_class_map
+from ..PerfModel.trace_constants import NO_TRACE_CONSTANTS
 from ..PerfModel.torch_op_mapping import (
     categorize_torch_op,
     get_perf_model_category,
@@ -176,7 +177,11 @@ def get_max_achievable_tflops(perf_model, arch):
 
 
 def _perf_model_init_kwargs(
-    perf_model_class, event, arch, inductor_cache_dir=None, trace_constants=None
+    perf_model_class,
+    event,
+    arch,
+    inductor_cache_dir=None,
+    trace_constants=NO_TRACE_CONSTANTS,
 ):
     """
     Build keyword args for perf model construction. Only passes
@@ -320,7 +325,7 @@ class TreePerfAnalyzer:
         metadata_events=None,
         kernel_metadata_keyword_filters=None,
         enable_origami_sdpa_tile=False,
-        trace_constants=None,
+        trace_constants=NO_TRACE_CONSTANTS,
     ):
         self.jax = jax
         self.GPUEventAnalyser = GPUEventAnalyser if not jax else JaxGPUEventAnalyser

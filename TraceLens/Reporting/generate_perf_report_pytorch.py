@@ -509,7 +509,7 @@ def generate_perf_report_pytorch(
         enable_origami_gemm=enable_origami_gemm,
         inductor_cache_dir=inductor_cache_dir,
         enable_origami_sdpa_tile=enable_origami_sdpa_tile,
-        trace_constants=TraceConstants.from_model(model) if model else None,
+        trace_constants=TraceConstants.from_model(model),
     )
 
     ## Apply annotation for vLLM eager and replay phase

@@ -54,6 +54,16 @@ def test_get_reads_declared_keys():
     assert constants.as_dict() == {"HeadDim": 512, "IndexTopK": 1024}
 
 
+def test_get_ignores_values_that_are_not_integers():
+    constants = TraceConstants(
+        {"sliding_window": False, "index_topk": [512, 1024], "head_dim": {"q": 128}}
+    )
+    assert constants.get(SlidingWindow) is None
+    assert constants.get(IndexTopK) is None
+    assert constants.get(HeadDim) is None
+    assert constants.as_dict() == {}
+
+
 def test_new_constant_needs_only_its_class():
     class Vocab(TraceConstant):
         CONFIG_KEY = "vocab_size"

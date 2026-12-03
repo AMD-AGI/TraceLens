@@ -455,6 +455,19 @@ class TestAttentionExtensions:
         )
         assert ratio_4.param_details["H_K"] == 2
         assert ratio_4.d_k == 128
+        # One value head per rank (TP 32 of a 16-key / 32-value-head model) leaves
+        # fewer than one key head per rank: no perf instead of dividing by zero.
+        one_v_head = dict(event, args=dict(event["args"]))
+        one_v_head["args"]["Input Dims"] = [
+            [64, 1536],
+            [64, 1],
+            [64, 1],
+            [64, 1, 128],
+            [],
+        ]
+        tp32 = gdn_attention_core(one_v_head, trace_constants=QWEN3_NEXT_CONSTANTS)
+        assert tp32.param_details["_no_perf"] is True
+        assert tp32.flops() is None
 
 
 class TestPerfModelExtensions:

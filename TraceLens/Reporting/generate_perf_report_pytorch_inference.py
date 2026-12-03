@@ -490,7 +490,7 @@ def generate_perf_report_pytorch(
         gpu_arch_platform=gpu_arch_platform,
         gpu_arch=gpu_arch,
     )
-    trace_constants = TraceConstants.from_model(model) if model else None
+    trace_constants = TraceConstants.from_model(model)
     add_python_func = (
         True
         if (

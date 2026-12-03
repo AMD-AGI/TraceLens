@@ -8,7 +8,7 @@ import warnings
 
 import pytest
 
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.TraceUtils.utils.trace_check import Status
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
@@ -1008,7 +1008,7 @@ class TestTraceConstantsAvailable:
         return _build_tree(events)
 
     @staticmethod
-    def _findings(tree, constants=None):
+    def _findings(tree, constants=NO_TRACE_CONSTANTS):
         report = trace_check.run_trace_checks(
             pre_report=False, tree=tree, framework="pytorch", trace_constants=constants
         )

@@ -18,7 +18,7 @@ from TraceLens.PerfModel.trace_constants import (
     NumAttentionHeads,
     QkRopeHeadDim,
     SlidingWindow,
-    TraceConstants,
+    NO_TRACE_CONSTANTS,
 )
 from TraceLens.PerfModel.utils import (
     dense_counted_tensor,
@@ -72,10 +72,10 @@ class InferenceAttention:
         "g_sqsk",
     )
 
-    def __init__(self, event, arch=None, trace_constants=None):
+    def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
         self.event = event
         self.arch = arch
-        self.trace_constants = trace_constants or TraceConstants()
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
         self.B = self.param_details["B"]
         self.N_Q = self.param_details["N_Q"]
@@ -336,6 +336,18 @@ class InferenceAttention:
         return "matrix"
 
 
+def _v4_window_and_index_topk(args, trace_constants):
+    """DeepSeek-V4 sliding window and CSA index budget: the ``v4_window`` /
+    ``v4_index_topk`` event args, else the model config; None for one stated by
+    neither."""
+    window = args.get("v4_window") or trace_constants.get(SlidingWindow)
+    index_topk = args.get("v4_index_topk") or trace_constants.get(IndexTopK)
+    return (
+        None if window is None else int(window),
+        None if index_topk is None else int(index_topk),
+    )
+
+
 class _V4PagedDecodeBase(InferenceAttention):
     """Base perf model for the DeepSeek-V4 sparse paged-decode pseudo ops.
 
@@ -381,14 +393,11 @@ class _V4PagedDecodeBase(InferenceAttention):
             if dims and dims[0] and len(dims[0]) >= 1:
                 N_Q = dims[0][0] or N_Q
 
-            window = args.get("v4_window") or constants.get(SlidingWindow)
-            index_topk = args.get("v4_index_topk") or constants.get(IndexTopK)
+            window, index_topk = _v4_window_and_index_topk(args, constants)
             if window is None or (self.MODE == "csa" and index_topk is None):
                 raise ValueError(
                     "sliding_window / index_topk missing from event and model config"
                 )
-            window = int(window)
-            index_topk = None if index_topk is None else int(index_topk)
             sliding_window = self._sliding_window(stats, window, index_topk)
 
             return {
@@ -497,13 +506,9 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
             ann = IterationAnnotation(str(event.get("annotation")))
             if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
                 raise ValueError
-            window = args.get("v4_window") or self.trace_constants.get(SlidingWindow)
-            index_topk = args.get("v4_index_topk") or self.trace_constants.get(
-                IndexTopK
-            )
+            window, index_topk = _v4_window_and_index_topk(args, self.trace_constants)
             if window is None or index_topk is None:
                 raise ValueError
-            window, index_topk = int(window), int(index_topk)
             mean_ctx = int(ann.g_sk // ann.g_sq)
             attended = min(mean_ctx, window) + min(
                 mean_ctx // self.CSA_COMPRESS_STRIDE, index_topk
@@ -947,7 +952,7 @@ class gdn_attention_core(InferenceAttention):
 
     TRACE_CONSTANTS = (LinearNumKeyHeads, LinearNumValueHeads)
 
-    def __init__(self, event, arch=None, trace_constants=None):
+    def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
         super().__init__(event, arch, trace_constants)
         self.H_V = self.param_details["H_V"]
         self.d_k = self.param_details["d_h_qk"]
@@ -969,6 +974,9 @@ class gdn_attention_core(InferenceAttention):
         d_v = input_dims[3][2]  # head_v_dim
 
         H_K = H_V * num_k_heads // num_v_heads
+        if H_K <= 0:
+            # Fewer than one key head per rank: the per-rank head ratio is unknown.
+            return {**InferenceAttention.no_perf_param_details(), "H_V": 0}
         key_dim_tp = (D - H_V * d_v) // 2
         d_k = key_dim_tp // H_K
 
@@ -1088,12 +1096,11 @@ class mla_decode_v4_asm(InferenceAttention):
         ann = IterationAnnotation(str(annotation))
         if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
             return None
-        args = event.get("args") or {}
-        window = args.get("v4_window") or self.trace_constants.get(SlidingWindow)
-        index_topk = args.get("v4_index_topk") or self.trace_constants.get(IndexTopK)
+        window, index_topk = _v4_window_and_index_topk(
+            event.get("args") or {}, self.trace_constants
+        )
         if window is None or index_topk is None:
             return None
-        window, index_topk = int(window), int(index_topk)
         capacity_per_req = capacity // num_seqs
         mode = self._layer_mode(capacity_per_req, window, index_topk)
         mean_ctx = ann.g_sk / ann.g_sq
@@ -1659,11 +1666,13 @@ class sgl_kernel_deepseek_v4_topk_transform_512:
     bwd_category = None
     TRACE_CONSTANTS = (IndexTopK,)
 
-    def __init__(self, event, arch=None, python_path=None, trace_constants=None):
+    def __init__(
+        self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
+    ):
         self.event = event
         self.arch = arch
         self.python_path = python_path
-        self.trace_constants = trace_constants or TraceConstants()
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
 
     def get_param_details(self, event):
@@ -1825,11 +1834,13 @@ class fused_k_norm_rope_q_flashmla:
     bwd_category = None
     TRACE_CONSTANTS = (HeadDim, QkRopeHeadDim)
 
-    def __init__(self, event, arch=None, python_path=None, trace_constants=None):
+    def __init__(
+        self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
+    ):
         self.event = event
         self.arch = arch
         self.python_path = python_path
-        self.trace_constants = trace_constants or TraceConstants()
+        self.trace_constants = trace_constants
         self.param_details = self.get_param_details(event)
 
     def get_param_details(self, event):

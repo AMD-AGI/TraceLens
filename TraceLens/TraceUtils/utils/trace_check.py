@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
 from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
@@ -448,7 +448,7 @@ def _check_trace_constants_available(ctx) -> List[TraceCheck]:
     tree = ctx.get("tree")
     if tree is None:
         return []
-    constants = ctx.get("trace_constants") or TraceConstants()
+    constants = ctx["trace_constants"]
     missing_by_op: Dict[str, List[str]] = {}
     for name in sorted({e["name"] for e in tree.events}):
         cls = resolve_perf_model_class(name)
@@ -820,7 +820,7 @@ def run_trace_checks(
     tree=None,
     dfs: Optional[Dict] = None,
     attn_cfg: Optional[AttnCountConfig] = None,
-    trace_constants: Optional[TraceConstants] = None,
+    trace_constants: TraceConstants = NO_TRACE_CONSTANTS,
 ) -> TraceCheckReport:
     """Run trace checks.
 

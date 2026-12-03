@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 from TraceLens.ModelUtils.config_resolve import load_checkpoint_config
+from TraceLens.util import optional_int
 
 logger = logging.getLogger(__name__)
 
@@ -68,16 +69,25 @@ class TraceConstants:
 
     @classmethod
     def from_model(cls, model, revision=None) -> "TraceConstants":
-        """Constants from a Hugging Face model id, checkpoint directory or ``config.json``."""
+        """Constants from a Hugging Face model id, checkpoint directory or ``config.json``.
+
+        ``model`` None (no ``--model``) gives constants that state nothing.
+        """
+        if not model:
+            return cls()
         config, source = load_checkpoint_config(model, revision=revision)
         constants = cls(config, source)
         logger.info(f"Model constants from {source}: {constants.as_dict()}")
         return constants
 
     def get(self, constant):
-        """Value of ``constant`` in the config, or None when it does not state it."""
+        """Integer value of ``constant`` in the config, or None when it does not state one.
+
+        A boolean (``sliding_window: false`` for no window), a list or any other
+        non-integer value does not state the constant.
+        """
         value = self._config.get(constant.CONFIG_KEY)
-        return None if value is None else int(value)
+        return None if isinstance(value, bool) else optional_int(value)
 
     def as_dict(self):
         """Every defined constant the config states, by class name."""
@@ -86,3 +96,7 @@ class TraceConstants:
             for c in TraceConstant.__subclasses__()
             if (value := self.get(c)) is not None
         }
+
+
+# The constants of a run without ``--model``: every lookup is None.
+NO_TRACE_CONSTANTS = TraceConstants()
