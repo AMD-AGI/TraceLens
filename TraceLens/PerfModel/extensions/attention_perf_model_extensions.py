@@ -23,6 +23,7 @@ from TraceLens.PerfModel.trace_constants import (
 from TraceLens.PerfModel.utils import (
     dense_counted_tensor,
     name2bpe,
+    optional_int,
     torch_dtype_map,
 )
 from TraceLens.TraceUtils.utils.annotation_utils import (
@@ -1131,14 +1132,11 @@ class mla_decode_v4_asm(InferenceAttention):
         kv_capacity = dims[6][0] * page_size
         q_tokens, h_q, d_qk = dims[0]
         d_v = dims[base + 2][-1]
-        ints = []
-        for item in args.get("Concrete Inputs") or []:
-            if item in ("", None):
-                continue
-            try:
-                ints.append(int(item))
-            except (TypeError, ValueError):
-                continue
+        ints = [
+            n
+            for n in (optional_int(v) for v in args.get("Concrete Inputs") or [])
+            if n is not None
+        ]
         max_seqlen_q = ints[0] if ints else 1
         num_kv_splits = ints[2] if len(ints) > 2 else 1
         write_valid = len(ints) > 3 and ints[3] == 1
@@ -1248,12 +1246,15 @@ class mla_decode_v4_asm(InferenceAttention):
         return super().get_maf_type()
 
 
-class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
+class mla_decode_v4_stage2_asm:
     """
     Performance model for AITER's _fwd_kernel_stage2_asm.
 
     Merges the FP32 split partials and LSEs written by mla_decode_v4_asm
-    into the BF16 output. For each query, head, and split the kernel
+    into the BF16 output. The launch has no arguments of its own; the
+    ``mla_v4_stage2_shapes`` injector copies ``mla_decode_v4_asm``'s, and only
+    the split partials, LSEs, output and split count are read from them, so
+    no model constants are needed. For each query, head, and split the kernel
     rescales the accumulator (D multiplies), blends in the partial
     (D multiplies and D adds), and updates the running maximum and LSE
     (2 exp, 2 sub, 1 max, 2 flops). It then divides the accumulator by
@@ -1270,6 +1271,54 @@ class mla_decode_v4_stage2_asm(mla_decode_v4_asm):
         bytes_output  = numel(output) * 2
         Total         = bytes_partial + bytes_lse + bytes_output
     """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        base = mla_decode_v4_asm._buffer_base(dims)
+        if base is None or len(dims[0]) != 3 or len(dims[2]) != 4 or not dims[6]:
+            return add_logical_batch_size({"_no_perf": True}, event)
+        page_size = dims[2][1]
+        h_kv = dims[2][2]
+        kv_capacity = dims[6][0] * page_size
+        q_tokens, h_q, _ = dims[0]
+        ints = [
+            n
+            for n in (optional_int(v) for v in args.get("Concrete Inputs") or [])
+            if n is not None
+        ]
+        max_seqlen_q = ints[0] if ints else 1
+        # The launches mla_decode_v4_asm models: single-query decode over a page-size-1,
+        # single-head KV cache. Its head-dim and KV-rope checks are left out because
+        # the merge reads neither.
+        if (
+            page_size != 1
+            or h_kv != 1
+            or max_seqlen_q != 1
+            or q_tokens <= 0
+            or kv_capacity <= 0
+        ):
+            return add_logical_batch_size({"_no_perf": True}, event)
+        details = {
+            "q_tokens": q_tokens,
+            "H_Q": h_q,
+            "d_h_v": dims[base + 2][-1],
+            "num_kv_splits": ints[2] if len(ints) > 2 else 1,
+            "buffer_base": base,
+            "split_shape": dims[base],
+            "lse_shape": dims[base + 1],
+            "out_shape": dims[base + 2],
+        }
+        return add_logical_batch_size(details, event)
 
     def flops(self):
         p = self.param_details

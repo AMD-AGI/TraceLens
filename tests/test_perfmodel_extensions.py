@@ -1088,7 +1088,7 @@ class TestPerfModelExtensions:
 
     def test_mla_decode_v4_stage2_merges_launched_splits(self):
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
-        model = aext.mla_decode_v4_stage2_asm(event, trace_constants=DSV4_PRO_CONSTANTS)
+        model = aext.mla_decode_v4_stage2_asm(event)
         assert model.param_details["num_kv_splits"] == 16
         assert model.get_compute_precision() == "fp32"
         assert model.get_maf_type() == "vector"
@@ -1098,13 +1098,45 @@ class TestPerfModelExtensions:
             8 * 16 * 16 * 512 * 4 + 8 * 16 * 16 * 4 + 8 * 16 * 512 * 2
         )
 
+    def test_mla_decode_v4_stage2_needs_no_model_constants(self):
+        # The merge reads only traced buffers: no head-dim gate, no TRACE_CONSTANTS,
+        # and the same numbers whatever stage 1's query or KV-rope dims are.
+        event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
+        model = aext.mla_decode_v4_stage2_asm(event)
+        assert not getattr(aext.mla_decode_v4_stage2_asm, "TRACE_CONSTANTS", ())
+        assert aext.mla_decode_v4_asm(event).param_details["_no_perf"] is True
+        event["args"]["Input Dims"][0] = [8, 16, 576]
+        event["args"]["Input Dims"][3] = []
+        other = aext.mla_decode_v4_stage2_asm(event)
+        assert (other.flops(), other.bytes()) == (model.flops(), model.bytes())
+
+    def test_mla_decode_v4_stage2_no_perf_outside_mla_decode_v4_launches(self):
+        def stage2(q_tokens=8, max_seqlen_q="1", kv_cache=None, capacity=67072):
+            event = self._mla_v4_capacity_event(
+                capacity, self._decode_annotation(8, 32768)
+            )
+            event["args"]["Input Dims"][0] = [q_tokens, 16, 512]
+            event["args"]["Concrete Inputs"][9] = max_seqlen_q
+            if kv_cache is not None:
+                event["args"]["Input Dims"][2] = kv_cache
+            return aext.mla_decode_v4_stage2_asm(event)
+
+        assert stage2().flops() is not None
+        for model in (
+            stage2(q_tokens=0),
+            stage2(max_seqlen_q="2"),
+            stage2(kv_cache=[98534, 2, 1, 512]),  # paged KV
+            stage2(kv_cache=[197068, 1, 2, 512]),  # two KV heads
+            stage2(capacity=0),
+        ):
+            assert model.param_details["_no_perf"] is True
+            assert model.flops() is None and model.bytes() is None
+
     def test_mla_decode_v4_unknown_layout_is_no_perf(self):
         event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
         event["args"]["Input Dims"] = event["args"]["Input Dims"][:13]
         model = _mla_decode_v4_asm(event)
-        stage2 = aext.mla_decode_v4_stage2_asm(
-            event, trace_constants=DSV4_PRO_CONSTANTS
-        )
+        stage2 = aext.mla_decode_v4_stage2_asm(event)
         assert model.param_details["_no_perf"] is True
         assert model.flops() is None
         assert model.bytes() is None
@@ -1118,7 +1150,7 @@ class TestPerfModelExtensions:
         strides = [[]] * 17
         strides[13] = [1, 1, 1, 1]
         event["args"]["Input Strides"] = strides
-        model = aext.mla_decode_v4_stage2_asm(event, trace_constants=DSV4_PRO_CONSTANTS)
+        model = aext.mla_decode_v4_stage2_asm(event)
         assert model.flops() is not None
         assert model.bytes() is None
 

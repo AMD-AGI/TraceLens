@@ -1091,6 +1091,12 @@ class TestTraceConstantsAvailable:
         tree = self._tree("pseudo_v4_paged_decode_csa", "fused_k_norm_rope_q_flashmla")
         assert self._findings(tree, constants) == []
 
+    def test_stage2_merge_needs_no_constants(self):
+        tree = self._tree(
+            "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"
+        )
+        assert self._findings(tree) == []
+
     def test_names_config_missing_a_key(self):
         constants = TraceConstants(
             {"head_dim": 512, "qk_rope_head_dim": 64}, "hf://org/model/config.json"
