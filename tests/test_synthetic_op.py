@@ -421,10 +421,13 @@ def _launcher_and_kernel_on(corr, kernel_name, rt_ts, k_ts, tid):
     return events
 
 
-def _build_sole_bwd_rows(nested_name, nested_args, python_frame=False):
+def _build_sole_bwd_rows(
+    nested_name, nested_args, python_frame=False, helper_name=None
+):
     """``python_frame`` wraps the nested cpu_op in a python_function frame (as
     in real traces where kernels are launched from Python), so it is only
-    reachable through a transparent python frame."""
+    reachable through a transparent python frame. ``helper_name`` adds a second
+    nested cpu_op (no perf model) that launches ``k_helper``."""
     events = [
         _ev("F", 1000, 100, "cpu_op", _FWD_NAME, args=_SDPA_ARGS),
         _ev("W", 2000, 1000, "cpu_op", _WRAPPER_NAME, tid=_BWD_TID),
@@ -441,6 +444,9 @@ def _build_sole_bwd_rows(nested_name, nested_args, python_frame=False):
     events += _launcher_and_kernel_on(2, "k_bwd_a", 2100, 3500, _BWD_TID)
     events += _launcher_and_kernel_on(3, "k_nested", 2310, 3600, _BWD_TID)
     events += _launcher_and_kernel_on(4, "k_bwd_b", 2500, 3700, _BWD_TID)
+    if helper_name is not None:
+        events.append(_ev("H", 2600, 100, "cpu_op", helper_name, tid=_BWD_TID))
+        events += _launcher_and_kernel_on(5, "k_helper", 2610, 3800, _BWD_TID)
 
     tree = TraceToTree(deepcopy(events), prune_nongpu_paths=False)
     tree.build_tree(add_python_func=python_frame)
@@ -513,3 +519,29 @@ def test_sole_bwd_recurses_to_same_family_owner(python_frame):
         assert len(_kernel_names(row)) == 1
         assert pd.isna(row.get("GFLOPS"))
         assert row["Kernel Time (µs)"] == pytest.approx(30)
+
+
+def test_sole_bwd_helper_does_not_borrow_bwd_metrics():
+    # The backward is broken up because a same-family op owns the work. A helper
+    # cpu_op beside it (aten::fill_, no perf model) walks up to the same autograd
+    # wrapper, but it is not the backward op itself, so it must not borrow the
+    # backward's metrics (that would count the SDPA backward FLOPs twice).
+    fa_bwd_args = {
+        "Input Dims": [[2, 128, 4, 64]] * 4,
+        "Input type": ["c10::BFloat16"] * 4,
+        "Input Strides": [[32768, 256, 64, 1]] * 4,
+        "Concrete Inputs": [],
+    }
+    df, analyzer = _build_sole_bwd_rows(
+        "flash_attn::_flash_attn_backward", fa_bwd_args, helper_name="aten::fill_"
+    )
+    _assert_every_kernel_accounted_once(df, analyzer)
+    rows = {r["name"]: r for _, r in df.iterrows()}
+
+    assert rows["flash_attn::_flash_attn_backward"]["has_perf_model"] is True
+    helper = rows["aten::fill_"]
+    assert _kernel_names(helper) == ["k_helper"]
+    assert helper["has_perf_model"] is False
+    assert helper["op category"] != "SDPA_bwd"
+    assert pd.isna(helper.get("GFLOPS"))
+    assert helper["Kernel Time (µs)"] == pytest.approx(30)

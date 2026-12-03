@@ -1687,7 +1687,10 @@ class TreePerfAnalyzer:
         can be at parent, grandparent, or other levels.
 
         Returns (fwd_event, is_sole_bwd) tuple, or (None, False) if no link.
-        is_sole_bwd is True if this is the only backward op for that forward.
+        is_sole_bwd is True only if ``event`` itself is the only backward op
+        under the wrapper. Every event below the wrapper (synthetic ops, kernel
+        launches, python frames, helper ops) resolves the same link, so the
+        identity check keeps them from borrowing the backward's metrics.
         """
         # Traverse up to 5 levels looking for fwd_event
         current = event
@@ -1711,8 +1714,8 @@ class TreePerfAnalyzer:
         if not fwd_event or not self._has_perf_model(fwd_event):
             return None, False
 
-        # Check if this is the only backward op for this forward (1:1 mapping)
-        # Count cpu_op descendants of autograd_wrapper that launch GPU kernels
+        # Check if ``event`` is the only backward op for this forward (1:1 mapping)
+        # Collect cpu_op descendants of autograd_wrapper that launch GPU kernels
         # and match the main backward op name (exclude helper ops like aten::copy_)
         wrapper_name = autograd_wrapper.get("name", "")
         main_bwd_name = None
@@ -1751,12 +1754,6 @@ class TreePerfAnalyzer:
         - The forward event has a perf model with backward metrics defined
         - This is the ONLY backward op for that forward (1:1 mapping)
         """
-        # Only a real cpu_op can be the sole backward op (the count in
-        # ``_get_linked_fwd_event`` only considers cpu_ops). Launchers and python
-        # frames below a recursing backward op, and synthetic ops (per-kernel
-        # copies that inherit its ``parent``), would otherwise resolve the same
-        # autograd wrapper and each borrow the whole backward's metrics.
-
         fwd_event, is_sole_bwd = self._get_linked_fwd_event(event)
         if not fwd_event or not is_sole_bwd:
             return False
@@ -1896,7 +1893,6 @@ class TreePerfAnalyzer:
             next_uid += 1
             synthetic_op["name"] = f"{prefix_name}->{kernel['name']} (Synthetic Op)"
             synthetic_op["gpu_events"] = [kernel["UID"]]
-            synthetic_op["is_synthetic_op"] = True
             # Seed an empty base; build_df's per-kernel suffix walk reconstructs
             # the full root->kernel chain (the fresh UID never matches, so it
             # climbs all the way to the root).
