@@ -932,6 +932,9 @@ class gemm_a16w16_asm(gemm_a16w16_atomic_):
 
     Expected Input Dims from trace:
         [[M, K], [N, K], [M, N], [split-K workspace], ...]
+    or, batched:
+        [[B, M, K], [B, N, K], [B, M, N], [split-K workspace], ...]
+    where B scales flops and bytes; the unbatched layout is the B = 1 case.
 
     Expected Input type from trace:
         [dtype_x, dtype_w, dtype_output, ...]
