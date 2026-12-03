@@ -47,6 +47,7 @@ def append_cmd(args: argparse.Namespace) -> int:
             root=args.root,
             force=args.force,
             enable_pseudo_ops=args.enable_pseudo_ops,
+            model=args.model,
             report_root=args.report_root,
         )
         print_json(
@@ -82,6 +83,7 @@ def build_cmd(args: argparse.Namespace) -> int:
             root=args.root,
             force=args.force,
             enable_pseudo_ops=args.enable_pseudo_ops,
+            model=args.model,
         )
         print_json(
             {
@@ -152,6 +154,13 @@ def add_generate_args(parser: argparse.ArgumentParser) -> None:
         help="Regenerate CSV reports even if they already exist",
     )
     parser.add_argument("--enable-pseudo-ops", action="store_true")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Hugging Face model id, local checkpoint directory or config.json of the "
+        "traced model, for generated reports. Used to populate model architecture "
+        "constants in performance models.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

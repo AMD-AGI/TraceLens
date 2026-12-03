@@ -1111,6 +1111,14 @@ class TestPerfModelExtensions:
             8 * 16 * 16 * 512 * 4 + 8 * 16 * 16 * 4 + 8 * 16 * 512 * 2
         )
 
+    def test_mla_decode_v4_stage2_has_no_backward_pass(self):
+        event = self._mla_v4_capacity_event(67072, self._decode_annotation(8, 32768))
+        model = aext.mla_decode_v4_stage2_asm(event)
+        with pytest.raises(NotImplementedError):
+            model.flops_bwd()
+        with pytest.raises(NotImplementedError):
+            model.bytes_bwd()
+
     def test_mla_decode_v4_stage2_needs_no_model_constants(self):
         # The merge reads only traced buffers: no head-dim gate, no TRACE_CONSTANTS,
         # and the same numbers whatever stage 1's query or KV-rope dims are.
@@ -4054,6 +4062,13 @@ class TestAttentionExtensionsCoverage:
         model = mla_tilelang_sparse_fwd(event, trace_constants=MLA_CONSTANTS)
         assert model.param_details["sliding_window"] == 2048
         assert model.param_details["d_h_v"] == 512
+        # A traced Concrete Inputs[4] is the V latent dim and needs no model config;
+        # an empty one falls back to the config.
+        event["args"]["Concrete Inputs"] = ["", "", "", "0.1", "256"]
+        assert mla_tilelang_sparse_fwd(event).param_details["d_h_v"] == 256
+        event["args"]["Concrete Inputs"] = ["", "", "", "", ""]
+        assert mla_tilelang_sparse_fwd(event).param_details["_no_perf"] is True
+        event["args"]["Concrete Inputs"] = [""] * 3
         capped = 11 * 2048
         assert model._cap_gen_kv(model.param_details["g_sk"]) == capped
         assert model._cap_gen_kv(model.param_details["g_sqsk"]) == capped

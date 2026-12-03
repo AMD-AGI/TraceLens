@@ -53,6 +53,7 @@ Checks are organized into four stages:
 | `_check_graph_mode` | pre-report | all | warn | Detects `cudaGraphLaunch` or `hipGraphLaunch` events without a corresponding capture trace. Pass `--capture_folder` to the inference report generator for full graph-mode analysis. |
 | `_check_cpu_op_shapes_basic` | pre-report | PyTorch | warn | Checks whether CPU operations carry `Input Dims` in their args. Warns if fewer than 10 have shapes. Re-profile with `record_shapes=True`. |
 | `_check_kernels_dropped_correlation` | post-report | all | warn | Checks each CUDA runtime launch event for a matching GPU kernel via correlation ID after tree building. Reports the count of launches with no corresponding kernel. |
+| `_check_trace_constants_available` | post-report | PyTorch | warn | Checks whether ops in the trace use perf models that need model constants (head dim, sliding window, ...) the run does not have. Pass `--model` with the model's Hugging Face id, checkpoint directory or `config.json`; when `--model` was passed, the warning names the config that lacks them. `details` lists each affected op and its missing config keys. See [TraceLens model constants for performance models](trace-constants.md). |
 
 ### `TRACELENS_DETAILED_QUALITY_CHECKS=1`
 
@@ -79,14 +80,21 @@ Runs in addition to the checks above.
 ## Output file
 
 When a report is written, a `trace_checks.json` file is placed in the output directory. It contains the
-result of every check that ran.
+result of every check that ran. Each entry has a `status`, the `message` also printed as the warning,
+and a `details` field with extra information that is written only to this file; `details` is empty
+unless the check has some.
 
 Ex:
 ```json
 {
-  "_check_trace_file_size": { "status": "PASS", "message": "" },
-  "_check_kernels_present": { "status": "PASS", "message": "" },
-  "_check_gpu_idle":        { "status": "INFO", "message": "GPU idle 88.8% — not necessarily a defect (expected for CPU-bound or graph-replay workloads)." }
+  "_check_trace_file_size": { "status": "PASS", "message": "", "details": "" },
+  "_check_kernels_present": { "status": "PASS", "message": "", "details": "" },
+  "_check_gpu_idle":        { "status": "INFO", "message": "GPU idle 88.8% — not necessarily a defect (expected for CPU-bound or graph-replay workloads).", "details": "" },
+  "_check_trace_constants_available": {
+    "status": "WARN",
+    "message": "Performance models need model constants. Pass --model with the model's HF id, checkpoint directory, or config.json",
+    "details": "Affected performance models and their model constants: {'fused_k_norm_rope_q_flashmla': ['head_dim', 'qk_rope_head_dim']}"
+  }
 }
 ```
 

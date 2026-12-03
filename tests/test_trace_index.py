@@ -5,6 +5,7 @@
 ###############################################################################
 
 import csv
+import importlib
 import json
 from pathlib import Path
 
@@ -532,3 +533,35 @@ def test_build_traces_continues_after_failure(tmp_path):
     assert result["imported"] == []
     assert len(result["failed"]) == 2
     assert "missing_a.json" in result["failed"][0]["trace_path"]
+
+
+def test_cli_build_passes_model_to_generated_reports(tmp_path, capsys, monkeypatch):
+    """--model reaches the perf report TraceIndex generates for each trace."""
+    # TraceLens.Reporting exports a function of the same name, so import the module.
+    report_module = importlib.import_module(
+        "TraceLens.Reporting.generate_perf_report_pytorch"
+    )
+
+    calls = []
+
+    def fake_report(**kwargs):
+        calls.append(kwargs)
+        write_mini_report(Path(kwargs["output_csvs_dir"]))
+
+    monkeypatch.setattr(report_module, "generate_perf_report_pytorch", fake_report)
+    trace_path = write_stub_trace(tmp_path / "rank0_trace.json")
+    rc = trace_index_main(
+        [
+            "--db",
+            str(tmp_path / "trace_index.sqlite"),
+            "build",
+            "--trace-path",
+            str(trace_path),
+            "--report-root",
+            str(tmp_path / "reports"),
+            "--model",
+            "org/Model-A",
+        ]
+    )
+    assert rc == 0
+    assert [call["model"] for call in calls] == ["org/Model-A"]

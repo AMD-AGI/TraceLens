@@ -831,15 +831,14 @@ class mla_tilelang_sparse_fwd(InferenceAttention):
         params = InferenceAttention.get_param_details(event)
         if params.get("_no_perf"):
             return params
-        concrete = event.get("Concrete Inputs", [])
-        if len(concrete) < 5:
-            kv_lora_rank = self.trace_constants.get(KvLoraRank)
-            if kv_lora_rank is None:
-                return InferenceAttention.no_perf_param_details()
-            params["d_h_v"] = kv_lora_rank
-        else:
-            params["d_h_v"] = int(concrete[4])
         args = event.get("args") or {}
+        concrete = args.get("Concrete Inputs") or []
+        d_h_v = optional_int(concrete[4]) if len(concrete) > 4 else None
+        if d_h_v is None:
+            d_h_v = self.trace_constants.get(KvLoraRank)
+        if d_h_v is None:
+            return InferenceAttention.no_perf_param_details()
+        params["d_h_v"] = d_h_v
         dims = args.get("Input Dims") or []
         if len(dims) <= 2 or len(dims[2]) < 1:
             return InferenceAttention.no_perf_param_details()
@@ -1345,6 +1344,16 @@ class mla_decode_v4_stage2_asm:
             math.prod(p["split_shape"]) * 4
             + math.prod(p["lse_shape"]) * 4
             + math.prod(p["out_shape"]) * 2
+        )
+
+    def flops_bwd(self):
+        raise NotImplementedError(
+            "Backward pass for MLA decode stage 2 is not defined."
+        )
+
+    def bytes_bwd(self):
+        raise NotImplementedError(
+            "Backward pass for MLA decode stage 2 is not defined."
         )
 
     def get_compute_precision(self):
