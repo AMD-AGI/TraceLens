@@ -76,13 +76,11 @@ pip install 'TraceLens[all] @ git+https://github.com/AMD-AGI/TraceLens.git'
 
 #### TraceLens Performance Analysis Flow Walkthrough
 
-The recommended starting point is the [walkthrough skills](TraceLens/Agent/Walkthroughs/README.md). Each one collects a trace of a sample workload and analyzes it with the TraceLens Agent from a single prompt in an agent harness:
-
+The recommended starting point are the [walkthrough skills](TraceLens/Agent/Walkthroughs/README.md). The skills collect traces of a sample workload and analyze them with the TraceLens Agent:
 - [Eager Workloads](TraceLens/Agent/Walkthroughs/skills/tracelens-eager-analysis/SKILL.md)
 - [Inference Workloads](TraceLens/Agent/Walkthroughs/skills/tracelens-inference-analysis/SKILL.md)
 
 The following sections describe each component in detail:
-
 - [Collect Traces](#collect-traces)
 - [Analyze Traces](#analyze-traces)
 
@@ -222,11 +220,3 @@ TraceLens/
 Contributions are welcome across the entire project, including new analysis modules, performance models, documentation, examples, and bug fixes.
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on branching, commit style, and project structure.
-
----
-
-## Additional Resources
-
-- [GEMM analysis in TraceLens](docs/conceptual/gemm-analysis.md)
-- [The Trace2Tree data model](docs/conceptual/trace2tree.md)
-- [PyTorch profiling walkthrough](notebooks/torch-profiling.ipynb)
