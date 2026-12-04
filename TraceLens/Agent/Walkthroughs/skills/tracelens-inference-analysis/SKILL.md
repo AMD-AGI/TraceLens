@@ -37,6 +37,9 @@ Read [reference.md](reference.md) before Step 0 and run every step from it.
 - Stop means: print `[DIAG:walkthrough:STEP<N>_<CODE>]` and the reason, run Step 4, end.
 - Read only the files each step names, never the instruction file of a sub-agent a step launches.
 - Never analyze the trace by hand to work around a failed step.
+- Never poll a command or sub-agent with sleeps or status reads; wait for it to finish. Run a
+  command that can outlast your longest tool timeout in the background and wait for its
+  completion notice.
 
 ## Primary outputs
 

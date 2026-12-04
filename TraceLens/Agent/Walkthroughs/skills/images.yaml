@@ -4,11 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-# Base image per framework and GPU arch. Add an arch only once a platform of it has an arch
-# file in TraceLens/Agent/Analysis/utils/arch/. Bump vLLM only to a version with an entry and
-# its patch in examples/custom_workflows/inference_analysis/build_docker_vllm.sh. SGLang runs
-# unpatched: from 0.5.18 its TraceLens patch only adds shape discovery, which the Magpie skill
-# does not use.
+# Base image per framework and GPU arch. A vLLM version needs its patch in
+# examples/custom_workflows/inference_analysis/build_docker_vllm.sh; SGLang runs unpatched.
 
 pytorch:
   gfx942: docker.io/rocm/pytorch:latest

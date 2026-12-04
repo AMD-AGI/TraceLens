@@ -10,7 +10,7 @@ See LICENSE for license information.
 
 | Placeholder | Default |
 |---|---|
-| `<out>` | `<tracelens_dir>/tracelens_runs/eager_<timestamp>`, timestamp from `date +%Y%m%d_%H%M%S` |
+| `<out>` | `<tracelens_dir>/tracelens_runs/eager_<YYYYmmdd_HHMMSS>` |
 | `<gpu_index>` | `0`; `<n>` when the prompt says "on GPU <n>"; unused with `<named_container>` |
 | `<named_container>` | none; a container the prompt names |
 
@@ -27,11 +27,10 @@ Derived:
 | `<trace>` | `<out>/toy_mlp.json.gz` | 1 |
 | `<analysis_dir>` | `<out>/analysis` | 2 |
 
-Commands run on this machine. Read `<out>/cache/cmd_prefix.txt` and substitute the command for
-`{CMD}`, escaping quotes for the `bash -c` layer. `<prefix> <command>` below means that.
+`<prefix> <command>` below means `<prefix>` with the command substituted for `{CMD}`, its quotes
+escaped for the `bash -c` layer.
 
-Each stop below names its `<CODE>`. Its reason is the failing command and the last 40 lines of
-its output.
+A stop's reason is the failing command and the last 40 lines of its output.
 
 ## Step 0: Environment
 
@@ -42,8 +41,7 @@ its output.
    cat /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null | awk '/^gfx_target_version [1-9]/{v=$2; printf "gfx_arch=gfx%d%x%x\n", int(v/10000), int(v/100)%100, v%100}' | sort -u
    ```
 
-   The first command prints `<tracelens_dir>`, which must hold `setup.py`. Then
-   `mkdir -p <out>/cache`.
+   `<tracelens_dir>` must hold `setup.py`. Then `mkdir -p <out>/cache`.
 
 2. **Image.** Skip this when `<container>` is `<named_container>`. If `<image>` has no value, stop
    with `STEP0_NO_IMAGE` and the keys of `images.yaml`. If `docker image inspect <image>` fails,
@@ -77,9 +75,7 @@ its output.
    If it fails, stop with `STEP0_CONTAINER_MOUNT`: the container must see `<tracelens_dir>` and
    `<out>` at the same paths.
 
-4. **TraceLens.** `<prefix> pip install -e '<tracelens_dir>[kernel_source]'`. Running as
-   `<uid_gid>`, pip installs to `/tmp/.local`, with its console scripts on the container PATH. On
-   `No module named <m>` later, run `<prefix> pip install <m>` and retry.
+4. **TraceLens.** `<prefix> pip install -e '<tracelens_dir>[kernel_source]'`.
 
 5. **Platform.** Skip this when the prompt names the platform.
 
@@ -87,15 +83,22 @@ its output.
    <prefix> python3 -c "import torch; from TraceLens.Agent.Analysis.utils.arch_utils import list_platforms; n = torch.cuda.get_device_properties(0).name; print(dict(device=n, platform=next((x for x in list_platforms() if x in n), None)))"
    ```
 
-   If `platform` is `None`, stop with `STEP0_UNKNOWN_PLATFORM`, the device name and a pointer to
-   `<tracelens_dir>/TraceLens/PerfModel/benchmarking/README.md`.
+   If `platform` is `None` and `device` is empty, stop with `STEP0_UNKNOWN_PLATFORM`. Otherwise, if
+   `platform` is `None`, say that this GPU is measured once, for a few minutes, run the command
+   below with `<name>` set to the last word of `device`, then run the probe again.
+
+   ```bash
+   <prefix> python3 -m TraceLens.PerfModel.benchmarking.microbench --output <tracelens_dir>/TraceLens/Agent/Analysis/utils/arch/<name>.json
+   ```
+
+   If the benchmark fails, stop with `STEP0_UNKNOWN_PLATFORM`.
 
 **Gate:** every command succeeds, `<gfx_arch>` is one value and `<platform>` is set. Otherwise
 stop with `STEP0_ENV_CHECK_FAILED` (or the code a substep names).
 
 ## Step 1: Profile
 
-    <prefix> python3 -m TraceLens.Agent.Walkthroughs.utils.toy_mlp --out <trace>
+    <prefix> python3 <tracelens_dir>/TraceLens/Agent/Walkthroughs/skills/tracelens-eager-analysis/model.py --out <trace>
 
 **Gate:** it exits 0 and its last line is `<trace>`. Otherwise stop with `STEP1_PROFILE_FAILED`.
 
@@ -150,6 +153,7 @@ Reply in this order:
      and `<analysis_dir>/perf_report_csvs/`
    - `<trace>`
    - `<out>/cache/analysis_run.yaml`
+   - when Step 0 measured the GPU, `<tracelens_dir>/TraceLens/Agent/Analysis/utils/arch/<platform>.json`
    - when `<container>` is `<named_container>`, that TraceLens was installed editable in it.
 6. **Next:** the prompt to rerun the Agent, "Follow the analysis orchestrator installed with
    TraceLens and run it from config <out>/cache/analysis_run.yaml", then `docker rm -f <container>`
