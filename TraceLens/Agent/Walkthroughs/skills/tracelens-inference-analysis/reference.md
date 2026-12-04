@@ -10,11 +10,11 @@ See LICENSE for license information.
 
 | Placeholder | Default |
 |---|---|
-| `<out>` | `<tracelens_dir>/tracelens_runs/inference_<YYYYmmdd_HHMMSS>` |
+| `<out>` | `<tracelens_dir>/walkthrough_runs/inference_<YYYYmmdd_HHMMSS>` |
 | `<gpu_index>` | `0`; `<n>` when the prompt says "on GPU <n>" |
 | `<framework>` | `vllm`; `sglang` when the prompt says SGLang |
 | `<named_container>` | none; the skill uses only its image |
-| `<magpie_dir>` | `$MAGPIE_DIR`, else `<tracelens_dir>/tracelens_runs/Magpie` |
+| `<magpie_dir>` | `$MAGPIE_DIR`, else `<tracelens_dir>/walkthrough_runs/Magpie` |
 | `<hf_home>` | `$HF_HOME`, else `$HOME/.cache/huggingface` |
 
 Derived:

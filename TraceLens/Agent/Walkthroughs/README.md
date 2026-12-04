@@ -49,7 +49,7 @@ The defaults are under Placeholders in [tracelens-eager-analysis](skills/tracele
 
 ## Results
 
-Under the output directory, by default `<checkout>/tracelens_runs/eager_<timestamp>` or `inference_<timestamp>`:
+Under the output directory, by default `<checkout>/walkthrough_runs/eager_<timestamp>` or `inference_<timestamp>`:
 
 - `analysis/analysis.md`, the Agent's report. Read this first.
 - the perf report `.xlsx` and `perf_report_csvs/` in `analysis/`

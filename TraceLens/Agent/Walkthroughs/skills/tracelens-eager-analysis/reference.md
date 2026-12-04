@@ -10,7 +10,7 @@ See LICENSE for license information.
 
 | Placeholder | Default |
 |---|---|
-| `<out>` | `<tracelens_dir>/tracelens_runs/eager_<YYYYmmdd_HHMMSS>` |
+| `<out>` | `<tracelens_dir>/walkthrough_runs/eager_<YYYYmmdd_HHMMSS>` |
 | `<gpu_index>` | `0`; `<n>` when the prompt says "on GPU <n>"; unused with `<named_container>` |
 | `<named_container>` | none; a container the prompt names |
 
@@ -24,7 +24,7 @@ Derived:
 | `<image_path>`, `<user>`, `<uid_gid>`, `<device_gids>` | printed by Step 0.2 | 0 |
 | `<prefix>` | `docker exec -i <container> bash -c 'cd <tracelens_dir> && {CMD}'` | 0 |
 | `<platform>` | the prompt, else printed by Step 0.5 | 0 |
-| `<trace>` | `<out>/toy_mlp.json.gz` | 1 |
+| `<trace>` | `<out>/profile/toy_mlp.json.gz` | 1 |
 | `<analysis_dir>` | `<out>/analysis` | 2 |
 
 `<prefix> <command>` below means `<prefix>` with the command substituted for `{CMD}`, its quotes
@@ -98,6 +98,7 @@ stop with `STEP0_ENV_CHECK_FAILED` (or the code a substep names).
 
 ## Step 1: Profile
 
+    mkdir -p <out>/profile
     <prefix> python3 <tracelens_dir>/TraceLens/Agent/Walkthroughs/skills/tracelens-eager-analysis/model.py --out <trace>
 
 **Gate:** it exits 0 and its last line is `<trace>`. Otherwise stop with `STEP1_PROFILE_FAILED`.
