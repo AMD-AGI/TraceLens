@@ -1,0 +1,404 @@
+{
+  "schema": 1,
+  "framework": "vllm",
+  "package": "vllm",
+  "dists": [
+    "vllm"
+  ],
+  "entries": [
+    {
+      "id": "vllm-0.29.1rc1.dev47",
+      "match": {
+        "exact": "0.29.1rc1.dev47+gdc36fcce9"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.29.1rc1.dev47+gdc36fcce9.patch"
+      ],
+      "note": "ROCm dev build between 0.29.0 and 0.29.1"
+    },
+    {
+      "id": "vllm-0.14",
+      "match": {
+        "min": "0.14.0",
+        "below": "0.15.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.14.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.15",
+      "match": {
+        "min": "0.15.0",
+        "below": "0.16.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.15.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.16",
+      "match": {
+        "min": "0.16.0",
+        "below": "0.17.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.16.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.17",
+      "match": {
+        "min": "0.17.0",
+        "below": "0.18.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.17.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.18",
+      "match": {
+        "min": "0.18.0",
+        "below": "0.19.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.18.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.19",
+      "match": {
+        "min": "0.19.0",
+        "below": "0.20.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.19.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.20",
+      "match": {
+        "min": "0.20.0",
+        "below": "0.21.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.20.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.21",
+      "match": {
+        "min": "0.21.0",
+        "below": "0.22.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.21.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.22",
+      "match": {
+        "min": "0.22.0",
+        "below": "0.23.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.22.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.23",
+      "match": {
+        "min": "0.23.0",
+        "below": "0.24.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.23.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.24",
+      "match": {
+        "min": "0.24.0",
+        "below": "0.25.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.24.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.25",
+      "match": {
+        "min": "0.25.0",
+        "below": "0.26.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.25.0.patch"
+      ],
+      "note": "adds capture_torch_profiler, detailed_trace_annotation and V1 graph-capture tracing"
+    },
+    {
+      "id": "vllm-0.26",
+      "match": {
+        "min": "0.26.0",
+        "below": "0.27.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.26.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.27",
+      "match": {
+        "min": "0.27.0",
+        "below": "0.28.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.27.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.28",
+      "match": {
+        "min": "0.28.0",
+        "below": "0.29.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.28.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.29",
+      "match": {
+        "min": "0.29.0",
+        "below": "0.30.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.29.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.30",
+      "match": {
+        "min": "0.30.0",
+        "below": "0.31.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.30.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.31",
+      "match": {
+        "min": "0.31.0",
+        "below": "0.32.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.31.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.32",
+      "match": {
+        "min": "0.32.0",
+        "below": "0.33.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.32.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.33",
+      "match": {
+        "min": "0.33.0",
+        "below": "0.34.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.33.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    },
+    {
+      "id": "vllm-0.34",
+      "match": {
+        "min": "0.34.0",
+        "below": "0.35.0"
+      },
+      "patches": [
+        "vllm_patches/config_vllm_v0.34.0.patch"
+      ],
+      "note": "adds graph-capture tracing for the V2 model runner and the V1 encoder"
+    }
+  ],
+  "tools": [
+    "generic_shape_profiler"
+  ],
+  "capabilities": {
+    "detailed_annotations": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "detailed_trace_annotation"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "detailed_trace_annotation": true
+          }
+        }
+      }
+    ],
+    "graph_capture_trace": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler"
+          },
+          {
+            "files": [
+              "vllm/profiler/graph_capture.py"
+            ],
+            "contains": "capture_torch_profiler"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "capture_torch_profiler": true
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler"
+          },
+          {
+            "files": [
+              "vllm/v1/worker/gpu_model_runner.py"
+            ],
+            "contains": "capture_torch_profiler"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "capture_torch_profiler": true
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler_dir"
+          },
+          {
+            "files": [
+              "vllm/v1/worker/*.py",
+              "vllm/v1/worker/gpu/*.py"
+            ],
+            "contains": "capture_torch_profiler_dir"
+          }
+        ],
+        "enable": {
+          "profiler_config_dirs": {
+            "capture_torch_profiler_dir": "capture_traces"
+          }
+        }
+      }
+    ],
+    "record_shapes": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "torch_profiler_record_shapes"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "torch_profiler_record_shapes": true
+          }
+        }
+      }
+    ],
+    "with_stack": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "torch_profiler_with_stack"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "torch_profiler_with_stack": true
+          }
+        }
+      }
+    ],
+    "kernel_shapes": [
+      {
+        "requires": [
+          {
+            "tool": "generic_shape_profiler"
+          }
+        ],
+        "enable": {
+          "env": {
+            "TRACELENS_SHAPE_DISCOVERY": "1"
+          },
+          "env_prepend": {
+            "PYTHONPATH": [
+              "{tool:generic_shape_profiler}"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

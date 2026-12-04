@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "framework": "atom",
+  "package": "atom",
+  "dists": [
+    "atom",
+    "amd-atom",
+    "rocm-atom"
+  ],
+  "not_needed_if": [
+    {
+      "file": "atom/utils/envs.py",
+      "contains": "ATOM_ENABLE_DETAILED_ANNOTATION"
+    }
+  ],
+  "entries": [
+    {
+      "id": "atom-0.1.3",
+      "match": {
+        "min": "0.1.3",
+        "below": "0.1.4"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_3"
+    },
+    {
+      "id": "atom-0.1.4",
+      "match": {
+        "min": "0.1.4",
+        "below": "0.1.5"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_4"
+    },
+    {
+      "id": "atom-0.1.5",
+      "match": {
+        "min": "0.1.5",
+        "below": "0.1.6"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_5"
+    },
+    {
+      "id": "atom-0.1.6",
+      "match": {
+        "min": "0.1.6",
+        "below": "0.1.7"
+      },
+      "patch_dir": "atom_roofline_patches/atom_0_1_6rc"
+    }
+  ],
+  "tools": [
+    "generic_shape_profiler"
+  ],
+  "capabilities": {
+    "trace_markers": [
+      {
+        "enable": {
+          "server_args": [
+            "--mark-trace"
+          ],
+          "env": {
+            "ATOM_PROFILER_MORE": "1"
+          }
+        }
+      }
+    ],
+    "detailed_annotations": [
+      {
+        "requires": [
+          {
+            "files": [
+              "atom/utils/envs.py"
+            ],
+            "contains": "ATOM_ENABLE_DETAILED_ANNOTATION"
+          }
+        ],
+        "enable": {
+          "env": {
+            "ATOM_ENABLE_DETAILED_ANNOTATION": "1"
+          }
+        }
+      }
+    ],
+    "record_shapes": [
+      {
+        "requires": [
+          {
+            "files": [
+              "atom/utils/envs.py"
+            ],
+            "contains": "ATOM_PROFILER_RECORD_SHAPES"
+          }
+        ],
+        "enable": {
+          "env": {
+            "ATOM_PROFILER_RECORD_SHAPES": "1"
+          }
+        }
+      }
+    ],
+    "kernel_shapes": [
+      {
+        "requires": [
+          {
+            "tool": "generic_shape_profiler"
+          }
+        ],
+        "enable": {
+          "env": {
+            "TRACELENS_SHAPE_DISCOVERY": "1"
+          },
+          "env_prepend": {
+            "PYTHONPATH": [
+              "{tool:generic_shape_profiler}"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

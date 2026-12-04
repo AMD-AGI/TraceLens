@@ -142,7 +142,8 @@ def _extras_require():
 setup(
     name="TraceLens",
     version=_wheel_version(),
-    packages=find_packages(where="."),
+    # tracelens_patch runs from a checkout: it needs the patch files beside it.
+    packages=find_packages(where=".", exclude=["tracelens_patch", "tracelens_patch.*"]),
     package_dir={"": "."},
     include_package_data=True,
     package_data={

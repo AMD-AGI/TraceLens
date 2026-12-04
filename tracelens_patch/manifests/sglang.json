@@ -1,0 +1,317 @@
+{
+  "schema": 1,
+  "framework": "sglang",
+  "package": "sglang",
+  "dists": [
+    "sglang"
+  ],
+  "entries": [
+    {
+      "id": "sglang-0.5.9",
+      "match": {
+        "min": "0.5.9",
+        "below": "0.5.10"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_9"
+    },
+    {
+      "id": "sglang-0.5.11",
+      "match": {
+        "min": "0.5.11",
+        "below": "0.5.12"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_11"
+    },
+    {
+      "id": "sglang-0.5.12",
+      "match": {
+        "min": "0.5.12",
+        "below": "0.5.13"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_12"
+    },
+    {
+      "id": "sglang-0.5.13",
+      "match": {
+        "min": "0.5.13",
+        "below": "0.5.14"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_13"
+    },
+    {
+      "id": "sglang-0.5.14",
+      "match": {
+        "min": "0.5.14",
+        "below": "0.5.15"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_14"
+    },
+    {
+      "id": "sglang-0.5.15",
+      "match": {
+        "min": "0.5.15",
+        "below": "0.5.16"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_15"
+    },
+    {
+      "id": "sglang-0.5.16",
+      "match": {
+        "min": "0.5.16",
+        "below": "0.5.17"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_16"
+    },
+    {
+      "id": "sglang-0.5.17",
+      "match": {
+        "min": "0.5.17",
+        "below": "0.5.18"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_17"
+    },
+    {
+      "id": "sglang-0.5.17-sgldev",
+      "match": {
+        "min": "0.5.17",
+        "below": "0.5.18"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_17_sgldev",
+      "note": "rocm/sgl-dev images that track main; tried when the release set does not apply"
+    },
+    {
+      "id": "sglang-0.5.18",
+      "match": {
+        "min": "0.5.18",
+        "below": "0.5.19"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_18",
+      "optional": [
+        {
+          "id": "sglang-gc-0.5.18",
+          "match": {
+            "min": "0.5.18",
+            "below": "0.5.19"
+          },
+          "patch_dir": "sglang_gc_patch/sglang_0_5_18",
+          "note": "unique graph-capture trace names per attention/LoRA variant"
+        }
+      ]
+    },
+    {
+      "id": "sglang-0.5.18-sgldev",
+      "match": {
+        "min": "0.5.18",
+        "below": "0.5.19"
+      },
+      "patch_dir": "sglang_roofline_patches/sglang_0_5_18_sgldev",
+      "note": "rocm/sgl-dev images that track main; tried when the release set does not apply",
+      "optional": [
+        {
+          "id": "sglang-gc-0.5.18",
+          "match": {
+            "min": "0.5.18",
+            "below": "0.5.19"
+          },
+          "patch_dir": "sglang_gc_patch/sglang_0_5_18",
+          "note": "unique graph-capture trace names per attention/LoRA variant"
+        }
+      ]
+    },
+    {
+      "id": "sglang-upstream",
+      "match": {
+        "min": "0.5.19"
+      },
+      "upstream": true,
+      "note": "profiling support is upstream from 0.5.19; no patch is needed",
+      "optional": [
+        {
+          "id": "sglang-gc-0.5.19",
+          "match": {
+            "min": "0.5.19",
+            "below": "0.5.20"
+          },
+          "patch_dir": "sglang_gc_patch/sglang_0_5_19",
+          "note": "unique graph-capture trace names per attention/LoRA variant"
+        },
+        {
+          "id": "sglang-gc-0.5.20",
+          "match": {
+            "min": "0.5.20",
+            "below": "0.5.21"
+          },
+          "patch_dir": "sglang_gc_patch/sglang_0_5_20",
+          "note": "unique graph-capture trace names per attention/LoRA variant"
+        },
+        {
+          "id": "sglang-gc-0.5.21",
+          "match": {
+            "min": "0.5.21",
+            "below": "0.5.22"
+          },
+          "patch_dir": "sglang_gc_patch/sglang_0_5_21",
+          "note": "unique graph-capture trace names per attention/LoRA variant; prefill graph capture"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    "generic_shape_profiler"
+  ],
+  "fixups": [
+    "rocm-7.2.4-torch-hip"
+  ],
+  "capabilities": {
+    "detailed_annotations": [
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/managers/io_struct.py"
+            ],
+            "field": "detailed_annotations"
+          }
+        ],
+        "enable": {
+          "profile_request": {
+            "detailed_annotations": true
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/managers/io_struct.py"
+            ],
+            "field": "roofline_annotations"
+          }
+        ],
+        "enable": {
+          "profile_request": {
+            "roofline_annotations": true
+          }
+        }
+      }
+    ],
+    "graph_capture_trace": [
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/server_args.py",
+              "sglang/srt/arg_groups/fields/*.py"
+            ],
+            "field": "enable_profile_cuda_graph"
+          },
+          {
+            "files": [
+              "sglang/srt/environ.py",
+              "sglang/srt/model_executor/*cuda_graph_runner.py",
+              "sglang/srt/model_executor/runner/*cuda_graph_runner.py"
+            ],
+            "contains": "SGLANG_GRAPH_BATCH_CAPTURE"
+          }
+        ],
+        "enable": {
+          "server_args": [
+            "--enable-profile-cuda-graph"
+          ],
+          "env": {
+            "SGLANG_GRAPH_BATCH_CAPTURE": "True"
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/server_args.py",
+              "sglang/srt/arg_groups/fields/*.py"
+            ],
+            "field": "enable_profile_cuda_graph"
+          }
+        ],
+        "enable": {
+          "server_args": [
+            "--enable-profile-cuda-graph"
+          ]
+        }
+      }
+    ],
+    "record_shapes": [
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/managers/io_struct.py"
+            ],
+            "field": "record_shapes"
+          }
+        ],
+        "enable": {
+          "env": {
+            "SGLANG_PROFILE_RECORD_SHAPES": "True"
+          },
+          "profile_request": {
+            "record_shapes": true
+          }
+        }
+      },
+      {
+        "enable": {
+          "env": {
+            "SGLANG_PROFILE_RECORD_SHAPES": "True"
+          }
+        }
+      }
+    ],
+    "with_stack": [
+      {
+        "requires": [
+          {
+            "files": [
+              "sglang/srt/managers/io_struct.py"
+            ],
+            "field": "with_stack"
+          }
+        ],
+        "enable": {
+          "env": {
+            "SGLANG_PROFILE_WITH_STACK": "True"
+          },
+          "profile_request": {
+            "with_stack": true
+          }
+        }
+      },
+      {
+        "enable": {
+          "env": {
+            "SGLANG_PROFILE_WITH_STACK": "True"
+          }
+        }
+      }
+    ],
+    "kernel_shapes": [
+      {
+        "requires": [
+          {
+            "tool": "generic_shape_profiler"
+          }
+        ],
+        "enable": {
+          "env": {
+            "TRACELENS_SHAPE_DISCOVERY": "1"
+          },
+          "env_prepend": {
+            "PYTHONPATH": [
+              "{tool:generic_shape_profiler}"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
