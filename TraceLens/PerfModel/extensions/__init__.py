@@ -13,6 +13,7 @@ from .moe_perf_model_extensions import (
     moe_aiter_fused_1stage,
     UnfusedMoE_Up,
     UnfusedMoE_Down,
+    MoEStage1,
     moe_triton_unfused_up,
     moe_triton_unfused_down,
     moe_gptq_awq_up,
@@ -60,6 +61,7 @@ from .custom_collectives_perf_model_extensions import (
     sgl_kernel_all_reduce_reg,
     sgl_kernel_qr_all_reduce,
     sgl_kernel_reg_all_gather_into_tensor,
+    record_param_comms_all_reduce,
 )
 from .gsplat_perf_model_extensions import (
     gsplat_spherical_harmonics,
@@ -76,6 +78,7 @@ __all__ = [
     "FusedMoE",
     "UnfusedMoE_Up",
     "UnfusedMoE_Down",
+    "MoEStage1",
     "InferenceAttention",
     # Concrete classes
     "moe_aiter_fused_1stage",
@@ -117,6 +120,7 @@ __all__ = [
     "sgl_kernel_all_reduce_reg",
     "sgl_kernel_qr_all_reduce",
     "sgl_kernel_reg_all_gather_into_tensor",
+    "record_param_comms_all_reduce",
     "custom_ar_qr_all_reduce",
     # gsplat 3DGS classes
     "gsplat_spherical_harmonics",
