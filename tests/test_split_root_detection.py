@@ -455,6 +455,41 @@ class TestDetectionFlow:
         # No enrichment: all roots stay as scheduler.run_batch
         assert all(r["name"] == "scheduler.run_batch" for r in result.roots)
 
+    def test_rejected_enrichment_restores_original_names(self, monkeypatch):
+        """A rejected known-annotation detection must not leave inherited names
+        behind: each scheduler.run_batch would otherwise join the family of the
+        step[DECODE] it contains, doubling every iteration in later detectors.
+        Chosen as the final fallback, it gets the inherited names back.
+        """
+        seen_by_unknown = []
+        detect_unknown = rd._detect_from_unknown_annotations
+
+        def spy(annotations, attribution):
+            seen_by_unknown.extend(a["name"] for a in annotations)
+            return detect_unknown(annotations, attribution)
+
+        monkeypatch.setattr(rd, "_detect_from_unknown_annotations", spy)
+        events, run_batches, corr = [], [], 700
+        for i in range(20):
+            base = 1000 + i * 1000
+            run_batch = annotation("scheduler.run_batch", base, 300)
+            run_batches.append(run_batch)
+            events.append(run_batch)
+            events.append(annotation(f"step[DECODE bs={i + 1}]", base + 50, 200))
+            events.append(launch(base + 60, corr))
+            events.append(kernel(base + 400, 50, corr))
+            # Most GPU work is launched outside run_batch, so the tier is rejected.
+            events.append(launch(base + 500, corr + 1))
+            events.append(kernel(base + 510, 450, corr + 1))
+            corr += 2
+
+        result = _detect(events)
+        assert seen_by_unknown.count("scheduler.run_batch") == 20
+        assert sum(n.startswith("step[DECODE") for n in seen_by_unknown) == 20
+        assert result.method == "annotation:tier"
+        assert result.status is DetectStatus.DEGRADED
+        assert all(r["name"].startswith("step[DECODE") for r in run_batches)
+
     def test_partial_known_falls_through_to_unknown_family(self):
         """Only 3 of 20 iterations match a known pattern and there is no
         preferred-tier annotation.  The unknown family path picks up the
