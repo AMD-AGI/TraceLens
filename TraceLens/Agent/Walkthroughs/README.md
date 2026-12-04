@@ -13,14 +13,14 @@ Two skills that each collect a trace on this machine and run the TraceLens Agent
 
 ## Prerequisites
 
-- An AMD GPU whose platform has an arch file in `TraceLens/Agent/Analysis/utils/arch/`
-- Docker, usable without sudo
-- TraceLens installed editable from a git checkout: `pip install -e <checkout>`
+- An AMD GPU. One without an arch file in [`TraceLens/Agent/Analysis/utils/arch/`](../Analysis/utils/arch/) is measured once at Step 0, which adds a few minutes.
+- Docker
+- TraceLens installed editable from a git checkout: `git clone https://github.com/AMD-AGI/TraceLens && pip install -e TraceLens`
 - `tracelens-inference-analysis` only: a Magpie checkout in `MAGPIE_DIR` (otherwise the skill clones one), and about 16 GB free in the HuggingFace cache
 
 ## Quick Start - How to Use
 
-In an agent chat that supports skill discovery, invoke one of:
+In an agent harness that discovers skill files, send one of:
 
 ```
 "Follow the tracelens-eager-analysis skill installed with TraceLens"
@@ -29,8 +29,6 @@ In an agent chat that supports skill discovery, invoke one of:
 ```
 "Follow the tracelens-inference-analysis skill installed with TraceLens"
 ```
-
-A run takes about 15 min for eager and about 45 min for inference, mostly the image pull, plus the benchmark for inference.
 
 Add any of these to the prompt:
 
@@ -51,9 +49,8 @@ The defaults are under Placeholders in [tracelens-eager-analysis](skills/tracele
 
 ## Results
 
-In reading order, under the output directory:
+Under the output directory, by default `<checkout>/tracelens_runs/eager_<timestamp>` or `inference_<timestamp>`:
 
-- `analysis/analysis.md` and `analysis/analysis.json`
+- `analysis/analysis.md`, the Agent's report. Read this first.
 - the perf report `.xlsx` and `perf_report_csvs/` in `analysis/`
-- `cache/analysis_run.yaml`, the config to rerun the Agent
 - `tracelens-inference-analysis` only: `profile/attempt_<n>/benchmark_<framework>_<timestamp>/summary.txt` of the benchmark run

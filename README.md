@@ -72,7 +72,21 @@ pip install 'TraceLens[all] @ git+https://github.com/AMD-AGI/TraceLens.git'
 | `Visualizer` | [Model architecture visualizer](docs/install/install.md#optional-visualizer-model-explorer-export) (CPU PyTorch wheel, `transformers`, `huggingface_hub`, `visualize_model_in_explorer`, `TraceLens_model_roofline_projection`, `TraceLens_e2e_roofline_plot`) |
 | `all` | Every extra in this table |
 
-### 2. Collect Traces
+### 2. Analyze a Workload
+
+#### TraceLens Performance Analysis Flow Walkthrough
+
+The recommended starting point is the [walkthrough skills](TraceLens/Agent/Walkthroughs/README.md). Each one collects a trace of a sample workload and analyzes it with the TraceLens Agent from a single prompt in an agent harness:
+
+- [Eager Workloads](TraceLens/Agent/Walkthroughs/skills/tracelens-eager-analysis/SKILL.md)
+- [Inference Workloads](TraceLens/Agent/Walkthroughs/skills/tracelens-inference-analysis/SKILL.md)
+
+The following sections describe each component in detail:
+
+- [Collect Traces](#collect-traces)
+- [Analyze Traces](#analyze-traces)
+
+#### Collect Traces
 
 TraceLens analyses profiler traces from PyTorch, JAX, and AMD rocprofv3; see [Supported Profile Formats](#supported-profile-formats) for the full list. The instructions below cover collecting a PyTorch trace:
 - **Generic Eager Traces**: Instrument your loop with `torch.profiler.profile(...)`, enabling CPU-side call-stack and shape capture (`with_stack=True`, `record_shapes=True`). Profile a representative steady-state window (a handful of steps, post-warmup) and log the trace with `prof.export_chrome_trace(...)`. A single rank's trace is enough for per-rank analysis. The [PyTorch profiling walkthrough](notebooks/torch-profiling.ipynb) walks through this end to end.
@@ -80,9 +94,7 @@ TraceLens analyses profiler traces from PyTorch, JAX, and AMD rocprofv3; see [Su
 
 To try out TraceLens without collecting your own trace, use the [demo traces](tests/traces) bundled in the repository.
 
-To collect a trace and run the Agent on it from one prompt, follow the [walkthroughs](TraceLens/Agent/Walkthroughs/README.md).
-
-### 3. Analyze your Workload
+#### Analyze Traces
 
 Generate a performance analysis report from an eager execution PyTorch trace with a single command:
 
@@ -136,7 +148,7 @@ To dig deeper, call TraceLens modules directly and build your own analysis. Thes
 
 For community-contributed utilities, including interactive trace dashboards (traceMap), roofline analysis tooling, and a Streamlit UI, see [examples/custom_workflows/](examples/custom_workflows/).
 
-### TraceLens Agent
+##### TraceLens Agent
 
 Analyze a workload autonomously using an agentic system that automates performance analysis and bottleneck prioritization for PyTorch traces. The agent orchestrates the entire analysis workflow to pinpoint underperforming kernels, highlight kernel fusion opportunities, and flag system-level bottlenecks, each backed by root-cause reasoning and a concrete resolution. The result is a prioritized, human-readable markdown report that turns a raw trace into a ranked action list. This report can also be plugged directly into automated performance optimization platforms to drive kernel tuning, system configuration, kernel fusion, and model-code changes. Refer to [TraceLens Agent](TraceLens/Agent/Analysis/README.md) for more details.
 
