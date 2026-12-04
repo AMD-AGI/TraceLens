@@ -1,10 +1,11 @@
 ---
-name: tracelens-inference-analyze
+name: tracelens-inference-analysis
 description: >-
   Profiles Qwen3-8B bf16 serving on vLLM or SGLang with the Magpie profiling skill on this
   machine, checks the trace, and runs the TraceLens analysis orchestrator in inference mode
-  without asking anything, then prints analysis.md and analysis.json. Use when the user asks to
-  follow the tracelens-inference-analyze skill or to try TraceLens inference analysis end to end.
+  without asking anything, then summarizes the findings and lists the report files. Use when the
+  user asks to follow the tracelens-inference-analysis skill or to try TraceLens inference analysis
+  end to end.
 license: MIT
 ---
 
@@ -14,7 +15,7 @@ Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 See LICENSE for license information.
 -->
 
-# TraceLens inference profile and analyze
+# TraceLens inference analysis
 
 ## Full procedure
 

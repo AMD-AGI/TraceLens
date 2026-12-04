@@ -4,20 +4,21 @@ Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 See LICENSE for license information.
 -->
 
-# TraceLens profile and analyze: full procedure
+# TraceLens eager analysis: full procedure
 
 ## Placeholders
 
 | Placeholder | Default |
 |---|---|
-| `<out>` | `<tracelens_dir>/tracelens_runs/profile_<timestamp>`, timestamp from `date +%Y%m%d_%H%M%S` |
+| `<out>` | `<tracelens_dir>/tracelens_runs/eager_<timestamp>`, timestamp from `date +%Y%m%d_%H%M%S` |
+| `<gpu_index>` | `0`; `<n>` when the prompt says "on GPU <n>"; unused with `<named_container>` |
 | `<named_container>` | none; a container the prompt names |
 
 Derived:
 
 | Placeholder | Value | Set in |
 |---|---|---|
-| `<tracelens_dir>`, `<gfx_arch>`, `<gpu_devices>` | printed by Step 0.1 | 0 |
+| `<tracelens_dir>`, `<gfx_arch>` | printed by Step 0.1 | 0 |
 | `<image>` | key `pytorch.<gfx_arch>` in `<tracelens_dir>/TraceLens/Agent/Walkthroughs/skills/images.yaml` | 0 |
 | `<container>` | `<named_container>`, else `walkthrough_<basename of <out>>` | 0 |
 | `<image_path>`, `<user>`, `<uid_gid>`, `<device_gids>` | printed by Step 0.2 | 0 |
@@ -39,7 +40,6 @@ its output.
    ```bash
    python3 -c "import TraceLens, pathlib; print(pathlib.Path(TraceLens.__file__).parents[1])"
    cat /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null | awk '/^gfx_target_version [1-9]/{v=$2; printf "gfx_arch=gfx%d%x%x\n", int(v/10000), int(v/100)%100, v%100}' | sort -u
-   grep -ls '^simd_count [1-9]' /sys/class/kfd/kfd/topology/nodes/*/properties | xargs -r grep -h '^drm_render_minor' | sed 's|drm_render_minor |/dev/dri/renderD|'
    ```
 
    The first command prints `<tracelens_dir>`, which must hold `setup.py`. Then
@@ -51,7 +51,7 @@ its output.
 
    ```bash
    docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' <image> | sed -n 's/^PATH=/image_path=/p'
-   echo user=$(id -un) uid_gid=$(id -u):$(id -g); stat -c device_gid=%g /dev/kfd <gpu_devices> | sort -u
+   echo user=$(id -un) uid_gid=$(id -u):$(id -g); stat -c device_gid=%g /dev/kfd /dev/dri/renderD* | sort -u
    ```
 
 3. **Container.** When `<container>` is `<named_container>`, `docker start` it if it is stopped
@@ -61,14 +61,13 @@ its output.
    docker inspect -f '{{.Config.Image}} {{.State.Running}} user={{.Config.User}} {{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' <container> 2>/dev/null
    ```
 
-   - No output: start it as below, with one `--device=<path>` per `<gpu_devices>` entry and one
-     `--group-add <gid>` per `<device_gids>` entry.
-   - Image `<image>`, user `<uid_gid>`, devices `/dev/kfd` plus exactly `<gpu_devices>`:
+   - No output: start it as below, with one `--group-add <gid>` per `<device_gids>` entry.
+   - Image `<image>`, user `<uid_gid>`, devices `/dev/kfd /dev/dri`:
      `docker start` it if it is stopped, else reuse it.
    - Anything else: stop with `STEP0_CONTAINER_MISMATCH` and the inspect output.
 
    ```bash
-   docker run -d --name <container> --device=/dev/kfd --device=<path> --user <uid_gid> --group-add <gid> \
+   docker run -d --name <container> --device=/dev/kfd --device=/dev/dri -e HIP_VISIBLE_DEVICES=<gpu_index> --user <uid_gid> --group-add <gid> \
      --ipc=host --network=host --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
      -v <tracelens_dir>:<tracelens_dir> -v <out>:<out> -e HOME=/tmp -e PATH=/tmp/.local/bin:<image_path> \
      -e USER=<user> -e PYTHONDONTWRITEBYTECODE=1 --entrypoint tail <image> -f /dev/null
@@ -137,21 +136,24 @@ Reply in this order:
 
 1. If `report_info.trace_quality` in `analysis.json` is `poor`, one line with its `mode` and
    `warnings`.
-2. `<analysis_dir>/analysis.md` in full, under its absolute path.
-3. `<analysis_dir>/analysis.json` in full, under its absolute path.
-4. Absolute paths:
-   - `<out>/cache/analysis_run.yaml`
-   - the `.xlsx` in `<analysis_dir>`
-   - `<analysis_dir>/perf_report_csvs/`
+2. The Executive Summary metrics table from `<analysis_dir>/analysis.md`, verbatim, without the
+   image.
+3. **Findings:** one bullet per P-item heading in `analysis.md`, verbatim.
+4. The kernel source. Take the distinct names in
+   `compute_optimizations[].members[].kernel_name` of `analysis.json`, in order, and run
+   `<prefix> TraceLens_resolve_kernel_source --kernel <name>` on each until a result has
+   `patchable` true and a `source_file`. Show `<kernel name> → <source_file>:<line>`. Skip Triton
+   kernels and cite no P id. If none resolves, show only a link to
+   `<tracelens_dir>/docs/how-to/map-kernel-source.md`.
+5. **Files**, as absolute paths:
+   - `<analysis_dir>/analysis.md`, `<analysis_dir>/analysis.json`, the `.xlsx` in `<analysis_dir>`
+     and `<analysis_dir>/perf_report_csvs/`
    - `<trace>`
+   - `<out>/cache/analysis_run.yaml`
    - when `<container>` is `<named_container>`, that TraceLens was installed editable in it.
-5. Kernel sources, as text only: a name in `compute_optimizations[].members[].kernel_name` maps to
-   its source file and line with `<prefix> TraceLens_resolve_kernel_source --kernel <name>`, or with
-   `--triton-kernel-file <file:line:kernel>` for a Triton kernel. Show it filled in with the first
-   such name, if any, and link `<tracelens_dir>/docs/how-to/map-kernel-source.md`.
-6. The prompt to rerun the Agent, "Follow the analysis orchestrator installed with TraceLens and
-   run it from config <out>/cache/analysis_run.yaml", and `docker rm -f <container>` for a
-   container this skill started.
+6. **Next:** the prompt to rerun the Agent, "Follow the analysis orchestrator installed with
+   TraceLens and run it from config <out>/cache/analysis_run.yaml", then `docker rm -f <container>`
+   for a container this skill started.
 
 After a stop: the DIAG line and its reason, then item 6. Leave out the rerun prompt when
 `analysis_run.yaml` does not exist.

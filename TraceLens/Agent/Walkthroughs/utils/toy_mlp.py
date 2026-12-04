@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Profile one bf16 MLP training step for the tracelens-profile-analyze walkthrough."""
+"""Profile one bf16 MLP training step for the tracelens-eager-analysis walkthrough."""
 
 import argparse
 

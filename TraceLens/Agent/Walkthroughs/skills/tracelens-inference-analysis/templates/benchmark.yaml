@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-# The tracelens-inference-analyze workload: Qwen3-8B bf16 on one GPU, fixed sequence.
+# The tracelens-inference-analysis workload: Qwen3-8B bf16 on one GPU, fixed sequence.
 
 benchmark:
   framework: <framework>
@@ -15,7 +15,7 @@ benchmark:
   timeout_seconds: 7200
 
   envs:
-    HIP_VISIBLE_DEVICES: "0"
+    HIP_VISIBLE_DEVICES: "<gpu_index>"
     TP: 1
     CONC: 32
     ISL: 1024

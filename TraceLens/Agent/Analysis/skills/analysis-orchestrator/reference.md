@@ -161,7 +161,7 @@ Build the cluster prefix using this lookup:
 | Yes | No | `ssh <node> "docker exec -i <container> bash -c 'cd <tracelens_dir> && {CMD}'"` |
 | No | Yes | `ssh <node> "bash -c 'source <venv_path>/bin/activate && cd <tracelens_dir> && {CMD}'"` |
 
-Write the resolved template to `<output_dir>/cache/cmd_prefix.txt`. Then validate that TraceLens is importable in the target environment through the prefix:
+**Local and Cluster:** Write the resolved template to `<output_dir>/cache/cmd_prefix.txt`. Then validate that TraceLens is importable in the target environment through the prefix:
 
 ```bash
 <prefix> python3 -c "import TraceLens; print('PREFIX_OK')"
