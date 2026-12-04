@@ -107,6 +107,9 @@ cmake-build-*/
 # viewer template under Visualizer/model_explorer_export/viewer/ is tracked)
 /*.html
 
+# Walkthrough skill run outputs
+walkthrough_runs/
+
 # Large binaries / artifacts (archives, ML weights, dumps)
 *.pt
 *.pth
