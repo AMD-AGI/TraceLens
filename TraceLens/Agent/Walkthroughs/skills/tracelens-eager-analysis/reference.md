@@ -71,7 +71,7 @@ A stop's reason is the failing command and the last 40 lines of its output.
      -e USER=<user> -e PYTHONDONTWRITEBYTECODE=1 --entrypoint tail <image> -f /dev/null
    ```
 
-   Write `<prefix>` to `<out>/cache/cmd_prefix.txt`. Run `<prefix> test -w <out> -a -f setup.py`.
+   Run `<prefix> test -w <out> -a -f setup.py`.
    If it fails, stop with `STEP0_CONTAINER_MOUNT`: the container must see `<tracelens_dir>` and
    `<out>` at the same paths.
 
@@ -143,7 +143,7 @@ Reply in this order:
    image.
 3. **Findings:** one bullet per P-item heading in `analysis.md`, verbatim.
 4. The kernel source. Take the distinct names in
-   `compute_optimizations[].members[].kernel_name` of `analysis.json`, in order, and run
+   the `compute_optimizations[].members[].kernel_name` lists of `analysis.json`, in order, and run
    `<prefix> TraceLens_resolve_kernel_source --kernel <name>` on each until a result has
    `patchable` true and a `source_file`. Show `<kernel name> → <source_file>:<line>`. Skip Triton
    kernels and cite no P id. If none resolves, show only a link to

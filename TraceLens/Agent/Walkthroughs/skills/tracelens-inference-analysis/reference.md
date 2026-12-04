@@ -192,7 +192,7 @@ Reply in this order:
    image.
 3. **Findings:** one bullet per P-item heading in `analysis.md`, verbatim.
 4. The kernel source. Take the distinct names in
-   `compute_optimizations[].members[].kernel_name` of `analysis.json`, in order, and run
+   the `compute_optimizations[].members[].kernel_name` lists of `analysis.json`, in order, and run
    `<prefix> TraceLens_resolve_kernel_source --kernel <name>` on each until a result has
    `patchable` true and a `source_file`. Show `<kernel name> → <source_file>:<line>`. Skip Triton
    kernels and cite no P id. If none resolves, show only a link to
