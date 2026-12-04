@@ -1779,10 +1779,3 @@ def test_bookend_promotion_adopts_a_warmup_turn_that_does_the_same_work():
     assert len(candidate.roots) == turns - 1
     assert candidate.diagnostics["before_uids"]
     assert candidate.roots[0]["ts"] == live[start]["ts"]
-
-
-def test_console_entry_exits_zero_after_a_split(monkeypatch):
-    monkeypatch.setattr(split, "main", lambda args=None: [{"idx": 0}])
-    with pytest.raises(SystemExit) as exc:
-        sys.exit(split.cli())
-    assert exc.value.code is None

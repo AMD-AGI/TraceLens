@@ -737,10 +737,5 @@ def main(args: argparse.Namespace | None = None) -> list[dict]:
     return execution_details
 
 
-def cli() -> None:
-    """Console-script entry; must return None, since it runs as sys.exit(cli())."""
-    main()
-
-
 if __name__ == "__main__":
-    cli()
+    main()
