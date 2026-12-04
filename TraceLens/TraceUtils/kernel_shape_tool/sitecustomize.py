@@ -244,4 +244,38 @@ def _bootstrap() -> None:
         _install_import_hook()
 
 
+def _next_sitecustomize(entry: str):
+    base = os.path.join(entry or os.getcwd(), "sitecustomize")
+    for path in (base + ".py", os.path.join(base, "__init__.py")):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _run_next_sitecustomize() -> None:
+    """Python imports only the first sitecustomize on sys.path; run the next one."""
+    import importlib.util
+
+    found_self = False
+    for entry in list(sys.path):
+        path = _next_sitecustomize(entry)
+        if path is None:
+            continue
+        try:
+            is_self = os.path.samefile(path, __file__)
+        except OSError:
+            is_self = False
+        if is_self or not found_self:
+            found_self = found_self or is_self
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("sitecustomize", path)
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"Error in sitecustomize {path}: {exc!r}\n")
+        return
+
+
 _bootstrap()
+if __name__ == "sitecustomize":
+    _run_next_sitecustomize()
