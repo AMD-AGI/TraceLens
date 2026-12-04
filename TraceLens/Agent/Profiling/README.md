@@ -45,8 +45,6 @@ pip install git+https://github.com/AMD-AGI/TraceLens.git
 
 > **Skill paths in the package:** The profiling skill lives under `TraceLens/Agent/Profiling/skills/magpie-benchmark-profiling/` (`SKILL.md` + `reference.md`). Cursor’s default project skill discovery uses `.cursor/skills/`; symlink or copy `skills/magpie-benchmark-profiling` there if your workflow relies on automatic skill pickup.
 
-The [inference walkthrough](../Walkthroughs/README.md) runs this skill unattended on a fixed Qwen3-8B workload and analyzes the trace.
-
 ### To run via Cursor chat:
 
 1. **In a Cursor chat with Claude Opus 4.7 High with context length 1M, invoke:**
