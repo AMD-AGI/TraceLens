@@ -8,12 +8,15 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from TraceLens.TraceUtils.utils.annotation_utils import (
     IterationAnnotation,
     find_step_annotations,
     find_step_label,
     innermost_extend_steps,
     parse_draft_prefill_tokens,
+    spec_decode_batch_sizes,
     spec_decode_role,
 )
 import TraceLens.Trace2Tree.trace_capture_merge_experimental as merge
@@ -26,6 +29,7 @@ from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
     _preferred_target_mode,
     _resolve_capture_query,
     find_execution_roots,
+    find_graph_roots_under_execution,
 )
 
 
@@ -125,6 +129,105 @@ def test_find_execution_roots_uses_innermost_extend():
     verify = _span(3, "step[VERIFY bs=8 forward_id=4]", 2000, 100)
     roots = find_execution_roots(SimpleNamespace(events=[outer, inner, verify]))
     assert [e[UID] for e in roots] == [2, 3]
+
+
+# A container root marks where an iteration begins but carries no batch size of
+# its own, so it can only name a capture through the annotations it wraps.
+# ``scheduler.run_batch`` is the container used here because it is the sole
+# entry in ``ITERATION_PREFERRED_PATTERNS``; any other name is not a root at all.
+CONTAINER = "scheduler.run_batch"
+PREFILL_STEP = "step[EXTEND bs=1 toks=2048 c_sq=2048 c_sqsq=1]"
+VERIFY_STEP = "step[VERIFY bs=8 forward_id=1]"
+DRAFT_STEP = "step[DRAFT bs=4 forward_id=1]"
+
+
+def _container_trace():
+    """A container-rooted trace: a prefill iteration, then a decode iteration
+    whose container wraps replays of two different roles."""
+    return [
+        _span(1, CONTAINER, 0, 1000),
+        _span(2, PREFILL_STEP, 10, 900),
+        _span(3, CONTAINER, 2000, 1000),
+        _span(4, VERIFY_STEP, 2010, 400),
+        _span(5, DRAFT_STEP, 2500, 400),
+    ]
+
+
+def test_containers_are_expanded_into_the_annotations_they_contain():
+    roots = find_execution_roots(SimpleNamespace(events=_container_trace()))
+    assert [e[UID] for e in roots] == [2, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "uid, role, batch_sizes",
+    [
+        # Prefill is keyed by token count, decode by request count, and a
+        # drafter borrows the request count of the verify beside it.
+        (2, "target", ("2048",)),
+        (4, "target", (8,)),
+        (5, "drafter", (8,)),
+    ],
+    ids=["prefill", "verify", "draft"],
+)
+def test_each_expanded_root_names_a_capture_in_its_own_role(uid, role, batch_sizes):
+    events = _container_trace()
+    roots = find_execution_roots(SimpleNamespace(events=events))
+    steps = sorted(find_step_annotations(events), key=lambda e: e["ts"])
+    spec = dict(zip((r[UID] for r in roots), spec_decode_batch_sizes(roots)))
+    root = next(r for r in roots if r[UID] == uid)
+    query = _resolve_capture_query(root, find_step_label(steps, root), spec[uid])
+    assert query[:2] == (role, batch_sizes)
+
+
+def test_a_two_role_container_does_not_claim_its_replays_twice():
+    """Each replay of a decode iteration belongs to exactly one root, of the
+    role that replayed it. A container kept alongside its contents would claim
+    both, which is why the single step label its time span resolves to is not
+    enough to stand in for it.
+    """
+    events = _container_trace()
+    roots = find_execution_roots(SimpleNamespace(events=events))
+    replays = [
+        _span(6, "hipGraphLaunch", 2100, 10),
+        _span(7, "hipGraphLaunch", 2600, 10),
+    ]
+    claimed = [
+        (
+            spec_decode_role(r["name"]),
+            [g[UID] for g in find_graph_roots_under_execution(r, replays)],
+        )
+        for r in roots
+    ]
+    assert claimed == [(None, []), ("target", [6]), ("drafter", [7])]
+
+
+@pytest.mark.parametrize(
+    "contained", [[], ["step[WARMUP]"]], ids=["empty", "unparsable_label"]
+)
+def test_a_container_holding_nothing_usable_is_kept(contained):
+    events = [_span(0, CONTAINER, 0, 1000)]
+    events += [_span(i, name, 10 * i, 10) for i, name in enumerate(contained, start=1)]
+    roots = find_execution_roots(SimpleNamespace(events=events))
+    assert [e[UID] for e in roots] == [0]
+
+
+@pytest.mark.parametrize("stage_name", ["draft", "draft_extend"])
+@pytest.mark.parametrize(
+    "stage_span, label_span",
+    [((100, 50), (110, 30)), ((110, 30), (100, 50))],
+    ids=["label_inside_stage", "stage_inside_label"],
+)
+def test_a_draft_stage_span_wins_over_an_overlapping_draft_label(
+    stage_name, stage_span, label_span
+):
+    """Both annotations describe the same drafter replay, so only the stage
+    span may be a root; it also distinguishes extend from decode, which the
+    label does not. Containment runs either way depending on the build.
+    """
+    stage = _span(1, stage_name, *stage_span)
+    label = _span(2, DRAFT_STEP, *label_span)
+    roots = find_execution_roots(SimpleNamespace(events=[stage, label]))
+    assert [e[UID] for e in roots] == [1]
 
 
 def test_resolve_capture_query_draft_prefill():

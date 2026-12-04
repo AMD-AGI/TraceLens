@@ -53,9 +53,9 @@ SGLANG_NATIVE_PATTERN = re.compile(
     r"step\[(?:EXTEND|DECODE|MIXED)\b.*\]", re.IGNORECASE
 )
 
-# Spec-decode roots that replay graphs. The drafter graphs replay directly under
-# the draft / draft_extend stage spans; step[DRAFT bs=N] only wraps eager
-# draft-model forwards, so it is not a root.
+# Spec-decode roots that replay graphs. The drafter graphs replay under the
+# draft / draft_extend stage spans, and under step[DRAFT bs=N ...] in builds that
+# emit the detailed label in place of the stage span.
 # Native VERIFY parses as sglang_native but stays out of the backup tier so
 # native-trace splits are unchanged; the detailed label is a primary-tier root.
 # step[VERIFY bs=32]
@@ -69,6 +69,10 @@ SPEC_ROLE_DRAFTER_EXTEND = "drafter_extend"
 # draft_extend   <- drafter extend (eager, prefill-shaped)
 SGLANG_DRAFT_DECODE_PATTERN = re.compile(r"^draft$")
 SGLANG_DRAFT_EXTEND_PATTERN = re.compile(r"^draft_extend$")
+# step[DRAFT bs=5 forward_id=18026]  <- drafter decode (graph replay)
+# The label does not distinguish extend from decode, so where a build emits both
+# it and a stage span ``find_execution_roots`` keeps the stage span.
+SGLANG_STEP_DRAFT_PATTERN = re.compile(r"step\[DRAFT\b[^\]]*\]", re.IGNORECASE)
 # vLLM wraps sample_tokens with the execute annotation shape. The HIP graph
 # replays under it are the drafter; the lookup key is generation request count,
 # not the token batch in sq.
@@ -88,6 +92,7 @@ SPEC_VERIFY_PATTERNS = [SGLANG_VERIFY_PATTERN, ATOM_VERIFY_PATTERN]
 SPEC_DRAFT_PATTERNS = [
     (SGLANG_DRAFT_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
     (SGLANG_DRAFT_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
+    (SGLANG_STEP_DRAFT_PATTERN, SPEC_ROLE_DRAFTER),
     (VLLM_SAMPLE_PATTERN, SPEC_ROLE_DRAFTER),
     (ATOM_PROPOSE_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
     (ATOM_PROPOSE_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
