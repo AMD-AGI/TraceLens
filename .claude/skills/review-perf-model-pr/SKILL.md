@@ -25,7 +25,8 @@ nothing behind cannot be checked, so a skipped step is written as
 This skill covers perf-model files: `TraceLens/PerfModel/**`, `TraceLens/Trace2Tree/extensions/**`,
 the validator under `TraceLens/Agent/PerfModel/validate_perf_model/**`, and their tests. When the PR
 also changes other files, run the `review-pr` skill for those and merge its blocking issues into this
-card.
+card. When `review-pr` invokes this skill, it owns the card: return the blocking issues and leave the
+card and the validation table in your `$WORK`, without publishing.
 
 ## Inputs
 

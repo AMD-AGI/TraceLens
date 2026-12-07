@@ -102,6 +102,13 @@ families (S structure, L logic, Q quality, D docs), and a reviewer told to atten
 attends to none. Match rows generously: a row you are unsure about is taken, never dropped. D5 is on
 every list; the review method itself lives in Steps 0–8, not in a rule.
 
+**Perf-model files.** If `files.txt` has a path in the scope of
+[`review-perf-model-pr`](../review-perf-model-pr/SKILL.md) (its opening paragraph lists the paths),
+also run that skill on the same PR with `$WORK/perf` as its work directory. It reviews those files
+only. Its surviving blocking issues join this card under their own keys (`P<n>`, `GEN-<n>`,
+`VAL-<n>`), ranked with the rest; its validation table stays in `$WORK/perf`, and a finding that
+rests on a ratio quotes it in `Impact`. This skill alone writes and publishes the card.
+
 ## Step 2 — Semantic understanding
 
 Answer all five from the diff, not the description. One line each into `$WORK/answers.txt`,
