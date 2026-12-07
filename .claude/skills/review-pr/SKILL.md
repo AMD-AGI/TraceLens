@@ -50,7 +50,7 @@ in [`README.md`](../../../README.md) § Documentation and [`docs/`](../../../doc
 gated by a static tool is out of scope: re-flagging a gated rule is a defect in the review, not a
 finding. The gates in this repo are `black` (format), `ruff` restricted to `F401,F841,RET502,RET503`,
 `import-linter` (no circular dependencies, via `.importlinter`), CodeQL, the `--cov-fail-under=95`
-coverage floor with Codecov, the copyright-header test, and the lychee/skillscope checks on
+coverage floor with Codecov, the copyright-header test, and the lychee/skillgauge checks on
 `TraceLens/Agent/**/skills/**`. The ruff selection is deliberately narrow: an unused import or an
 inconsistent return is caught, but import ordering and most style are not gated, so those are the
 author's call and never a finding. A set of further `ruff`/`import-linter` checks is *proposed* but
