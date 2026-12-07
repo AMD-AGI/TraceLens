@@ -1,0 +1,32 @@
+###############################################################################
+# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+# The tracelens-inference-analysis workload: Qwen3-8B bf16 on one GPU, fixed sequence.
+
+benchmark:
+  framework: <framework>
+  model: Qwen/Qwen3-8B
+  precision: bf16
+  docker_image: <image>
+  hf_cache_path: <hf_home>
+  timeout_seconds: 7200
+
+  envs:
+    HIP_VISIBLE_DEVICES: "<gpu_index>"
+    TP: 1
+    CONC: 32
+    ISL: 1024
+    OSL: 1024
+    RANDOM_RANGE_RATIO: 0.8
+    MAX_MODEL_LEN: 4096
+
+  profiler:
+    torch_profiler:
+      enabled: true
+    system_profiler:
+      enabled: false
+    tracelens:
+      enabled: false # analysis runs in the TraceLens agent, not in Magpie

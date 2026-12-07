@@ -1,0 +1,15 @@
+###############################################################################
+# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+# Base image per framework and GPU arch. A vLLM version needs its patch in
+# examples/custom_workflows/inference_analysis/build_docker_vllm.sh; SGLang runs unpatched.
+
+pytorch:
+  gfx942: docker.io/rocm/pytorch:latest
+vllm:
+  gfx942: docker.io/vllm/vllm-openai-rocm:v0.34.0-rocm100
+sglang:
+  gfx942: docker.io/lmsysorg/sglang-rocm:v0.5.23-rocm10-mi30x-20261111
