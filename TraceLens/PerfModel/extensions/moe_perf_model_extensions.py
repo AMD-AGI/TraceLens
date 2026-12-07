@@ -2389,6 +2389,157 @@ class moe_sorting_opus_fwd(MoeSortScatterGather):
         return None
 
 
+class sgl_kernel_moe_align_block_size:
+    """
+    Performance model for sgl_kernel::moe_align_block_size.
+
+    Reference implementation:
+        sglang/kernels/aot/csrc/moe/moe_align_kernel.cu (wrapper:
+        sglang/srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py)
+
+    Buckets the routed (token, expert) pairs by expert: counts the pairs per
+    expert, pads each count to a multiple of block_size, scans the padded
+    counts, writes one expert id per block, and scatters each pair index to
+    its slot in sorted_token_ids. Integer work only.
+
+    Signature:
+        def moe_align_block_size(
+            topk_ids: torch.Tensor,          # [0] input, int32/int64 [T, topk]; expert id per pair
+            num_experts: int,                # [1] scalar, expert buckets including the -1 bucket
+            block_size: int,                 # [2] scalar, padding multiple per expert
+            sorted_token_ids: torch.Tensor,  # [3] output (in place), int32 [P]
+            experts_ids: torch.Tensor,       # [4] output (in place), int32 [P / block_size]
+            num_tokens_post_pad: torch.Tensor,  # [5] output (in place), int32 [1] or [2]
+            cumsum_buffer: torch.Tensor,     # [6] output (in place), int32 [num_experts + 1]
+            pad_sorted_token_ids: bool,      # [7] scalar, fill all of sorted_token_ids with T*topk first
+            ignore_invalid_expert: bool,     # [8] scalar, skip ids < 0
+        ) -> None
+
+    Options:
+        Shape variants: the two-kernel path (align + count_and_sort) and the
+            single-block small-batch path (T*topk < 1024 and num_experts <= 64),
+            which writes no cumsum_buffer; both are covered. With
+            pad_sorted_token_ids False and ignore_invalid_expert True the number
+            of scattered pairs is runtime-only; that variant returns no-perf.
+        Allowed values: block_size > 0; P = sorted_token_ids length.
+        Dtypes: topk_ids int32 or int64; every output int32.
+
+    Expected Input Dims from trace:
+        [(T, topk), (), (), (P,), (B,), (1,), (num_experts + 1,), (), ()]
+
+    Expected Input type from trace:
+        [int, Scalar, Scalar, int, int, int, int, Scalar, Scalar]
+
+    Concrete Inputs[1] = num_experts
+    Concrete Inputs[2] = block_size
+    Concrete Inputs[7] = pad_sorted_token_ids
+    Concrete Inputs[8] = ignore_invalid_expert
+
+    Roofline -- FLOPs (integer ops):
+        2 * pairs + num_experts,  pairs = T * topk
+        Counts: one histogram increment and one scatter-rank increment per
+        pair, one round-up per expert. Leaves out: the scan and the
+        binary search per block.
+
+    Roofline -- bytes moved:
+        bytes_read_ids     = pairs * bpe(topk_ids)
+        bytes_write_sorted = (P if pad_sorted_token_ids else pairs) * 4
+        bytes_write_blocks = min(B, ceil(pairs / block_size)) * 4
+        bytes_write_cumsum = (num_experts + 1) * 4   (0 on the small-batch path)
+        bytes_write_total  = 4
+        Total              = sum of the above
+
+    Notes:
+        The written expert-block count is runtime-only (num_tokens_post_pad /
+        block_size); ceil(pairs / block_size) is its lower bound, so the model
+        never over-predicts it. The kernel reads topk_ids twice (count and
+        scatter); the model counts one read. compute precision is None (no
+        floating-point math).
+
+    Vendor roofline reference:
+        sglang/test/kernels/moe_align.py (correctness only, no roofline)
+    """
+
+    category = "MoE_aux"
+    bwd_category = None
+    sheet_category = "MoE_aux"
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        concrete = args.get("Concrete Inputs") or []
+        details = {}
+        if len(dims) < 7 or len(concrete) < 9 or not dims[0] or not dims[3]:
+            return add_logical_batch_size(details, event)
+        try:
+            num_experts = int(concrete[1])
+            block_size = int(concrete[2])
+        except (TypeError, ValueError):
+            return add_logical_batch_size(details, event)
+        pairs = prod(dims[0])
+        details.update(
+            {
+                "pairs": pairs,
+                "num_experts": num_experts,
+                "block_size": block_size,
+                "sorted_len": dims[3][0],
+                "max_blocks": dims[4][0] if dims[4] else None,
+                "pad_sorted_token_ids": str(concrete[7]).strip() == "True",
+                "ignore_invalid_expert": str(concrete[8]).strip() == "True",
+                "small_batch": pairs < 1024 and num_experts <= 64,
+                "ids_bpe": name2bpe(types[0]) if types else None,
+            }
+        )
+        return add_logical_batch_size(details, event)
+
+    def flops(self):
+        pairs = self.param_details.get("pairs")
+        num_experts = self.param_details.get("num_experts")
+        if not pairs or not num_experts:
+            return None
+        return 2 * pairs + num_experts
+
+    def bytes(self):
+        p = self.param_details
+        pairs, block = p.get("pairs"), p.get("block_size")
+        if not pairs or not block or not p.get("ids_bpe"):
+            return None
+        if not dense_counted_tensor(self.event, (0, 3)):
+            return None
+        if p["pad_sorted_token_ids"]:
+            sorted_elems = p["sorted_len"]
+        elif p["ignore_invalid_expert"]:
+            return None
+        else:
+            sorted_elems = pairs
+        blocks = -(-pairs // block)
+        if p.get("max_blocks"):
+            blocks = min(blocks, p["max_blocks"])
+        cumsum_elems = 0 if p["small_batch"] else p["num_experts"] + 1
+        return (
+            pairs * p["ids_bpe"] + sorted_elems * 4 + blocks * 4 + cumsum_elems * 4 + 4
+        )
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for MoE align is not defined.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward pass for MoE align is not defined.")
+
+    def get_compute_precision(self):
+        return None
+
+    def get_maf_type(self):
+        return "vector"
+
+
 def _optional_tensor_bytes(dims, types, index):
     if len(dims) <= index or not dims[index] or prod(dims[index]) <= 0:
         return 0

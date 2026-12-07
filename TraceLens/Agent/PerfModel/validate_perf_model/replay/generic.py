@@ -279,6 +279,36 @@ def _call_moe_sorting_fwd(t, c):
     )
 
 
+def _call_sgl_kernel_moe_align_block_size(t, c):
+    import sgl_kernel
+
+    # (topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+    #  num_tokens_post_pad, cumsum_buffer, pad_sorted_token_ids,
+    #  ignore_invalid_expert). The wrapper passes num_experts + 1 buckets and
+    # each row routes to distinct experts, so draw distinct ids per row. Drawn
+    # on the first (warmup) call only, so the measured window holds no RNG.
+    num_buckets = c.get(1, 257)
+    if "topk_ids" not in t:
+        rows, topk = t[0].shape
+        t["topk_ids"] = (
+            torch.rand(rows, num_buckets - 1, device="cuda")
+            .argsort(dim=1)[:, :topk]
+            .to(t[0].dtype)
+            .contiguous()
+        )
+    return sgl_kernel.moe_align_block_size(
+        t["topk_ids"],
+        num_buckets,
+        c.get(2, 16),
+        t[3],
+        t[4],
+        t[5],
+        t[6],
+        c.get(7, True),
+        c.get(8, False),
+    )
+
+
 def _call_mxfp4_moe_sort_hip(t, c):
     from aiter.ops.quant import mxfp4_moe_sort_hip
 
@@ -402,6 +432,11 @@ OP_CALL_SPEC = {
     "moe_sorting_fwd": {
         "call": _call_moe_sorting_fwd,
         "output_indices": [2, 3, 4, 5, 6],
+        "skip_indices": [],
+    },
+    "sgl_kernel_moe_align_block_size": {
+        "call": _call_sgl_kernel_moe_align_block_size,
+        "output_indices": [3, 4, 5, 6],
         "skip_indices": [],
     },
     "mxfp4_moe_sort_hip": {

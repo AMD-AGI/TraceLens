@@ -52,6 +52,7 @@ def _get_moe_mappings():
         "sglang_profiler::fused_moe_triton_kernels_fused_append_shared_experts": moe_perf_model_extensions.sglang_fused_append_shared_experts,
         "aiter::_opus_moe_stage1_a8w4_fwd_raw": moe_perf_model_extensions.moe_opus_stage1_a8w4,
         "aiter::moe_sorting_opus_fwd": moe_perf_model_extensions.moe_sorting_opus_fwd,
+        "sgl_kernel::moe_align_block_size": moe_perf_model_extensions.sgl_kernel_moe_align_block_size,
         "aiter::topk_softplus": perf_model_extensions.topk_softplus,
         "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
         "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,

@@ -114,6 +114,12 @@ _CSV_ONLY_OPS = (
         "aiter::mxfp4_moe_sort_hip",
     ),
     (
+        "sgl_kernel_moe_align_block_size",
+        "moe",
+        "SGLang sgl_kernel MoE align (expert bucketing with block padding)",
+        "sgl_kernel::moe_align_block_size",
+    ),
+    (
         "sgl_kernel_silu_and_mul",
         "activation",
         "SGLang sgl_kernel SiLU-and-mul (needs an SGLang runtime)",
