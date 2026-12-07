@@ -4,6 +4,10 @@ Copyright (c) 2024 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 See LICENSE for license information.
 -->
 
+<p align="center">
+  <img src="docs/images/logo.png" alt="TraceLens" width="500">
+</p>
+
 # TraceLens
 
 [![Tests](https://github.com/AMD-AGI/TraceLens/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/AMD-AGI/TraceLens/actions/workflows/unit-tests.yml)
