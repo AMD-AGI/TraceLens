@@ -13,10 +13,8 @@ Two skills that each collect a trace on this machine and run the TraceLens Agent
 
 ## Prerequisites
 
-- An AMD GPU. One without an arch file in [`TraceLens/Agent/Analysis/utils/arch/`](../Analysis/utils/arch/) is measured once at Step 0, which adds a few minutes.
-- Docker
 - TraceLens installed editable from a git checkout: `git clone https://github.com/AMD-AGI/TraceLens && pip install -e TraceLens`
-- `tracelens-inference-analysis` only: a Magpie checkout in `MAGPIE_DIR` (otherwise the skill clones one), and about 16 GB free in the HuggingFace cache
+- `\tracelens-inference-analysis` only: a Magpie checkout in `MAGPIE_DIR` (otherwise the skill clones one), and about 16 GB free in the HuggingFace cache
 
 ## Quick Start - How to Use
 
