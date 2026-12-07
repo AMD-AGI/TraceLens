@@ -41,7 +41,7 @@ depends on the framework and how the model is executed:
 | Graph execution + graph capture [^1] | Yes | Yes (patches required) | |
 
 [^1]: Graph-mode analysis using graph-capture and graph-replay traces is
-supported for vLLM, SGLang, and ATOM (proposed patches required).
+supported for vLLM, SGLang, ATOM, and xDiT (proposed patches required).
 
 ## Before you begin
 
@@ -168,7 +168,24 @@ bash examples/custom_workflows/inference_analysis/build_docker_atom.sh \
     -t tracelens-atom
 ```
 
-Each script starts from the base image and runs
+**xDiT.** The xDiT build script supports diffusion model profiling with xDiT. It takes
+the xDiT version as its first argument, followed by the path to your local
+TraceLens clone and any standard `docker build` flags:
+
+| Version | Base image | Patch file |
+|---------|-----------|------------|
+| `v26.6` | `rocm/pytorch-xdit:v26.6` | `config_xdit_v26.6.patch` |
+| `v26.7` | `rocm/pytorch-xdit:v26.7` | `config_xdit_v26.7.patch` |
+| `v26.8` | `rocm/pytorch-xdit:v26.8` | `config_xdit_v26.8.patch` |
+
+```bash
+bash examples/custom_workflows/inference_analysis/build_docker_xdit.sh \
+    v26.7 \
+    /path/to/TraceLens \
+    -t tracelens-xdit:v26.7
+```
+
+The vLLM, SGLang, and ATOM scripts start from the base image and run
 `python3 tracelens_patch apply --framework <name> --require-patch` inside it.
 `tracelens_patch` reads the framework version from the installed package, picks the
 patch set whose folder or file name carries that version, applies it, and writes a
@@ -176,7 +193,7 @@ receipt to `/opt/tracelens/receipt.json` listing the patched files and the profi
 options the image supports. The build fails when no patch set applies, unless the
 version needs none. The vLLM and SGLang images also get TraceLens installed. To add
 a version, add its patch folder or file under the framework's patch directory; the
-name gives the version it covers.
+name gives the version it covers. The xDiT script applies its patch directly.
 
 Create a container from the resulting image.
 
@@ -214,6 +231,8 @@ To apply them:
    ATOM patches are in
    [`atom_roofline_patches`](https://github.com/AMD-AGI/TraceLens/tree/main/examples/custom_workflows/inference_analysis/atom_roofline_patches),
    one directory per version, each applied in full.
+   xDiT patches are in
+   [`xdit_patches`](https://github.com/AMD-AGI/TraceLens/tree/main/examples/custom_workflows/inference_analysis/xdit_patches).
 
    Or let TraceLens pick and apply the right set for the framework your Python
    imports: `python3 /path/to/TraceLens/tracelens_patch apply --framework vllm
@@ -328,6 +347,17 @@ ATOM has no server-side delay/duration equivalent to vLLM's
 client instead, by posting to the `start_profile` and `stop_profile` endpoints
 around the region of interest (this is what `benchmark_serving --profile`
 does).
+
+**xDiT.** The `config_xdit_v*.patch` patches add two flags to the `xfuser`
+runner. Pass them using the `EXTRA_XDIT_ARGS` environment variable (or directly to
+the `xdit` CLI):
+
+| Flag                        | Type    | Default  | Description                                                                                                                                                                            |
+| --------------------------- | ------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--profile_capture_phase` | flag    | disabled | Profile the graph-capture phase and write a capture trace to`<output_dir>/capture_traces/capture_rank_0.json.gz`. Required to recover shapes and call stacks in graph-mode analysis. |
+| `--profile_wait`          | `int` | `0`    | Number of profiler warm-up iterations before active collection during the replay phase. Set to`1` to work around a ROCTracer bug that causes empty traces when `wait=0`.           |
+
+In addition, `--profile` must be set to enable xDiT profiling.
 
 
 ## Split inference traces (optional)
