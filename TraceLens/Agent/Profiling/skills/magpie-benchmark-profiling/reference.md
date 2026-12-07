@@ -120,11 +120,20 @@ After reading the config, work out whether the image needs profiling patches at 
 
 The TraceLens checkout is the only source of truth: patches keep landing for newer framework versions, so never decide from a remembered cutoff. Read the framework version from the image (step 1 of the unattended rule above), then look it up in `<TraceLens_repo>/examples/custom_workflows/inference_analysis/`:
 
-| Framework | Build script entry | Patch it applies |
-|---|---|---|
-| vLLM `0.X.Y` | arm `vX)` in `build_docker_vllm.sh` | `vllm_patches/config_vllm_v0.X.*.patch` (its `PATCH_FILE`) |
-| SGLang `0.5.N` | a version `normalize_version()` accepts in `build_docker_sglang.sh`, with a `resolve_base_image()` row for the GPU type | `sglang_roofline_patches/sglang_0_5_N/` |
-| ATOM `0.1.N` release | arm `v1N)` (or `v16rc)`) in `build_docker_atom.sh` | `atom_roofline_patches/atom_0_1_*/` (its `PATCH_DIR`) |
+| Framework | Patch set, named by the version it covers |
+|---|---|
+| vLLM `0.X.Y` | `vllm_patches/config_vllm_v0.X.0.patch` (any `0.X.*`), or a file carrying the exact dev version such as `config_vllm_v0.29.1rc1.dev47+gdc36fcce9.patch` |
+| SGLang `0.5.N` | `sglang_roofline_patches/sglang_0_5_N/`, plus `sglang_0_5_N_sgldev/` for `rocm/sgl-dev` images; 0.5.19 and later need none (`upstream_from` in `tracelens_patch/manifests/sglang.json`) |
+| ATOM `0.1.N` release | `atom_roofline_patches/atom_0_1_N/` |
+
+The quickest check runs TraceLens's own selection against the image:
+
+```bash
+docker run --rm -v <TraceLens_repo>:/tl:ro <image> \
+  python3 /tl/tracelens_patch detect --framework <vllm|sglang|atom>
+```
+
+`patch.status` is `not_applied` (a patch set exists; build an image), `already_applied`, `not_needed`, or `unavailable` (no patch set for this version), and `matching_entries` names the candidate sets.
 
 - **Entry exists and its patch is present:** build a patched image. This includes recent versions: for example, the vLLM v26+ patches still add graph-capture tracing that upstream lacks.
 - **Version newer than every entry:** use the image as is. The script's fallback message explains why (for example, ATOM nightlies from 2026-07-22 have the options upstream). The trace checks (Step 5, or the caller's own check in unattended mode) catch anything still missing.
@@ -144,7 +153,7 @@ Present the supported inference server and version options based on the `framewo
 
 **For vLLM (`framework: vllm`):**
 
-Read `examples/custom_workflows/inference_analysis/build_docker_vllm.sh` and extract each `vXX)` arm of the `case "${VLLM_VERSION}" in` block along with its `BASE_IMAGE`. Present the result as a table and ask the user to pick one, for example:
+List `examples/custom_workflows/inference_analysis/vllm_patches/config_vllm_v0.N.0.patch`; each file gives the version tag `vN`. Read the base image for each tag from the `case "${MINOR}" in` block of `build_docker_vllm.sh` (tags without an arm use `vllm/vllm-openai-rocm:v0.N.0`). Present the result as a table and ask the user to pick one, for example:
 
 > "Which vLLM version would you like to build a patched image for?
 >
@@ -163,16 +172,16 @@ ssh <node> "cd <TraceLens_repo> && \
     -t tracelens-vllm"
 ```
 
-Where `<version_tag>` is one of the `vXX` tags listed in the script's `case` statement.
+Where `<version_tag>` is one of the `vN` tags from the patch files.
 
-The script only carries arms for versions that still need a patch, and rejects anything newer with a message saying the options are upstream. If the user asks for a version it does not list, do not look for a workaround — tell them to run the stock upstream image for that version. The profiler flags in Step 2b are identical for patched and upstream images, so nothing else in this workflow changes.
+The script rejects a tag with no patch file. If the user asks for a version it does not list, do not look for a workaround — tell them to run the stock upstream image for that version. The profiler flags in Step 2b are identical for patched and upstream images, so nothing else in this workflow changes.
 
 **For SGLang (`framework: sglang`):**
 
-Read `examples/custom_workflows/inference_analysis/build_docker_sglang.sh`. The script supports two dimensions selected via flags: `--sglang-version` and `--gpu-type`. Discover the currently supported combinations by parsing the script (do **not** hardcode the lists in this skill — they change as new versions land):
+Read `examples/custom_workflows/inference_analysis/build_docker_sglang.sh`. The script supports two dimensions selected via flags: `--sglang-version` and `--gpu-type`. Discover the currently supported combinations from the checkout (do **not** hardcode the lists in this skill — they change as new versions land):
 
-- Parse the `normalize_version()` function to enumerate accepted SGLang version tokens (the canonical version is whatever the function `echo`s, e.g. `0.5.9`, `0.5.11`).
-- Parse the `resolve_base_image()` function's `case "${version}:${gpu}" in` block to enumerate the full `(version, gpu_type) -> base_image` matrix. Each arm pattern like `0.5.9:mi350|0.5.9:mi355)` expands to one row per `version:gpu` pair.
+- The versions with a patch set are the `sglang_roofline_patches/sglang_0_5_N/` folders (ignore the `_sgldev` ones; they are tried automatically on `rocm/sgl-dev` bases).
+- The base image comes from the script: `lmsysorg/sglang:v<version>-rocm720-mi30x` for MI300 and `-mi35x` for MI350/MI355, with `rocm700` for 0.5.9.
 
 Present the discovered matrix to the user as a table and ask them to pick one row:
 
@@ -194,7 +203,7 @@ ssh <node> "cd <TraceLens_repo> && \
     -t tracelens-sglang"
 ```
 
-The script starts a container from the resolved base image, applies the matching sglang roofline patches from `sglang_roofline_patches/sglang_<ver_with_underscores>/` (auto-derived from `--sglang-version`), and installs TraceLens inside it.
+The script starts from the resolved base image, runs `tracelens_patch apply` inside it (which reads the installed SGLang version and applies the matching patch set), and installs TraceLens. The build fails if no patch set applies.
 
 **For ATOM (`framework: atom`):**
 
@@ -217,7 +226,7 @@ ssh <node> "cd <TraceLens_repo> && \
     -t tracelens-atom"
 ```
 
-The script applies every patch in `atom_roofline_patches/atom_0_1_*/` (auto-derived from the version tag) to the atom package inside the image. As with vLLM, it only carries arms for versions that still need a patch; if the user asks for a newer nightly, tell them to run the stock image instead.
+The script runs `tracelens_patch apply` inside the image, which applies the `atom_roofline_patches/atom_0_1_N/` set matching the installed ATOM version. As with vLLM, it only carries arms for versions that still need a patch; if the user asks for a newer nightly, tell them to run the stock image instead.
 
 **After building:** Update the `docker_image` field in the benchmark YAML config to use the newly built image:
 

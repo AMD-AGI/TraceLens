@@ -5,162 +5,23 @@
   "dists": [
     "sglang"
   ],
-  "entries": [
+  "upstream_from": {
+    "version": "0.5.19",
+    "note": "profiling support is upstream from 0.5.19; no patch is needed"
+  },
+  "patch_sets": [
     {
-      "id": "sglang-0.5.9",
-      "match": {
-        "min": "0.5.9",
-        "below": "0.5.10"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_9"
+      "dir": "sglang_roofline_patches",
+      "covers": "patch"
     },
     {
-      "id": "sglang-0.5.11",
-      "match": {
-        "min": "0.5.11",
-        "below": "0.5.12"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_11"
-    },
-    {
-      "id": "sglang-0.5.12",
-      "match": {
-        "min": "0.5.12",
-        "below": "0.5.13"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_12"
-    },
-    {
-      "id": "sglang-0.5.13",
-      "match": {
-        "min": "0.5.13",
-        "below": "0.5.14"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_13"
-    },
-    {
-      "id": "sglang-0.5.14",
-      "match": {
-        "min": "0.5.14",
-        "below": "0.5.15"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_14"
-    },
-    {
-      "id": "sglang-0.5.15",
-      "match": {
-        "min": "0.5.15",
-        "below": "0.5.16"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_15"
-    },
-    {
-      "id": "sglang-0.5.16",
-      "match": {
-        "min": "0.5.16",
-        "below": "0.5.17"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_16"
-    },
-    {
-      "id": "sglang-0.5.17",
-      "match": {
-        "min": "0.5.17",
-        "below": "0.5.18"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_17"
-    },
-    {
-      "id": "sglang-0.5.17-sgldev",
-      "match": {
-        "min": "0.5.17",
-        "below": "0.5.18"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_17_sgldev",
-      "note": "rocm/sgl-dev images that track main; tried when the release set does not apply"
-    },
-    {
-      "id": "sglang-0.5.18",
-      "match": {
-        "min": "0.5.18",
-        "below": "0.5.19"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_18",
-      "optional": [
-        {
-          "id": "sglang-gc-0.5.18",
-          "match": {
-            "min": "0.5.18",
-            "below": "0.5.19"
-          },
-          "patch_dir": "sglang_gc_patch/sglang_0_5_18",
-          "note": "unique graph-capture trace names per attention/LoRA variant"
-        }
-      ]
-    },
-    {
-      "id": "sglang-0.5.18-sgldev",
-      "match": {
-        "min": "0.5.18",
-        "below": "0.5.19"
-      },
-      "patch_dir": "sglang_roofline_patches/sglang_0_5_18_sgldev",
-      "note": "rocm/sgl-dev images that track main; tried when the release set does not apply",
-      "optional": [
-        {
-          "id": "sglang-gc-0.5.18",
-          "match": {
-            "min": "0.5.18",
-            "below": "0.5.19"
-          },
-          "patch_dir": "sglang_gc_patch/sglang_0_5_18",
-          "note": "unique graph-capture trace names per attention/LoRA variant"
-        }
-      ]
-    },
-    {
-      "id": "sglang-upstream",
-      "match": {
-        "min": "0.5.19"
-      },
-      "upstream": true,
-      "note": "profiling support is upstream from 0.5.19; no patch is needed",
-      "optional": [
-        {
-          "id": "sglang-gc-0.5.19",
-          "match": {
-            "min": "0.5.19",
-            "below": "0.5.20"
-          },
-          "patch_dir": "sglang_gc_patch/sglang_0_5_19",
-          "note": "unique graph-capture trace names per attention/LoRA variant"
-        },
-        {
-          "id": "sglang-gc-0.5.20",
-          "match": {
-            "min": "0.5.20",
-            "below": "0.5.21"
-          },
-          "patch_dir": "sglang_gc_patch/sglang_0_5_20",
-          "note": "unique graph-capture trace names per attention/LoRA variant"
-        },
-        {
-          "id": "sglang-gc-0.5.21",
-          "match": {
-            "min": "0.5.21",
-            "below": "0.5.22"
-          },
-          "patch_dir": "sglang_gc_patch/sglang_0_5_21",
-          "note": "unique graph-capture trace names per attention/LoRA variant; prefill graph capture"
-        }
-      ]
+      "dir": "sglang_gc_patch",
+      "covers": "patch",
+      "optional": true
     }
   ],
   "tools": [
     "generic_shape_profiler"
-  ],
-  "fixups": [
-    "rocm-7.2.4-torch-hip"
   ],
   "capabilities": {
     "detailed_annotations": [

@@ -4,22 +4,41 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``apply``: patch what this install needs and report its capabilities."""
+"""Choose and apply the patch set for an install, install tools, write the receipt."""
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import SCHEMA, capabilities, laying, manifest as manifests, versions
-from .detect import Install
-from .fixups import FIXUPS
-from .receipt import PATCH_ROOT, TOOLS_ROOT, sha256_file, tracelens_commit, write_json
-from .unidiff import FilePatch, PatchError, Tree, parse, relative_path
+from . import SCHEMA, capabilities
+from .install import (
+    PATCH_ROOT,
+    REPO_ROOT,
+    Install,
+    PatchSet,
+    load,
+    matches,
+    patch_sets,
+)
+from .patching import (
+    FilePatch,
+    PatchError,
+    Tree,
+    build_mirror,
+    materialize,
+    parse,
+    relative_path,
+    sha256_file,
+    write_atomic,
+)
 
 PATCHED = ("applied", "already_applied")
-
+TOOLS_ROOT = REPO_ROOT / "TraceLens" / "TraceUtils"
 TOOL_SOURCES = {"generic_shape_profiler": TOOLS_ROOT / "generic_shape_profiler"}
 
 
@@ -27,34 +46,84 @@ class PartiallyApplied(RuntimeError):
     """Framework files were written, but a later step of ``apply`` failed."""
 
 
-def entry_patch_files(entry: Dict[str, Any]) -> List[Path]:
-    if "patch_dir" in entry:
-        directory = PATCH_ROOT / entry["patch_dir"]
-        files = sorted(directory.glob("*.patch"))
-        if not files:
-            raise PatchError(f"{entry['id']}: no patches in {directory}")
-        return files
-    return [PATCH_ROOT / name for name in entry.get("patches", [])]
+def tracelens_commit() -> str:
+    """The TraceLens commit, read without git; ``TRACELENS_COMMIT`` overrides it."""
+    override = os.environ.get("TRACELENS_COMMIT", "").strip()
+    if override:
+        return override
+    git = REPO_ROOT / ".git"
+    if git.is_file():  # a worktree or submodule: "gitdir: <path>"
+        text = git.read_text(errors="ignore").strip()
+        if text.startswith("gitdir:"):
+            git = (REPO_ROOT / text.split(":", 1)[1].strip()).resolve()
+    head = git / "HEAD"
+    if not head.is_file():
+        return "unknown"
+    ref = head.read_text(errors="ignore").strip()
+    if not ref.startswith("ref:"):
+        return ref
+    name = ref.split(":", 1)[1].strip()
+    common = git
+    commondir = git / "commondir"
+    if commondir.is_file():
+        common = (git / commondir.read_text().strip()).resolve()
+    for root in (git, common):
+        loose = root / name
+        if loose.is_file():
+            return loose.read_text(errors="ignore").strip()
+        packed = root / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(errors="ignore").splitlines():
+                match = re.match(r"^([0-9a-f]{40}) (.+)$", line)
+                if match and match.group(2) == name:
+                    return match.group(1)
+    return "unknown"
 
 
-def _load(entry: Dict[str, Any]) -> List[Tuple[Path, List[FilePatch]]]:
-    return [(path, parse(path.read_text())) for path in entry_patch_files(entry)]
-
-
-def _all(patches: List[Tuple[Path, List[FilePatch]]]) -> List[FilePatch]:
-    return [file_patch for _, parsed in patches for file_patch in parsed]
-
-
-def _is_applied(root: Path, package: str, patches) -> bool:
-    tree = Tree(root, package)
+def read_receipt(path: Optional[str]) -> Optional[Dict[str, Any]]:
     try:
-        tree.apply([file_patch.reversed() for file_patch in reversed(_all(patches))])
+        value = json.loads(Path(path).read_text()) if path else None
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_json(path: Path, value: Dict[str, Any]) -> None:
+    text = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    write_atomic(Path(path), text.encode("utf-8"))
+
+
+def _load(patch_set: PatchSet) -> List[FilePatch]:
+    if not patch_set.files:
+        raise PatchError("no .patch files")
+    return [fp for path in patch_set.files for fp in parse(path.read_text())]
+
+
+def _record(patch_set: PatchSet) -> List[Dict[str, str]]:
+    records = []
+    for path in patch_set.files:
+        try:
+            name = str(path.relative_to(PATCH_ROOT))
+        except ValueError:
+            name = str(path)
+        records.append({"file": name, "sha256": sha256_file(path)})
+    return records
+
+
+def _is_applied(root: Path, package: str, patches: List[FilePatch]) -> bool:
+    try:
+        Tree(root, package).apply([fp.reversed() for fp in reversed(patches)])
     except PatchError:
         return False
     return True
 
 
-def _not_needed(manifest: Dict[str, Any], root: Path) -> Optional[str]:
+def _not_needed(
+    manifest: Dict[str, Any], install: Install, root: Path
+) -> Optional[str]:
+    upstream = manifest.get("upstream_from")
+    if upstream and matches(install.version, {"min": upstream["version"]}):
+        return upstream["note"]
     for rule in manifest.get("not_needed_if", []):
         path = root / rule["file"]
         if path.is_file() and rule["contains"] in path.read_text(errors="ignore"):
@@ -62,15 +131,84 @@ def _not_needed(manifest: Dict[str, Any], root: Path) -> Optional[str]:
     return None
 
 
-def _patch_record(patches) -> List[Dict[str, str]]:
-    records = []
-    for path, _ in patches:
+def _optional(patch_set: PatchSet, tree: Tree, root: Path) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"id": patch_set.id}
+    try:
+        patches = _load(patch_set)
+        if _is_applied(root, tree.package, patches):
+            result["status"] = "already_applied"
+        else:
+            snapshot = tree.snapshot()
+            try:
+                tree.apply(patches)
+            except PatchError:
+                tree.restore(snapshot)
+                raise
+            result["status"] = "applied"
+        result["patches"] = _record(patch_set)
+    except (OSError, PatchError) as exc:
+        result.update(status="failed", reason=str(exc))
+    return result
+
+
+def decide(
+    manifest: Dict[str, Any], install: Install, root: Path
+) -> Tuple[Dict[str, Any], Tree]:
+    """Return (patch record, pending tree) without writing."""
+    package = manifest["package"]
+    sets = [s for s in patch_sets(manifest) if matches(install.version, s.match)]
+    candidates = [s for s in sets if not s.optional]
+    tree = Tree(root, package)
+    record: Dict[str, Any] = {"status": None, "entry": None, "patches": []}
+    record["reasons"] = reasons = []
+
+    loaded = {}
+    for patch_set in candidates:
         try:
-            name = str(path.relative_to(PATCH_ROOT))
-        except ValueError:
-            name = str(path)
-        records.append({"file": name, "sha256": sha256_file(path)})
-    return records
+            loaded[patch_set.id] = _load(patch_set)
+        except (OSError, PatchError) as exc:
+            reasons.append(f"{patch_set.id}: {exc}")
+    chosen = next(
+        (
+            s
+            for s in candidates
+            if s.id in loaded and _is_applied(root, package, loaded[s.id])
+        ),
+        None,
+    )
+    upstream = None if chosen else _not_needed(manifest, install, root)
+    if chosen:
+        record["status"] = "already_applied"
+    elif upstream:
+        record["status"] = "not_needed"
+        reasons.append(upstream)
+    else:
+        for patch_set in candidates:
+            if patch_set.id not in loaded:
+                continue
+            try:
+                tree.apply(loaded[patch_set.id])
+            except PatchError as exc:
+                reasons.append(f"{patch_set.id}: {exc}")
+                continue
+            chosen = patch_set
+            record["status"] = "applied"
+            break
+        else:
+            record["status"] = "failed" if candidates else "unavailable"
+            if not candidates:
+                version = install.version or "(unknown version)"
+                reasons.append(
+                    f"no TraceLens patch set covers {install.framework} {version}"
+                )
+    if chosen:
+        record.update(entry=chosen.id, patches=_record(chosen))
+    record["optional"] = (
+        [_optional(s, tree, root) for s in sets if s.optional]
+        if record["status"] in (*PATCHED, "not_needed")
+        else []
+    )
+    return record, tree
 
 
 def _patched_files(record: Dict[str, Any], package: str) -> List[str]:
@@ -80,112 +218,9 @@ def _patched_files(record: Dict[str, Any], package: str) -> List[str]:
         if item.get("status") not in PATCHED:
             continue
         for patch in item.get("patches", []):
-            path = Path(patch["file"])
-            for file_patch in parse((PATCH_ROOT / path).read_text()):
+            for file_patch in parse((PATCH_ROOT / patch["file"]).read_text()):
                 files.add(relative_path(file_patch.path, package))
     return sorted(files)
-
-
-def decide(
-    manifest: Dict[str, Any], install: Install, root: Path
-) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Tree]:
-    """Return (patch record, chosen entry, pending tree) without writing."""
-    package = manifest["package"]
-    matching = [
-        e for e in manifest["entries"] if versions.matches(install.version, e["match"])
-    ]
-    candidates = [e for e in matching if not e.get("upstream")]
-    upstream = next((e for e in matching if e.get("upstream")), None)
-    tree = Tree(root, package)
-    record: Dict[str, Any] = {
-        "status": None,
-        "entry": None,
-        "patches": [],
-        "reasons": [],
-    }
-
-    loaded = {}
-    for entry in candidates:
-        try:
-            loaded[entry["id"]] = _load(entry)
-        except (OSError, PatchError) as exc:
-            record["reasons"].append(f"{entry['id']}: {exc}")
-    for entry in candidates:
-        patches = loaded.get(entry["id"])
-        if patches and _is_applied(root, package, patches):
-            record.update(
-                status="already_applied",
-                entry=entry["id"],
-                patches=_patch_record(patches),
-            )
-            return record, entry, tree
-
-    reason = _not_needed(manifest, root)
-    if reason or upstream:
-        record.update(status="not_needed", entry=upstream["id"] if upstream else None)
-        record["reasons"].append(reason or upstream.get("note", "upstream"))
-        return record, upstream, tree
-
-    for entry in candidates:
-        patches = loaded.get(entry["id"])
-        if not patches:
-            continue
-        try:
-            tree.apply(_all(patches))
-        except PatchError as exc:
-            record["reasons"].append(f"{entry['id']}: {exc}")
-            continue
-        record.update(
-            status="applied", entry=entry["id"], patches=_patch_record(patches)
-        )
-        return record, entry, tree
-
-    if candidates:
-        record["status"] = "failed"
-    else:
-        record["status"] = "unavailable"
-        record["reasons"].append(
-            f"no TraceLens patch set covers {install.framework} {install.version or '(unknown version)'}"
-        )
-    return record, None, tree
-
-
-def _optional(
-    entry: Optional[Dict[str, Any]],
-    install: Install,
-    root: Path,
-    package: str,
-    tree: Tree,
-):
-    results = []
-    for option in (entry or {}).get("optional", []):
-        if not versions.matches(install.version, option["match"]):
-            continue
-        try:
-            patches = _load(option)
-        except (OSError, PatchError) as exc:
-            results.append({"id": option["id"], "status": "failed", "reason": str(exc)})
-            continue
-        if _is_applied(root, package, patches):
-            results.append(
-                {
-                    "id": option["id"],
-                    "status": "already_applied",
-                    "patches": _patch_record(patches),
-                }
-            )
-            continue
-        snapshot = tree.snapshot()
-        try:
-            tree.apply(_all(patches))
-        except PatchError as exc:
-            tree.restore(snapshot)
-            results.append({"id": option["id"], "status": "failed", "reason": str(exc)})
-            continue
-        results.append(
-            {"id": option["id"], "status": "applied", "patches": _patch_record(patches)}
-        )
-    return results
 
 
 def _install_tools(
@@ -212,16 +247,22 @@ def _install_tools(
     return installed, failed
 
 
+def _matching(manifest: Dict[str, Any], install: Install) -> List[str]:
+    return [s.id for s in patch_sets(manifest) if matches(install.version, s.match)]
+
+
 def inspect(install: Install, tools: Dict[str, str]) -> Dict[str, Any]:
     """Patch status and capabilities of the install as it is, without writing."""
-    manifest = manifests.load(install.framework)
+    manifest = load(install.framework)
     root = Path(install.package_dir).parent
-    record, _, _ = decide(manifest, install, root)
+    record, _ = decide(manifest, install, root)
+    if record["status"] == "applied":
+        record["status"] = "not_applied"
     status = record["status"]
-    if status == "applied":
-        status = "not_applied"
-    patch = {"status": status, "entry": record["entry"]}
-    patched = _patched_files(record, manifest["package"]) if status in PATCHED else []
+    record["optional"] = [
+        o for o in record["optional"] if o["status"] == "already_applied"
+    ]
+    patched = _patched_files(record, manifest["package"])
     available, unavailable = capabilities.evaluate(
         manifest, capabilities.Source(root), tools, patched
     )
@@ -230,14 +271,10 @@ def inspect(install: Install, tools: Dict[str, str]) -> Dict[str, Any]:
         "kind": "tracelens_patch.detect",
         "tracelens_commit": tracelens_commit(),
         "framework": install.to_dict(),
-        "patch": patch,
+        "patch": {"status": status, "entry": record["entry"]},
         "available": available,
         "unavailable": unavailable,
-        "matching_entries": [
-            entry["id"]
-            for entry in manifest["entries"]
-            if versions.matches(install.version, entry["match"])
-        ],
+        "matching_entries": _matching(manifest, install),
     }
 
 
@@ -249,12 +286,11 @@ def apply(
     tools_dir: Optional[Path] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    manifest = manifests.load(install.framework)
+    manifest = load(install.framework)
     package = manifest["package"]
     package_dir = Path(install.package_dir)
     root = package_dir.parent
-    record, entry, tree = decide(manifest, install, root)
-    record["optional"] = _optional(entry, install, root, package, tree)
+    record, tree = decide(manifest, install, root)
 
     tools_dir = Path(tools_dir) if tools_dir else Path(receipt_path).parent / "tools"
     tools, tool_failures = _install_tools(manifest.get("tools", []), tools_dir, dry_run)
@@ -267,8 +303,8 @@ def apply(
             if site is None:
                 raise ValueError("--mode copy needs --site")
             used_site = Path(site).resolve()
-            laying.build_mirror(package_dir, used_site)
-            laying.materialize(used_site, pending)
+            build_mirror(package_dir, used_site)
+            materialize(used_site, pending)
             written = tree.rebased(used_site).commit()
         else:
             written = tree.commit()
@@ -286,15 +322,6 @@ def apply(
                 )
                 for rel in patched
             }
-        fixups: Dict[str, str] = {}
-        for name in manifest.get("fixups", []):
-            if mode != "in-place":
-                fixups[name] = "skipped: copy mode"
-                continue
-            try:
-                fixups[name] = FIXUPS[name](dry_run)
-            except (OSError, RuntimeError) as exc:
-                fixups[name] = f"failed: {exc}"
         available, unavailable = capabilities.evaluate(
             manifest, capabilities.Source(root, pending), tools, patched, tool_failures
         )
@@ -312,7 +339,6 @@ def apply(
             "patch": record,
             "tools": tools,
             "tool_failures": tool_failures,
-            "fixups": fixups,
             "available": available,
             "unavailable": unavailable,
             "summary": summary,
@@ -332,7 +358,7 @@ def apply(
 def summarize(install: Install, record: Dict[str, Any]) -> str:
     head = f"{install.framework} {install.version or '(unknown version)'}"
     status = record.get("status")
-    if status in ("applied", "already_applied"):
+    if status in PATCHED:
         text = f"{head}: patch set {record['entry']} {status.replace('_', ' ')}"
     elif status == "not_needed":
         text = f"{head}: no patch needed"
@@ -340,11 +366,7 @@ def summarize(install: Install, record: Dict[str, Any]) -> str:
         text = f"{head}: no patch set applied cleanly; running unpatched"
     else:
         text = f"{head}: no TraceLens patch set for this version; running unpatched"
-    applied = [
-        o["id"]
-        for o in record.get("optional", [])
-        if o["status"] in ("applied", "already_applied")
-    ]
+    applied = [o["id"] for o in record.get("optional", []) if o["status"] in PATCHED]
     if applied:
         text += f" (+ {', '.join(applied)})"
     return text

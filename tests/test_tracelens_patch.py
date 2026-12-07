@@ -14,10 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from tracelens_patch import manifest, versions
-from tracelens_patch.apply import entry_patch_files
-from tracelens_patch.receipt import PATCH_ROOT
-from tracelens_patch.unidiff import PatchError, Tree, parse, relative_path
+from tracelens_patch.install import (
+    PATCH_ROOT,
+    find_install,
+    load,
+    matches,
+    names,
+    patch_sets,
+    release,
+)
+from tracelens_patch.patching import PatchError, Tree, parse, relative_path
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -33,17 +39,15 @@ REPO = Path(__file__).resolve().parents[1]
         ("0.29.1rc1.dev47+gdc36fcce9", {"exact": "0.29.1rc1.dev47+gdc36fcce9"}, True),
         ("0.29.1", {"exact": "0.29.1rc1.dev47+gdc36fcce9"}, False),
         (None, {"min": "0.1"}, False),
-        (None, {"any": True}, True),
     ],
 )
 def test_version_matching(version, spec, expected):
-    assert versions.matches(version, spec) is expected
+    assert matches(version, spec) is expected
 
 
 def test_release_padding():
-    release = versions.release
-    assert versions.compare(release("0.5"), release("0.5.0")) == 0
-    assert versions.compare(release("0.10.0"), release("0.9.9")) > 0
+    assert release("0.5") == release("0.5.0")
+    assert release("0.10.0") > release("0.9.9")
 
 
 def _write(root, rel, text):
@@ -127,26 +131,59 @@ def test_commit_replaces_symlink_not_target(tmp_path):
     assert (mirror / "a.py").read_text() == "ONE\n"
 
 
-@pytest.mark.parametrize("framework", manifest.names())
+@pytest.mark.parametrize("framework", names())
 def test_manifest_patches_exist_and_parse(framework):
-    spec = manifest.load(framework)
+    spec = load(framework)
     assert spec["framework"] == framework
-    ids = [entry["id"] for entry in spec["entries"]]
-    assert len(ids) == len(set(ids))
-    for entry in spec["entries"]:
-        for option in [entry] + entry.get("optional", []):
-            for path in entry_patch_files(option):
-                assert path.is_file(), path
-                for file_patch in parse(path.read_text()):
-                    relative_path(file_patch.path, spec["package"])
+    sets = patch_sets(spec)
+    assert len({s.id for s in sets}) == len(sets)
+    for patch_set in sets:
+        assert patch_set.files, patch_set.id
+        for path in patch_set.files:
+            for file_patch in parse(path.read_text()):
+                relative_path(file_patch.path, spec["package"])
+
+
+def _candidates(framework, version):
+    sets = [s for s in patch_sets(load(framework)) if matches(version, s.match)]
+    return [s.id.split("/")[1] for s in sets if not s.optional], [
+        s.id.split("/")[1] for s in sets if s.optional
+    ]
+
+
+@pytest.mark.parametrize(
+    "framework,version,main,optional",
+    [
+        ("sglang", "0.5.9", ["sglang_0_5_9"], []),
+        ("sglang", "0.5.10", [], []),
+        ("sglang", "0.5.17.post1", ["sglang_0_5_17", "sglang_0_5_17_sgldev"], []),
+        (
+            "sglang",
+            "0.5.18",
+            ["sglang_0_5_18", "sglang_0_5_18_sgldev"],
+            ["sglang_0_5_18"],
+        ),
+        ("sglang", "0.5.21", [], ["sglang_0_5_21"]),
+        ("vllm", "0.20.1", ["config_vllm_v0.20.0"], []),
+        (
+            "vllm",
+            "0.29.1rc1.dev47+gdc36fcce9",
+            ["config_vllm_v0.29.1rc1.dev47+gdc36fcce9", "config_vllm_v0.29.0"],
+            [],
+        ),
+        ("vllm", "0.29.1rc1.dev48+gabc", ["config_vllm_v0.29.0"], []),
+        ("atom", "0.1.6rc1", ["atom_0_1_6"], []),
+    ],
+)
+def test_patch_set_names_give_their_versions(framework, version, main, optional):
+    assert _candidates(framework, version) == (main, optional)
 
 
 def test_every_patch_in_the_repo_is_in_a_manifest():
     referenced = set()
-    for framework in manifest.names():
-        for entry in manifest.load(framework)["entries"]:
-            for option in [entry] + entry.get("optional", []):
-                referenced.update(entry_patch_files(option))
+    for framework in names():
+        for patch_set in patch_sets(load(framework)):
+            referenced.update(patch_set.files)
     roots = [
         "vllm_patches",
         "sglang_roofline_patches",
@@ -158,10 +195,10 @@ def test_every_patch_in_the_repo_is_in_a_manifest():
 
 
 def test_sglang_after_0_5_18_needs_no_patch():
-    entries = manifest.load("sglang")["entries"]
+    spec = load("sglang")
     for version in ("0.5.19", "0.5.21", "0.6.0"):
-        matching = [e for e in entries if versions.matches(version, e["match"])]
-        assert [e.get("upstream", False) for e in matching] == [True]
+        assert matches(version, {"min": spec["upstream_from"]["version"]})
+        assert _candidates("sglang", version)[0] == []
 
 
 def _fake_vllm(site, profiler_fields=("profiler: str = 'torch'",)):
@@ -188,8 +225,8 @@ def _cli(args, site, cwd=None):
 def test_every_capability_option_is_well_formed():
     from tracelens_patch.capabilities import ENABLE_KEYS
 
-    for framework in manifest.names():
-        spec = manifest.load(framework)
+    for framework in names():
+        spec = load(framework)
         for name, options in spec["capabilities"].items():
             assert options, name
             for option in options:
@@ -215,6 +252,12 @@ def test_apply_reports_what_an_unpatched_install_lacks(tmp_path):
     assert (site / "vllm/config/profiler.py").read_text().count("\n") == 2
     assert set(receipt["available"]) == {"kernel_shapes"}
     assert "detailed_trace_annotation" in receipt["unavailable"]["detailed_annotations"]
+    code, _ = _cli(
+        ["apply", "--framework", "vllm", "--receipt", str(tmp_path / "r.json")]
+        + ["--require-patch"],
+        site,
+    )
+    assert code == 2
 
 
 def test_detect_reports_capabilities_from_source(tmp_path):
@@ -333,23 +376,27 @@ _ADD_FIELD = (
 )
 
 
-def _test_manifest(patch, match):
-    spec = manifest.load("vllm")
-    return dict(spec, entries=[{"id": "test", "match": match, "patches": [str(patch)]}])
+def _test_manifest(tmp_path, **extra):
+    patches = tmp_path / "patches"
+    patches.mkdir(exist_ok=True)
+    (patches / "add_fields_v0.20.0.patch").write_text(_ADD_FIELD)
+    folder = {"dir": str(patches), "covers": "minor"}
+    return dict(load("vllm"), patch_sets=[folder], **extra)
+
+
+def _patched_vllm(tmp_path, monkeypatch, **extra):
+    from tracelens_patch import apply as apply_module
+
+    spec = _test_manifest(tmp_path, **extra)
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    monkeypatch.setattr(apply_module, "load", lambda name: spec)
+    return apply_module, find_install(spec)
 
 
 def test_apply_copy_mode_patches_a_mirror(tmp_path, monkeypatch):
     site = tmp_path / "site"
     _fake_vllm(site)
-    patch = tmp_path / "add_fields.patch"
-    patch.write_text(_ADD_FIELD)
-    from tracelens_patch import apply as apply_module
-    from tracelens_patch.detect import detect
-
-    spec = _test_manifest(patch, {"min": "0.20.0", "below": "0.21.0"})
-    monkeypatch.syspath_prepend(str(site))
-    monkeypatch.setattr(apply_module.manifests, "load", lambda name: spec)
-    install = detect("vllm", "vllm", ["vllm"])
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
     mirror = tmp_path / "mirror"
     receipt = apply_module.apply(install, "copy", tmp_path / "r.json", site=mirror)
     again = apply_module.apply(
@@ -374,16 +421,9 @@ def test_apply_copy_mode_patches_a_mirror(tmp_path, monkeypatch):
 def test_apply_in_place_then_already_applied_then_verify(tmp_path, monkeypatch):
     site = tmp_path / "site"
     _fake_vllm(site)
-    patch = tmp_path / "add_fields.patch"
-    patch.write_text(_ADD_FIELD)
-    from tracelens_patch import apply as apply_module
-    from tracelens_patch.cli import main
-    from tracelens_patch.detect import detect
+    from tracelens_patch.__main__ import main
 
-    spec = _test_manifest(patch, {"any": True})
-    monkeypatch.syspath_prepend(str(site))
-    monkeypatch.setattr(apply_module.manifests, "load", lambda name: spec)
-    install = detect("vllm", "vllm", ["vllm"])
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
     first = apply_module.apply(install, "in-place", tmp_path / "r.json")
     second = apply_module.apply(install, "in-place", tmp_path / "r2.json")
     assert first["patch"]["status"] == "applied"
@@ -404,17 +444,8 @@ def test_dry_run_writes_nothing_but_reports_the_patched_capabilities(
 ):
     site = tmp_path / "site"
     _fake_vllm(site)
-    patch = tmp_path / "add_fields.patch"
-    patch.write_text(_ADD_FIELD)
-    from tracelens_patch import apply as apply_module
-    from tracelens_patch.detect import detect
-
-    spec = _test_manifest(patch, {"any": True})
-    monkeypatch.syspath_prepend(str(site))
-    monkeypatch.setattr(apply_module.manifests, "load", lambda name: spec)
-    receipt = apply_module.apply(
-        detect("vllm", "vllm", ["vllm"]), "in-place", tmp_path / "r.json", dry_run=True
-    )
+    apply_module, install = _patched_vllm(tmp_path, monkeypatch)
+    receipt = apply_module.apply(install, "in-place", tmp_path / "r.json", dry_run=True)
     assert receipt["dry_run"] is True
     assert not (tmp_path / "r.json").exists()
     assert (
@@ -443,18 +474,6 @@ def test_unsupported_framework_runs_unpatched(tmp_path):
     assert json.loads(receipt.read_text()) == out
     code, out = _cli(["detect", "--framework", "xdit"], tmp_path)
     assert code == 0 and out["kind"] == "tracelens_patch.detect"
-
-
-def _patched_vllm(tmp_path, monkeypatch, match=None):
-    patch = tmp_path / "add_fields.patch"
-    patch.write_text(_ADD_FIELD)
-    from tracelens_patch import apply as apply_module
-    from tracelens_patch.detect import detect
-
-    spec = _test_manifest(patch, match or {"any": True})
-    monkeypatch.syspath_prepend(str(tmp_path / "site"))
-    monkeypatch.setattr(apply_module.manifests, "load", lambda name: spec)
-    return apply_module, detect("vllm", "vllm", ["vllm"])
 
 
 def test_copy_mode_never_writes_through_a_symlinked_directory(tmp_path, monkeypatch):
@@ -504,13 +523,13 @@ def test_a_failure_after_patching_is_reported_as_partial(tmp_path, monkeypatch):
     site = tmp_path / "site"
     _fake_vllm(site)
     apply_module, install = _patched_vllm(tmp_path, monkeypatch)
-    from tracelens_patch import cli
+    from tracelens_patch import __main__ as cli
 
     def fail(path, value):
         raise PermissionError("receipt is read-only")
 
     monkeypatch.setattr(apply_module, "write_json", fail)
-    monkeypatch.setattr(cli, "detect", lambda *args: install)
+    monkeypatch.setattr(cli, "find_install", lambda *args: install)
     code = cli.main(
         ["apply", "--framework", "vllm", "--receipt", str(tmp_path / "r.json")]
     )
@@ -599,3 +618,37 @@ def test_a_tool_that_fails_to_install_only_loses_its_capability(tmp_path, monkey
     assert receipt["summary"].endswith("generic_shape_profiler failed to install")
     assert not (tmp_path / "tools/generic_shape_profiler").exists()
     assert json.loads((tmp_path / "r.json").read_text()) == receipt
+
+
+def test_optional_sets_apply_when_no_main_patch_is_needed(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    _fake_vllm(site)
+    apply_module, install = _patched_vllm(
+        tmp_path,
+        monkeypatch,
+        upstream_from={"version": "0.20.0", "note": "upstream"},
+    )
+    spec = apply_module.load("vllm")
+    spec["patch_sets"][0]["optional"] = True
+
+    receipt = apply_module.apply(install, "in-place", tmp_path / "r.json")
+
+    assert receipt["patch"]["status"] == "not_needed"
+    assert [o["status"] for o in receipt["patch"]["optional"]] == ["applied"]
+    assert receipt["summary"].endswith("(+ patches/add_fields_v0.20.0)")
+    assert "detailed_trace_annotation" in (site / "vllm/config/profiler.py").read_text()
+    detected = apply_module.inspect(install, {})
+    assert detected["available"]["detailed_annotations"]["source"] == "patch"
+
+
+def test_variants_are_tried_after_the_plain_set(tmp_path):
+    for name in ("pkg_1_2_3_dev", "pkg_1_2_3", "pkg_1_2_3rc1"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "x.patch").write_text(_ADD_FIELD)
+    sets = patch_sets({"patch_sets": [{"dir": str(tmp_path), "covers": "patch"}]})
+    assert [(s.id.split("/")[1], s.match) for s in sets] == [
+        ("pkg_1_2_3rc1", {"exact": "1.2.3rc1"}),
+        ("pkg_1_2_3", {"min": "1.2.3", "below": "1.2.4"}),
+        ("pkg_1_2_3_dev", {"min": "1.2.3", "below": "1.2.4"}),
+    ]
+    assert [s.variant for s in sets] == [False, False, True]

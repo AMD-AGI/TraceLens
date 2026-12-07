@@ -41,7 +41,7 @@ depends on the framework and how the model is executed:
 | Graph execution + graph capture [^1] | Yes | Yes (patches required) | |
 
 [^1]: Graph-mode analysis using graph-capture and graph-replay traces is
-supported for vLLM, SGLang, ATOM, and xDiT (proposed patches required).
+supported for vLLM, SGLang, and ATOM (proposed patches required).
 
 ## Before you begin
 
@@ -76,32 +76,18 @@ Build scripts for vLLM, SGLang, and ATOM are provided under
 
 **vLLM.** A unified build script supports multiple vLLM versions. It takes a
 version tag as its first argument, followed by the path to your local TraceLens
-clone and any standard `docker build` flags. The script selects the correct base
-image and patch file automatically:
+clone and any standard `docker build` flags. Every `vllm_patches/config_vllm_v0.N.0.patch`
+gives a version tag `vN` (currently `v14` through `v34`). The base image defaults to
+`vllm/vllm-openai-rocm:v0.N.0`, except:
 
-| Version | Base image | vLLM version | Patch file |
-|---------|-----------|--------------|------------|
-| `v14` | `rocm/vllm-dev:preview_releases_rocm_v0.14.0_20260120` | v0.14.0 | `config_vllm_v0.14.0.patch` |
-| `v15` | `rocm/vllm-dev:preview_releases_rocm_v0.15.0_20260130` | v0.15.0 | `config_vllm_v0.15.0.patch` |
-| `v16` | `rocm/vllm-dev:preview_rocm70_releases_rocm_v0.16.0_20260223` | v0.16.0 | `config_vllm_v0.16.0.patch` |
-| `v17` | `vllm/vllm-openai-rocm:v0.17.0` | v0.17.0 | `config_vllm_v0.17.0.patch` |
-| `v18` | `vllm/vllm-openai-rocm:v0.18.0` | v0.18.0 | `config_vllm_v0.18.0.patch` |
-| `v19` | `vllm/vllm-openai-rocm:v0.19.0` | v0.19.0 | `config_vllm_v0.19.0.patch` |
-| `v20` | `rocm/vllm-dev:preview_v0.20.0_20260429` | v0.20.0 | `config_vllm_v0.20.0.patch` |
-| `v21` | `vllm/vllm-openai-rocm:v0.21.0` | v0.21.0 | `config_vllm_v0.21.0.patch` |
-| `v22` | `vllm/vllm-openai-rocm:v0.22.0` | v0.22.0 | `config_vllm_v0.22.0.patch` |
-| `v23` | `vllm/vllm-openai-rocm:v0.23.0` | v0.23.0 | `config_vllm_v0.23.0.patch` |
-| `v24` | `vllm/vllm-openai-rocm:v0.24.0` | v0.24.0 | `config_vllm_v0.24.0.patch` |
-| `v25` | `vllm/vllm-openai-rocm:v0.25.0` | v0.25.0 | `config_vllm_v0.25.0.patch` |
-| `v26` | `vllm/vllm-openai-rocm:v0.26.0` | v0.26.0 | `config_vllm_v0.26.0.patch` |
-| `v27` | `vllm/vllm-openai-rocm:v0.27.0` | v0.27.0 | `config_vllm_v0.27.0.patch` |
-| `v28` | `vllm/vllm-openai-rocm:v0.28.0` | v0.28.0 | `config_vllm_v0.28.0.patch` |
-| `v29` | `vllm/vllm-openai-rocm:v0.29.0` | v0.29.0 | `config_vllm_v0.29.0.patch` |
-| `v30` | `vllm/vllm-openai-rocm:v0.30.0` | v0.30.0 | `config_vllm_v0.30.0.patch` |
-| `v31` | `vllm/vllm-openai-rocm:v0.31.0` | v0.31.0 | `config_vllm_v0.31.0.patch` |
-| `v32` | `vllm/vllm-openai-rocm:v0.32.0` | v0.32.0 | `config_vllm_v0.32.0.patch` |
-| `v33` | `vllm/vllm-openai-rocm:v0.33.0-rocm100` | v0.33.0 | `config_vllm_v0.33.0.patch` |
-| `v34` | `vllm/vllm-openai-rocm:v0.34.0-rocm100` | v0.34.0 | `config_vllm_v0.34.0.patch` |
+| Version | Base image |
+|---------|-----------|
+| `v14` | `rocm/vllm-dev:preview_releases_rocm_v0.14.0_20260120` |
+| `v15` | `rocm/vllm-dev:preview_releases_rocm_v0.15.0_20260130` |
+| `v16` | `rocm/vllm-dev:preview_rocm70_releases_rocm_v0.16.0_20260223` |
+| `v20` | `rocm/vllm-dev:preview_v0.20.0_20260429` |
+| `v33` | `vllm/vllm-openai-rocm:v0.33.0-rocm100` |
+| `v34` | `vllm/vllm-openai-rocm:v0.34.0-rocm100` |
 
 ```{note}
 The profiler options these patches add
@@ -130,26 +116,16 @@ bash examples/custom_workflows/inference_analysis/build_docker_vllm.sh \
 the SGLang version (`--sglang-version`, default `0.5.9`), and the GPU type
 (`--gpu-type`, default `mi350`). MI300 and MI350/MI355 are supported:
 
-| SGLang version | GPU type    | Base image                                |
-| -------------- | ----------- | ----------------------------------------- |
-| `0.5.9`      | MI300       | `lmsysorg/sglang:v0.5.9-rocm700-mi30x`  |
-| `0.5.9`      | MI350/MI355 | `lmsysorg/sglang:v0.5.9-rocm700-mi35x`  |
-| `0.5.11`     | MI300       | `lmsysorg/sglang:v0.5.11-rocm720-mi30x` |
-| `0.5.11`     | MI350/MI355 | `lmsysorg/sglang:v0.5.11-rocm720-mi35x` |
-| `0.5.12`     | MI300       | `lmsysorg/sglang:v0.5.12-rocm720-mi30x` |
-| `0.5.12`     | MI350/MI355 | `lmsysorg/sglang:v0.5.12-rocm720-mi35x` |
-| `0.5.13`     | MI300       | `lmsysorg/sglang:v0.5.13-rocm720-mi30x` |
-| `0.5.13`     | MI350/MI355 | `lmsysorg/sglang:v0.5.13-rocm720-mi35x` |
-| `0.5.14`     | MI300       | `lmsysorg/sglang:v0.5.14-rocm720-mi30x` |
-| `0.5.14`     | MI350/MI355 | `lmsysorg/sglang:v0.5.14-rocm720-mi35x` |
-| `0.5.15`     | MI300       | `lmsysorg/sglang:v0.5.15-rocm720-mi30x` |
-| `0.5.15`     | MI350/MI355 | `lmsysorg/sglang:v0.5.15-rocm720-mi35x` |
-| `0.5.16`     | MI300       | `lmsysorg/sglang:v0.5.16-rocm720-mi30x` |
-| `0.5.16`     | MI350/MI355 | `lmsysorg/sglang:v0.5.16-rocm720-mi35x` |
-| `0.5.17`     | MI300       | `lmsysorg/sglang:v0.5.17-rocm720-mi30x` |
-| `0.5.17`     | MI350/MI355 | `lmsysorg/sglang:v0.5.17-rocm720-mi35x` |
-| `0.5.18`     | MI300       | `lmsysorg/sglang:v0.5.18-rocm720-mi30x` |
-| `0.5.18`     | MI350/MI355 | `lmsysorg/sglang:v0.5.18-rocm720-mi35x` |
+| SGLang version  | Base image                                          |
+| --------------- | --------------------------------------------------- |
+| `0.5.9`         | `lmsysorg/sglang:v0.5.9-rocm700-mi30x` or `-mi35x`  |
+| `0.5.11` onward | `lmsysorg/sglang:v<version>-rocm720-mi30x` or `-mi35x` |
+
+Patch sets exist for 0.5.9 and 0.5.11 through 0.5.18. SGLang 0.5.19 and later carry
+the profiling work upstream; for them the image only gets the graph-capture naming
+patch from `sglang_gc_patch` where one exists. Folders ending in `_sgldev` target the
+`rocm/sgl-dev` images that track `main` and are tried automatically when the release
+set does not apply, so `--base-image rocm/sgl-dev:<tag>` is all those images need.
 
 On SGLang **0.5.13 and 0.5.14**, kernel-shape wrapping is incompatible with the
 EAGLE/MTP speculative *overlap* decode, so the speculative patches disable capture
@@ -175,7 +151,7 @@ there is no GPU-type argument:
 | `v13`   | `rocm/atom-dev:nightly_202605301523`  | 0.1.3        | `atom_0_1_3`   |
 | `v14`   | `rocm/atom-dev:atom0.1.4-aiter0.1.15` | 0.1.4        | `atom_0_1_4`   |
 | `v15`   | `rocm/atom-dev:atom0.1.5-aiter0.1.16` | 0.1.5        | `atom_0_1_5`   |
-| `v16rc` | `rocm/atom-dev:nightly_202607091539`  | 0.1.6rc      | `atom_0_1_6rc` |
+| `v16`   | `rocm/atom-dev:nightly_202607091539`  | 0.1.6        | `atom_0_1_6`   |
 
 ```{note}
 The annotations these patches add ([ROCm/ATOM#477](https://github.com/ROCm/ATOM/pull/477))
@@ -192,22 +168,15 @@ bash examples/custom_workflows/inference_analysis/build_docker_atom.sh \
     -t tracelens-atom
 ```
 
-**xDiT.** The xDiT build script supports diffusion model profiling with xDiT. It takes
-the xDiT version as its first argument, followed by the path to your local
-TraceLens clone and any standard `docker build` flags:
-
-| Version | Base image | Patch file |
-|---------|-----------|------------|
-| `v26.6` | `rocm/pytorch-xdit:v26.6` | `config_xdit_v26.6.patch` |
-| `v26.7` | `rocm/pytorch-xdit:v26.7` | `config_xdit_v26.7.patch` |
-| `v26.8` | `rocm/pytorch-xdit:v26.8` | `config_xdit_v26.8.patch` |
-
-```bash
-bash examples/custom_workflows/inference_analysis/build_docker_xdit.sh \
-    v26.7 \
-    /path/to/TraceLens \
-    -t tracelens-xdit:v26.7
-```
+Each script starts from the base image and runs
+`python3 tracelens_patch apply --framework <name> --require-patch` inside it.
+`tracelens_patch` reads the framework version from the installed package, picks the
+patch set whose folder or file name carries that version, applies it, and writes a
+receipt to `/opt/tracelens/receipt.json` listing the patched files and the profiling
+options the image supports. The build fails when no patch set applies, unless the
+version needs none. The vLLM and SGLang images also get TraceLens installed. To add
+a version, add its patch folder or file under the framework's patch directory; the
+name gives the version it covers.
 
 Create a container from the resulting image.
 
@@ -245,8 +214,10 @@ To apply them:
    ATOM patches are in
    [`atom_roofline_patches`](https://github.com/AMD-AGI/TraceLens/tree/main/examples/custom_workflows/inference_analysis/atom_roofline_patches),
    one directory per version, each applied in full.
-   xDiT patches are in
-   [`xdit_patches`](https://github.com/AMD-AGI/TraceLens/tree/main/examples/custom_workflows/inference_analysis/xdit_patches).
+
+   Or let TraceLens pick and apply the right set for the framework your Python
+   imports: `python3 /path/to/TraceLens/tracelens_patch apply --framework vllm
+   --receipt receipt.json`.
 
 #### Collection parameters
 
@@ -357,17 +328,6 @@ ATOM has no server-side delay/duration equivalent to vLLM's
 client instead, by posting to the `start_profile` and `stop_profile` endpoints
 around the region of interest (this is what `benchmark_serving --profile`
 does).
-
-**xDiT.** The `config_xdit_v*.patch` patches add two flags to the `xfuser`
-runner. Pass them using the `EXTRA_XDIT_ARGS` environment variable (or directly to
-the `xdit` CLI):
-
-| Flag                        | Type    | Default  | Description                                                                                                                                                                            |
-| --------------------------- | ------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--profile_capture_phase` | flag    | disabled | Profile the graph-capture phase and write a capture trace to`<output_dir>/capture_traces/capture_rank_0.json.gz`. Required to recover shapes and call stacks in graph-mode analysis. |
-| `--profile_wait`          | `int` | `0`    | Number of profiler warm-up iterations before active collection during the replay phase. Set to`1` to work around a ROCTracer bug that causes empty traces when `wait=0`.           |
-
-In addition, `--profile` must be set to enable xDiT profiling.
 
 
 ## Split inference traces (optional)

@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""A strict unified-diff applier: offsets but no fuzz, all or nothing.
+"""Apply unified diffs, and build the mirror that copy mode patches.
 
-Not ``git apply``: inside a git checkout (editable SGLang installs) it silently
-skips paths outside the working directory.
+The applier is strict: offsets but no fuzz, all or nothing. It is not
+``git apply``, which inside a git checkout (editable SGLang installs) silently
+skips paths outside the working directory. Copy mode patches a symlink mirror
+of the package and never writes to the shared install.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -263,7 +266,7 @@ class Tree:
                     written[str(path)] = None
                     continue
                 data = text.encode("utf-8")
-                _write_atomic(path, data)
+                write_atomic(path, data)
                 written[str(path)] = hashlib.sha256(data).hexdigest()
         except OSError:
             for path, data in originals.items():
@@ -272,14 +275,14 @@ class Tree:
                         if path.exists() or path.is_symlink():
                             path.unlink()
                     else:
-                        _write_atomic(path, data)
+                        write_atomic(path, data)
                 except OSError:
                     pass
             raise
         return written
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
+def write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = 0o644
     if path.exists():
@@ -295,3 +298,61 @@ def _write_atomic(path: Path, data: bytes) -> None:
         if os.path.exists(temp):
             os.unlink(temp)
         raise
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _within(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def build_mirror(package_dir: Path, site: Path) -> Path:
+    """Create ``site/<package>`` mirroring ``package_dir``; replace any old one."""
+    package_dir = Path(package_dir).resolve()
+    site = Path(site).resolve()
+    target = site / package_dir.name
+    if _within(target, package_dir) or _within(package_dir, target):
+        raise ValueError(f"--site {site} overlaps the installed package {package_dir}")
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+    for current, directories, files in os.walk(package_dir):
+        relative = Path(current).relative_to(package_dir)
+        destination = target / relative
+        destination.mkdir(parents=True, exist_ok=True)
+        linked = [name for name in directories if (Path(current) / name).is_symlink()]
+        for name in linked:
+            os.symlink((Path(current) / name).resolve(), destination / name)
+        directories[:] = [
+            name for name in directories if name != "__pycache__" and name not in linked
+        ]
+        for name in files:
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            os.symlink(Path(current) / name, destination / name)
+    return target
+
+
+def materialize(site: Path, relative_files: Iterable[str]) -> None:
+    """Make parent directories real so writes never follow a symlink into the install."""
+    site = Path(site)
+    for rel in relative_files:
+        current = site
+        for part in Path(rel).parts[:-1]:
+            current = current / part
+            if current.is_symlink():
+                source = current.resolve()
+                current.unlink()
+                current.mkdir()
+                if source.is_dir():
+                    for child in source.iterdir():
+                        if child.name != "__pycache__":
+                            os.symlink(child, current / child.name)
+            else:
+                current.mkdir(exist_ok=True)
+        parent = (site / rel).parent.resolve()
+        if not _within(parent, site.resolve()):
+            raise ValueError(f"{rel} would be written outside the mirror {site}")
