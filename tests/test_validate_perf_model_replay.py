@@ -817,3 +817,168 @@ def test_traced_dims_map_onto_harness_args(
 def test_comment_describes_the_ratio_band(fields, comment):
     (row,) = _enrich_results([_row("rms_norm", **fields)])
     assert row["comment"] == comment
+
+
+_GDN_PACKED_DECODE_TRACE_NAME = (
+    "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def test_gdn_packed_decode_harness_is_csv_only_and_mapped():
+    entry = OP_REGISTRY["sglang_gdn_packed_decode"]
+    assert _GDN_PACKED_DECODE_TRACE_NAME in entry["trace_names"]
+    assert entry["model"] is None  # validated from --cases only
+    assert any(
+        key == "sglang_gdn_packed_decode" and name == _GDN_PACKED_DECODE_TRACE_NAME
+        for key, _category, _description, name in _CSV_ONLY_OPS
+    )
+
+
+def test_gdn_packed_decode_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _GDN_PACKED_DECODE_TRACE_NAME,
+        input_dims=[
+            (32, 1536),
+            (32, 8),
+            (32, 8),
+            (8,),
+            (8,),
+            (2523, 8, 128, 128),
+            (32, 1, 8, 128),
+            (32,),
+        ],
+        input_types=[
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "int",
+        ],
+        input_strides=None,
+        concrete_inputs=None,
+    )
+    assert (flops, nbytes, precision) == (29483008, 33719472, "fp32")
+
+
+class _FakeTensor:
+    def __init__(self, shape, dtype="int32"):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+
+    def __getitem__(self, index):
+        assert isinstance(index, slice)
+        return _FakeTensor((len(range(*index.indices(self.shape[0]))),), self.dtype)
+
+    def to(self, dtype):
+        return _FakeTensor(self.shape, dtype)
+
+
+@pytest.fixture
+def gdn_replay(monkeypatch):
+    """Load replay/generic.py against a fake torch and a recording sglang kernel."""
+    import importlib.util
+    from unittest import mock
+
+    calls = []
+
+    fake_torch = mock.MagicMock(name="torch")
+    perm_calls = []
+
+    def randperm(n, device=None):
+        perm_calls.append((n, device))
+        return _FakeTensor((n,), "int64")
+
+    fake_torch.randperm = randperm
+
+    def kernel(**kwargs):
+        calls.append(kwargs)
+        return "kernel-result"
+
+    modules = {
+        "torch": fake_torch,
+        "sglang": types.ModuleType("sglang"),
+        "sglang.kernels": types.ModuleType("sglang.kernels"),
+        "sglang.kernels.ops": types.ModuleType("sglang.kernels.ops"),
+        "sglang.kernels.ops.attention": types.ModuleType(
+            "sglang.kernels.ops.attention"
+        ),
+        "sglang.kernels.ops.attention.fla": types.ModuleType(
+            "sglang.kernels.ops.attention.fla"
+        ),
+        "sglang.kernels.ops.attention.fla.fused_recurrent": types.ModuleType(
+            "sglang.kernels.ops.attention.fla.fused_recurrent"
+        ),
+    }
+    modules[
+        "sglang.kernels.ops.attention.fla.fused_recurrent"
+    ].fused_recurrent_gated_delta_rule_packed_decode = kernel
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    path = Path(harnesses.__file__).parent / "replay" / "generic.py"
+    spec = importlib.util.spec_from_file_location("_generic_under_test", path)
+    generic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generic)
+    return generic, calls, perm_calls
+
+
+def test_gdn_packed_decode_call_spec(gdn_replay):
+    generic, _, _ = gdn_replay
+    spec = generic.OP_CALL_SPEC["sglang_gdn_packed_decode"]
+    assert spec["call"] is generic._call_sglang_gdn_packed_decode
+    assert spec["output_indices"] == [6]  # the output tensor, not the in-place state
+    assert spec["skip_indices"] == []
+
+
+def test_gdn_packed_decode_replay_passes_traced_tensors(gdn_replay):
+    generic, calls, perm_calls = gdn_replay
+    B, slots, HV, V, K = 4, 16, 2, 8, 32
+    t = {
+        0: _FakeTensor((B, 2 * 1 * K + HV * V), "bf16"),
+        1: _FakeTensor((B, HV), "bf16"),
+        2: _FakeTensor((B, HV), "bf16"),
+        3: _FakeTensor((HV,), "fp32"),
+        4: _FakeTensor((HV,), "bf16"),
+        5: _FakeTensor((slots, HV, V, K), "fp32"),
+        6: _FakeTensor((B, 1, HV, V), "bf16"),
+        7: _FakeTensor((B,), "int32"),
+    }
+    assert generic._call_sglang_gdn_packed_decode(t) == "kernel-result"
+
+    (kwargs,) = calls
+    assert kwargs["mixed_qkv"] is t[0]
+    assert kwargs["a"] is t[1]
+    assert kwargs["b"] is t[2]
+    assert kwargs["A_log"] is t[3]
+    assert kwargs["dt_bias"] is t[4]
+    assert kwargs["initial_state"] is t[5]
+    assert kwargs["out"] is t[6]
+    assert kwargs["scale"] == K**-0.5
+    assert kwargs["use_qk_l2norm_in_kernel"] is True
+    # One distinct slot per sequence, in the dtype of the traced index tensor.
+    assert perm_calls == [(slots, "cuda")]
+    assert kwargs["ssm_state_indices"] is t["gdn_slots"]
+    assert t["gdn_slots"].shape == (B,)
+    assert t["gdn_slots"].dtype == "int32"
+
+
+def test_gdn_packed_decode_replay_builds_slots_once(gdn_replay):
+    generic, calls, perm_calls = gdn_replay
+    t = {
+        0: _FakeTensor((2, 2 * 16 + 2 * 4), "bf16"),
+        5: _FakeTensor((8, 2, 4, 16), "fp32"),
+        6: _FakeTensor((2, 1, 2, 4), "bf16"),
+        7: _FakeTensor((2,), "int32"),
+        1: _FakeTensor((2, 2)),
+        2: _FakeTensor((2, 2)),
+        3: _FakeTensor((2,)),
+        4: _FakeTensor((2,)),
+    }
+    generic._call_sglang_gdn_packed_decode(t)  # warmup
+    generic._call_sglang_gdn_packed_decode(t)  # measured call
+    # The measured call must launch only the decode kernel, so slots are cached.
+    assert len(perm_calls) == 1
+    assert calls[0]["ssm_state_indices"] is calls[1]["ssm_state_indices"]
