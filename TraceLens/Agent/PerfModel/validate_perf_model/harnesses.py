@@ -143,6 +143,12 @@ _CSV_ONLY_OPS = (
         "flash-attn varlen forward (packed prefill)",
         "flash_attn::_flash_attn_varlen_forward",
     ),
+    (
+        "sglang_hc_combine",
+        "mHC",
+        "SGLang HyperConnection gated-residual combine (non-split kernel)",
+        "sglang_profiler::hc_combine_hc_combine",
+    ),
 )
 
 OP_REGISTRY = {}
