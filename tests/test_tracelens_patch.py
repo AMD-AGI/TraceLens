@@ -439,6 +439,41 @@ def test_apply_in_place_then_already_applied_then_verify(tmp_path, monkeypatch):
         assert main(["verify", "--receipt", str(tmp_path / receipt)]) == 1
 
 
+_RECEIPT = {"kind": "tracelens_patch.receipt", "schema": 1}
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {},
+        dict(_RECEIPT, schema=2, patch={}),
+        {"kind": "tracelens_patch.detect", "schema": 1, "patch": {}},
+        _RECEIPT,
+        dict(_RECEIPT, patch={"touched_files": ["a.py"]}),
+        dict(_RECEIPT, patch={"patched_files": {"a.py": 1}}),
+    ],
+)
+def test_verify_rejects_what_is_not_a_receipt(tmp_path, receipt):
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(receipt))
+    code, out = _cli(["verify", "--receipt", str(path)], tmp_path)
+    assert code == 4 and "not a valid receipt" in out["error"]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"status": "unavailable", "reasons": ["not supported"]},
+        {"status": "not_needed", "touched_files": {}},
+    ],
+)
+def test_verify_accepts_a_receipt_with_no_patched_files(tmp_path, patch):
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(dict(_RECEIPT, patch=patch)))
+    code, out = _cli(["verify", "--receipt", str(path)], tmp_path)
+    assert code == 0 and out["ok"] is True
+
+
 def test_dry_run_writes_nothing_but_reports_the_patched_capabilities(
     tmp_path, monkeypatch
 ):

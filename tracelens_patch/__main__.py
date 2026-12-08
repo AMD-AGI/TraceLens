@@ -8,7 +8,8 @@
 
 Exit codes: 0 done, 1 ``verify`` found a changed file, 2 ``apply
 --require-patch`` left the framework unpatched, 3 a write failed and no
-framework file was changed, 4 bad usage or the framework is not installed, 5
+framework file was changed, 4 bad usage, an invalid receipt, or the framework
+is not installed, 5
 framework files were patched but ``apply`` did not finish.
 """
 
@@ -99,12 +100,35 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _receipt_files(receipt: dict) -> dict:
+    """Path -> sha256 (None for a deleted file) from a receipt; ValueError if invalid."""
+    if receipt.get("kind") != "tracelens_patch.receipt":
+        raise ValueError(f"kind is {receipt.get('kind')!r}, not a receipt")
+    if receipt.get("schema") != SCHEMA:
+        raise ValueError(f"schema {receipt.get('schema')!r} is not {SCHEMA}")
+    patch = receipt.get("patch")
+    if not isinstance(patch, dict):
+        raise ValueError("no patch record")
+    files = {}
+    for key in ("touched_files", "patched_files"):
+        hashes = patch.get(key, {})
+        if not isinstance(hashes, dict) or not all(
+            isinstance(name, str) and (digest is None or isinstance(digest, str))
+            for name, digest in hashes.items()
+        ):
+            raise ValueError(f"patch.{key} is not a map of path to sha256")
+        files.update(hashes)
+    return files
+
+
 def _verify(path: str) -> int:
     receipt = read_receipt(path)
     if receipt is None:
         return _fail(f"cannot read receipt {path}", 4)
-    patch = receipt.get("patch") or {}
-    files = {**(patch.get("touched_files") or {}), **(patch.get("patched_files") or {})}
+    try:
+        files = _receipt_files(receipt)
+    except ValueError as exc:
+        return _fail(f"{path} is not a valid receipt: {exc}", 4)
     changed = []
     for name, digest in files.items():
         actual = sha256_file(Path(name)) if Path(name).is_file() else None
