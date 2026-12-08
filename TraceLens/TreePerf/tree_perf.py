@@ -29,6 +29,7 @@ from ..PerfModel.torch_op_mapping import (
     get_perf_model_category,
     op_to_perf_model_class_map,
     resolve_perf_model_class,
+    sheet_category_from_final_category,
 )
 from ..Trace2Tree.extensions import apply_pseudo_op_extensions
 from ..Trace2Tree.trace_capture_merge_experimental import merge_capture_trace_into_graph
@@ -1686,7 +1687,8 @@ class TreePerfAnalyzer:
         can be at parent, grandparent, or other levels.
 
         Returns (fwd_event, is_sole_bwd) tuple, or (None, False) if no link.
-        is_sole_bwd is True if this is the only backward op for that forward.
+        is_sole_bwd is True only if ``event`` itself is the only backward op
+        under the wrapper.
         """
         # Traverse up to 5 levels looking for fwd_event
         current = event
@@ -1698,20 +1700,20 @@ class TreePerfAnalyzer:
             if not parent:
                 break
             fwd_uid = parent.get("fwd_event")
-            if fwd_uid:
+            if fwd_uid is not None:
                 autograd_wrapper = parent
                 break
             current = parent
 
-        if not fwd_uid or not autograd_wrapper:
+        if fwd_uid is None or not autograd_wrapper:
             return None, False
 
         fwd_event = self.tree.get_UID2event(fwd_uid)
         if not fwd_event or not self._has_perf_model(fwd_event):
             return None, False
 
-        # Check if this is the only backward op for this forward (1:1 mapping)
-        # Count cpu_op descendants of autograd_wrapper that launch GPU kernels
+        # Check if ``event`` is the only backward op for this forward (1:1 mapping)
+        # Collect cpu_op descendants of autograd_wrapper that launch GPU kernels
         # and match the main backward op name (exclude helper ops like aten::copy_)
         wrapper_name = autograd_wrapper.get("name", "")
         main_bwd_name = None
@@ -1737,7 +1739,7 @@ class TreePerfAnalyzer:
 
         find_main_bwd_ops(autograd_wrapper)
 
-        is_sole_bwd = len(bwd_ops_in_wrapper) == 1
+        is_sole_bwd = bwd_ops_in_wrapper == [event["UID"]]
         return fwd_event, is_sole_bwd
 
     def _is_sole_bwd_with_fwd_perf_model(self, event):
@@ -1794,6 +1796,39 @@ class TreePerfAnalyzer:
             stack.extend(node.get("children", []))
         return False
 
+    def _has_descendant_owning_bwd_work(self, event):
+        """
+        True if a kernel-launching ``cpu_op`` strictly below ``event`` has its own
+        perf model in the same op family as the backward model ``event`` borrows
+        from its linked forward.
+        """
+        # Precondition (Exit 2): ``_is_sole_bwd_with_fwd_perf_model(event)`` is
+        # True, so the linked forward and its backward category both exist.
+        fwd_event, _ = self._get_linked_fwd_event(event)
+        bwd_family = sheet_category_from_final_category(
+            get_perf_model_category(
+                self.op_to_perf_model_class_map.get(fwd_event["name"]), bwd=True
+            )
+        )
+
+        stack = list(event.get("children", []))
+        while stack:
+            node = self.tree.get_UID2event(stack.pop())
+            cat = self.event_to_category(node)
+            if cat == "python_function":
+                stack.extend(node.get("children", []))
+                continue
+            if cat != "cpu_op":
+                continue
+            if self._has_perf_model(node) and self._launches_gpu_kernels(node):
+                node_family = sheet_category_from_final_category(
+                    get_perf_model_category(resolve_perf_model_class(node["name"]))
+                )
+                if node_family == bwd_family:
+                    return True
+            stack.extend(node.get("children", []))
+        return False
+
     def _is_nccl_event(self, event):
         """Check if an event launches NCCL kernels."""
         gpu_event_uids = event.get("gpu_events", [])
@@ -1816,7 +1851,8 @@ class TreePerfAnalyzer:
         1. Event has GPU kernels in subtree (first check - skip CPU-only subtrees)
         2. Event has a perf model -> collect and stop traversing subtree
         3. Event is a 1:1 backward op with linked forward that has perf model -> collect
-           and stop unless a descendant ``cpu_op`` has its own perf model (then recurse)
+           and stop unless a descendant ``cpu_op`` has its own perf model of the same
+           op family (then recurse)
         4. Event is a leaf cpu_op (direct kernel launcher) -> collect
 
         Args:
@@ -1914,9 +1950,12 @@ class TreePerfAnalyzer:
                 collected.append(event)
                 return
 
-            # Exit condition 2: 1:1 backward op linked to a forward with a perf model.
+            # Exit condition 2: 1:1 backward op linked to a forward with a perf
+            # model. It owns the borrowed backward model as a single row unless a
+            # descendant cpu_op has its own perf model of the same op family, in
+            # which case recurse so that descendant owns the backward work.
             if self._is_sole_bwd_with_fwd_perf_model(event):
-                if self._has_descendant_cpu_op_with_kernels(event):
+                if self._has_descendant_owning_bwd_work(event):
                     _recurse(event, call_stack, child_nearest_cpu_op, is_cpu_op)
                     return
                 if self.add_python_func:

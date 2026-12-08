@@ -25,6 +25,7 @@ from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
     _pair_capture_roots,
     _preferred_target_mode,
     _resolve_capture_query,
+    build_execution_graph_root_map,
     find_execution_roots,
 )
 
@@ -86,6 +87,23 @@ def test_innermost_extend_ignores_gpu_annotation_copies():
     assert [e[UID] for e in innermost_extend_steps(events)] == [2]
     roots = find_execution_roots(SimpleNamespace(events=events))
     assert [e[UID] for e in roots] == [2]
+
+
+def test_launch_outside_cut_run_batch_maps_to_its_step_label():
+    # The window starts inside the first run_batch, so only its step label is left.
+    step1 = _span(1, "step[DECODE bs=32 forward_id=1]", 100, 200)
+    launch1 = _span(2, "hipGraphLaunch", 150, 20)
+    run_batch2 = _span(3, "scheduler.run_batch", 400, 300)
+    step2 = _span(4, "step[DECODE bs=32 forward_id=2]", 450, 150)
+    launch2 = _span(5, "hipGraphLaunch", 500, 20)
+    trailing = _span(6, "scheduler.run_batch", 800, 300)
+    events = [step1, launch1, run_batch2, step2, launch2, trailing]
+    root_map = build_execution_graph_root_map(SimpleNamespace(events=events))
+    assert [(r[UID], [g[UID] for g in gs]) for r, gs in root_map] == [
+        (1, [2]),
+        (3, [5]),
+        (6, []),
+    ]
 
 
 def test_step_annotations_keep_only_cpu_labels():
@@ -152,6 +170,13 @@ def test_resolve_capture_query_target_and_drafter():
         None,
         None,
     )
+
+
+def test_resolve_capture_query_run_batch_uses_step_label():
+    run_batch = {"name": "scheduler.run_batch"}
+    label = "step[DECODE bs=32 g_sq=32 g_sqsq=32 g_sqsk=51169 g_sk=51169 forward_id=5]"
+    assert _resolve_capture_query(run_batch, label, None) == ("target", ("32",), "FULL")
+    assert _resolve_capture_query(run_batch, None, None) == ("target", None, None)
 
 
 def test_candidate_capture_sizes_rounds_up_within_mode():
