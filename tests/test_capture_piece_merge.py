@@ -299,3 +299,44 @@ def test_merge_capture_trace_into_graph_skips_and_aborts(monkeypatch):
         graph_tree=tree,
     )
     assert result is None
+
+
+def _graph_kernel(name, stream):
+    return {"name": name, "args": {"stream": stream}}
+
+
+def _capture_launch(name):
+    return {"name": "hipLaunchKernel", "args": {"kernel": name}}
+
+
+def test_align_streams_tolerates_reorder_on_one_stream():
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("gemm_b", 1),
+        _graph_kernel("gate", 1),
+        _graph_kernel("norm", 1),
+    ]
+    capture = [_capture_launch(n) for n in ["gate", "gemm_a", "comm", "gemm_b", "norm"]]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [_c["args"]["kernel"] for _c in aligned] == [g["name"] for g in graph]
+
+
+def test_align_streams_rejects_kernel_missing_from_capture():
+    graph = [_graph_kernel("gemm_a", 1), _graph_kernel("comm", 2), _graph_kernel("x", 1)]
+    capture = [_capture_launch(n) for n in ["gemm_a", "comm"]]
+
+    assert merge.align_streams(graph, capture) is None
+
+
+def test_align_streams_matches_mangled_graph_name():
+    mangled = "_ZN5aiter50fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128E.kd"
+    demangled = "aiter::fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128.kd"
+    graph = [_graph_kernel(mangled, 1), _graph_kernel("comm", 2)]
+    capture = [_capture_launch(demangled), _capture_launch("comm")]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [c["args"]["kernel"] for c in aligned] == [demangled, "comm"]
