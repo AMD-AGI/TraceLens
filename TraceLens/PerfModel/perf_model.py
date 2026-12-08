@@ -2597,6 +2597,86 @@ class aiter__fmha_v3_fwd(SDPA):
         return _parse_aiter_mha_fwd_args(event)
 
 
+# aiter MHA v4 operand formats (aiter.ops.mha_v4.AttentionFormat IDs): the
+# precision each runs at and the bytes of one logical element.
+_AITER_MHA_V4_FORMATS = {
+    0: ("fp32", 4),
+    1: ("fp16", 2),
+    2: ("bf16", 2),
+    3: ("fp8", 1),
+    4: ("fp8", 1),
+    5: ("fp8", 1),
+    6: ("fp8", 1),
+    7: ("fp6", 0.75),
+    8: ("fp6", 0.75),
+    9: ("fp4", 0.5),
+    10: ("int8", 1),
+    11: ("int8", 1),
+    12: ("int4", 0.5),
+    13: ("int4", 0.5),
+}
+
+
+class aiter__fmha_v4_fwd(SDPA):
+    """
+    aiter::_fmha_v4_fwd(q, k, v, q_descale, k_descale, v_descale, out,
+    q_format, k_format, v_format, v_pack, q_scale_mode, k_scale_mode,
+    v_scale_mode, softmax_scale[, seqlens_k, lse, causal_block, kv_splits])
+
+    Tensors are (B, N, H, d_h). Packed formats (fp4, fp6, int4) shorten the
+    last dimension of q, k and v, so the head dim comes from ``out``; MHA v4
+    uses one head dim for Q/K and V. The format IDs, not the traced dtypes,
+    give the precision and the bytes per element. Releases whose op ends at
+    softmax_scale have no causal mask. Block scales, the merge of KV splits
+    and the padding behind seqlens_k are not modelled.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        args = event["args"]
+        input_dims, concrete_inputs = args["Input Dims"], args["Concrete Inputs"]
+        d_h = input_dims[6][3]
+        q_shape = list(input_dims[0][:3]) + [d_h]
+        kv_shape = list(input_dims[1][:3]) + [d_h]
+        sdpa_cfg = extract_sdpa_cfg(q_shape, kv_shape, kv_shape, (0, 2, 1, 3))
+        q_fmt, k_fmt, v_fmt = (
+            _AITER_MHA_V4_FORMATS[int(concrete_inputs[i])] for i in (7, 8, 9)
+        )
+        causal_block = (
+            int(concrete_inputs[17])
+            if len(concrete_inputs) > 17 and concrete_inputs[17]
+            else 0
+        )
+        return {
+            **sdpa_cfg,
+            "dropout": 0.0,
+            "causal": causal_block > 0,
+            "flash_impl": True,
+            "formats": (q_fmt[0], k_fmt[0], v_fmt[0]),
+            "bytes_per_element": (
+                q_fmt[1],
+                k_fmt[1],
+                v_fmt[1],
+                name2bpe(args["Input type"][6]),
+            ),
+        }
+
+    def get_compute_precision(self):
+        # QK^T runs at K's precision and PV at V's: the narrower one's peak
+        # keeps the roofline time a lower bound.
+        _, k_bpe, v_bpe, _ = self.param_details["bytes_per_element"]
+        _, k_fmt, v_fmt = self.param_details["formats"]
+        return k_fmt if k_bpe <= v_bpe else v_fmt
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        if bytes_per_element is not None:
+            return super().bytes(bytes_per_element, kv_bytes_per_element)
+        q_bpe, k_bpe, v_bpe, out_bpe = self.param_details["bytes_per_element"]
+        q_elems = self.B * self.N_Q * self.H_Q * self.d_h_qk
+        kv_elems = self.B * self.N_KV * self.H_KV * self.d_h_qk
+        return q_elems * (q_bpe + out_bpe) + kv_elems * (k_bpe + v_bpe)
+
+
 class aiter__mha_bwd(SDPA):
     # aiter::mha_bwd(dout, q, k, v, out, softmax_lse, dropout_p, softmax_scale, is_causal, ...)
     # q[1], k[2], v[3] — raw shape (B, N, H, d_h) in bnhd order; bhnd_idx=(0,2,1,3) extracts B,H,N,d_h.
