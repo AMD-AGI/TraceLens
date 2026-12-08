@@ -10,7 +10,7 @@ Performance models for custom collective operation extensions.
 
 from math import prod
 from TraceLens.PerfModel.perf_model import RMSNorm
-from TraceLens.PerfModel.utils import dense_counted_tensor, name2bpe
+from TraceLens.PerfModel.utils import dense_counted_tensor, name2bpe, torch_dtype_map
 
 
 class CustomCollective:
@@ -104,6 +104,134 @@ class aiter_fused_allreduce_rmsnorm_(aiter_fused_allreduce_rmsnorm):
             "stride_input": stride_input,
             "num_channels": num_channels,
         }
+
+
+class aiter_fused_allreduce_rmsnorm_quant_per_group(CustomCollective):
+    """
+    Performance model for aiter::fused_allreduce_rmsnorm_quant_per_group.
+
+    Reference implementation:
+        aiter/ops/custom_all_reduce.py                       # fused_allreduce_rmsnorm_quant_per_group binding
+        aiter/dist/device_communicators/custom_all_reduce.py # CustomAllreduce.fused_ar_rms_per_group_quant
+        aiter_meta/csrc/include/custom_all_reduce.cuh        # allreduce_fusion_kernel_{1stage,2stage,split}_per_group
+
+    One kernel: all-reduce of the local shard across the TP group, residual add
+    (res_out = allreduce(inp) + res_inp), affine RMSNorm, then dynamic per-group
+    FP8 quantization (one FP32 scale per group_size elements along N). When
+    bf16_out_ptr is non-zero the kernel also writes the pre-quantization normed
+    output in the input dtype.
+
+    Signature:
+        def fused_allreduce_rmsnorm_quant_per_group(
+            _fa: int,                 # [1] scalar, custom all-reduce handle
+            inp: torch.Tensor,        # [2] input, bf16/fp16 [M, N], local shard to all-reduce
+            res_inp: torch.Tensor,    # [3] input, same dtype [M, N], residual
+            res_out: torch.Tensor,    # [4] output, same dtype [M, N], allreduce(inp) + res_inp
+            out: torch.Tensor,        # [5] output, fp8 [M, N], quantized normed output
+            scale_out: torch.Tensor,  # [6] output, fp32 [M, N // group_size] (or its transpose view)
+            w: torch.Tensor,          # [7] input, same dtype as inp [N], RMSNorm weight
+            eps: float,               # [8] scalar
+            group_size: int,          # [9] scalar, elements per quant group along N
+            reg_ptr: int,             # [10] scalar, 0 when inp is a registered buffer
+            reg_bytes: int,           # [11] scalar
+            use_1stage: bool,         # [12] scalar, 1-stage kernel switch
+            bf16_out_ptr: int = 0,    # [13] scalar, non-zero: also write the normed output unquantized
+            transpose_scale: bool = False,  # [14] scalar, scale layout only
+            gemma_norm: bool = False,       # [15] scalar, weight applied as (1 + w)
+        ) -> None
+        Input Dims[0] is a (1,) float tensor recorded ahead of the C++ arguments; unused.
+
+    Options:
+        Shape variants: 1-stage, 2-stage and split kernels, picked by use_1stage,
+            N and the input size; same algorithmic traffic, all covered.
+            transpose_scale and gemma_norm do not change FLOPs or bytes.
+        Allowed values: N % group_size == 0, N / (16 / bpe_in) <= 1024.
+        Dtypes: inp/res/w bf16 or fp16; out fp8 (e4m3fn or e4m3fnuz); scale fp32.
+
+    Expected Input Dims from trace:
+        [(1,), (), (M, N), (M, N), (M, N), (M, N), (M, N // group_size), (N,), (), ..., ()]
+        e.g. ((1,), (), (32, 4096), (32, 4096), (32, 4096), (32, 4096), (32, 32), (4096,), (), ...)
+
+    Expected Input type from trace:
+        ['float', 'Scalar', 'c10::BFloat16', 'c10::BFloat16', 'c10::BFloat16',
+         'c10::Float8_e4m3fnuz', 'float', 'c10::BFloat16', 'Scalar', ...]
+
+    Concrete Inputs[9] = group_size
+    Concrete Inputs[13] = bf16_out_ptr ('0' when the unquantized output is not written)
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        num_elems (residual add) + RMSNorm.flops_func(num_elems, N, affine)
+        + 2 * num_elems (per-group max-abs + scale multiply)
+        Counts: residual add, RMSNorm, quantization. Leaves out: the cross-GPU
+        reduction adds (communication), as the non-quant sibling model does.
+
+    Roofline -- bytes moved (local HBM, per GPU):
+        bytes_read   = M * N * bpe_in (inp) + M * N * bpe_in (res_inp) + N * bpe_in (w)
+        bytes_write  = M * N * bpe_in (res_out) + M * N * bpe_out (out)
+                       + M * (N // group_size) * 4 (scale_out)
+                       + M * N * bpe_in (bf16 out, only when bf16_out_ptr != 0)
+        Total        = bytes_read + bytes_write
+        Peer reads of other ranks' shards and the IPC staging buffers are
+        inter-GPU traffic and are left out, as in aiter_fused_allreduce_rmsnorm.
+
+    Notes:
+        output_bpe (fp8, 1 byte) differs from input_bpe; scale bpe is 4.
+        Kernel time includes waiting on peer ranks at the start/end barriers.
+
+    Vendor roofline reference:
+        none found in the installed aiter package.
+    """
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+        self.num_elems = prod(self.param_details["op_shape"])
+        self.num_channels = self.param_details["num_channels"]
+        self.bpe_in = name2bpe(self.param_details["dtype_in"])
+        self.bpe_out = name2bpe(self.param_details["dtype_out"])
+        self.bpe_scale = name2bpe(self.param_details["dtype_scale"])
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        concrete = event["args"].get("Concrete Inputs") or []
+        group_size = int(concrete[9]) if len(concrete) > 9 and concrete[9] else 0
+        bf16_out = len(concrete) > 13 and concrete[13] not in ("", "0", "False")
+        return {
+            "op_shape": tuple(dims[2]),
+            "dtype_in": types[2],
+            "dtype_out": types[5],
+            "dtype_scale": types[6],
+            "scale_shape": tuple(dims[6]),
+            "num_channels": dims[7][0],
+            "group_size": group_size,
+            "emit_bf16": bf16_out,
+        }
+
+    def flops(self):
+        return (
+            self.num_elems
+            + RMSNorm.flops_func(self.num_elems, self.num_channels, True)
+            + 2 * self.num_elems
+        )
+
+    def bytes(self):
+        bytes_read = 2 * self.num_elems * self.bpe_in + self.num_channels * self.bpe_in
+        bytes_write = (
+            self.num_elems * self.bpe_in
+            + self.num_elems * self.bpe_out
+            + prod(self.param_details["scale_shape"]) * self.bpe_scale
+        )
+        if self.param_details["emit_bf16"]:
+            bytes_write += self.num_elems * self.bpe_in
+        return bytes_read + bytes_write
+
+    def get_compute_precision(self):
+        return torch_dtype_map(self.param_details["dtype_in"])
 
 
 class custom_ar_all_reduce(CustomCollective):

@@ -1842,3 +1842,12 @@ for _key, _category, _description, _trace_name in _CSV_ONLY_OPS:
         description=_description,
         trace_names=(_trace_name,),
     )(None)
+
+# The fused all-reduce needs the whole TP group, so a single-GPU replay cannot run it.
+register(
+    "aiter_fused_allreduce_rmsnorm_quant_per_group",
+    category="norm",
+    description="AITER fused all-reduce + RMSNorm + per-group FP8 quant (perf-model-only)",
+    trace_names=("aiter::fused_allreduce_rmsnorm_quant_per_group",),
+    perf_model_only=True,
+)(None)
