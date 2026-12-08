@@ -344,3 +344,24 @@ def test_align_streams_matches_mangled_graph_name():
     aligned = merge.align_streams(graph, capture)
 
     assert [c["args"]["kernel"] for c in aligned] == [demangled, "comm"]
+
+
+def test_group_alignment_pairs_memset_dispatch_with_fill_kernel():
+    capture = [
+        _capture_launch("gemm_a"),
+        {"name": "hipMemsetAsync", "args": {}},
+        _capture_launch("norm"),
+    ]
+    graph = [
+        _graph_kernel("norm", 1),
+        _graph_kernel("__amd_rocclr_fillBufferUnAligned.kd", 1),
+        _graph_kernel("gemm_a", 1),
+    ]
+
+    aligned = merge._align_graph_to_capture_by_group(capture, graph)
+
+    assert [g["name"] for g in aligned] == [
+        "gemm_a",
+        "__amd_rocclr_fillBufferUnAligned.kd",
+        "norm",
+    ]
