@@ -211,9 +211,9 @@ def _fake_vllm(site, profiler_fields=("profiler: str = 'torch'",)):
 
 
 def _cli(args, site, cwd=None):
-    env = dict(os.environ, PYTHONPATH=str(site))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(site), str(REPO)]))
     proc = subprocess.run(
-        [sys.executable, str(REPO / "tracelens_patch"), *args],
+        [sys.executable, "-m", "tracelens_patch", *args],
         env=env,
         capture_output=True,
         text=True,

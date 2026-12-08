@@ -370,7 +370,7 @@ def _run_next_sitecustomize() -> None:
         try:
             spec = importlib.util.spec_from_file_location("sitecustomize", path)
             spec.loader.exec_module(importlib.util.module_from_spec(spec))
-        except Exception as exc:  # noqa: BLE001
+        except (ImportError, OSError, SyntaxError) as exc:
             sys.stderr.write(f"Error in sitecustomize {path}: {exc!r}\n")
         return
 

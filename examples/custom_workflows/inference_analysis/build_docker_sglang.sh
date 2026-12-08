@@ -167,7 +167,7 @@ FROM ${BASE_IMAGE}
 
 COPY . /tmp/TraceLens
 
-RUN python3 /tmp/TraceLens/tracelens_patch apply --framework sglang --require-patch \\
+RUN cd /tmp/TraceLens && python3 -m tracelens_patch apply --framework sglang --require-patch \\
         --receipt /opt/tracelens/receipt.json && \\
     pip install --upgrade /tmp/TraceLens && \\
     rm -rf /tmp/TraceLens

@@ -6,25 +6,23 @@
 
 """Command line: ``detect``, ``apply`` and ``verify``.
 
+Run as ``python3 -m tracelens_patch`` with the TraceLens checkout as the
+working directory or on ``PYTHONPATH``.
+
 Exit codes: 0 done, 1 ``verify`` found a changed file, 2 ``apply
 --require-patch`` left the framework unpatched, 3 a write failed and no
 framework file was changed, 4 bad usage, an invalid receipt, or the framework
-is not installed, 5
-framework files were patched but ``apply`` did not finish.
+is not installed, 5 framework files were patched but ``apply`` did not finish.
 """
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import List, Optional
 
-if __package__ in (None, ""):  # run as ``python3 <checkout>/tracelens_patch``
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from tracelens_patch import SCHEMA  # noqa: E402
-from tracelens_patch.apply import (  # noqa: E402
+from tracelens_patch import SCHEMA
+from tracelens_patch.apply import (
     TOOL_SOURCES,
     PartiallyApplied,
     apply,
@@ -33,8 +31,8 @@ from tracelens_patch.apply import (  # noqa: E402
     tracelens_commit,
     write_json,
 )
-from tracelens_patch.install import find_install, load, names  # noqa: E402
-from tracelens_patch.patching import sha256_file  # noqa: E402
+from tracelens_patch.install import find_install, load, names
+from tracelens_patch.patching import sha256_file
 
 
 def _emit(value) -> None:

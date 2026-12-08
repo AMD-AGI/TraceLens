@@ -98,7 +98,7 @@ FROM ${BASE_IMAGE}
 
 COPY . /tmp/TraceLens
 
-RUN ${PYTHONPATH_PREFIX}python3 /tmp/TraceLens/tracelens_patch apply --framework atom \\
+RUN cd /tmp/TraceLens && ${PYTHONPATH_PREFIX}python3 -m tracelens_patch apply --framework atom \\
         --require-patch --receipt /opt/tracelens/receipt.json && \\
     rm -rf /tmp/TraceLens
 

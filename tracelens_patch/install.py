@@ -163,7 +163,7 @@ def _metadata_version(dists: Sequence[str]) -> Optional[str]:
     for dist in dists:
         try:
             return metadata.version(dist)
-        except Exception:
+        except metadata.PackageNotFoundError:
             continue
     return None
 

@@ -129,8 +129,8 @@ The TraceLens checkout is the only source of truth: patches keep landing for new
 The quickest check runs TraceLens's own selection against the image:
 
 ```bash
-docker run --rm -v <TraceLens_repo>:/tl:ro <image> \
-  python3 /tl/tracelens_patch detect --framework <vllm|sglang|atom>
+docker run --rm -v <TraceLens_repo>:/tl:ro -w /tl <image> \
+  python3 -m tracelens_patch detect --framework <vllm|sglang|atom>
 ```
 
 `patch.status` is `not_applied` (a patch set exists; build an image), `already_applied`, `not_needed`, or `unavailable` (no patch set for this version), and `matching_entries` names the candidate sets.

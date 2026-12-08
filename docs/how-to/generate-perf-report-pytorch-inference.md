@@ -186,7 +186,7 @@ bash examples/custom_workflows/inference_analysis/build_docker_xdit.sh \
 ```
 
 The vLLM, SGLang, and ATOM scripts start from the base image and run
-`python3 tracelens_patch apply --framework <name> --require-patch` inside it.
+`python3 -m tracelens_patch apply --framework <name> --require-patch` inside it.
 `tracelens_patch` reads the framework version from the installed package, picks the
 patch set whose folder or file name carries that version, applies it, and writes a
 receipt to `/opt/tracelens/receipt.json` listing the patched files and the profiling
@@ -235,8 +235,8 @@ To apply them:
    [`xdit_patches`](https://github.com/AMD-AGI/TraceLens/tree/main/examples/custom_workflows/inference_analysis/xdit_patches).
 
    Or let TraceLens pick and apply the right set for the framework your Python
-   imports: `python3 /path/to/TraceLens/tracelens_patch apply --framework vllm
-   --receipt receipt.json`.
+   imports: `PYTHONPATH=/path/to/TraceLens python3 -m tracelens_patch apply
+   --framework vllm --receipt receipt.json`.
 
 #### Collection parameters
 
