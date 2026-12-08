@@ -2490,13 +2490,7 @@ class sglang_hc_combine(sglang_hc_combine_split):
         read_normed = self.M * row
         read_weight = self.n * row
         write_out = self.M * row
-        return (
-            read_block_output
-            + read_residual
-            + read_normed
-            + read_weight
-            + write_out
-        )
+        return read_block_output + read_residual + read_normed + read_weight + write_out
 
 
 class topk_softplus(_MHCBase):
