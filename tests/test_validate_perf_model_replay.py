@@ -817,3 +817,110 @@ def test_traced_dims_map_onto_harness_args(
 def test_comment_describes_the_ratio_band(fields, comment):
     (row,) = _enrich_results([_row("rms_norm", **fields)])
     assert row["comment"] == comment
+
+
+_TOPK_SOFTMAX_TRACE_NAME = "aiter::_topk_softmax"
+
+
+def test_aiter_topk_softmax_harness_is_csv_only_and_mapped():
+    entry = OP_REGISTRY["aiter_topk_softmax"]
+    assert _TOPK_SOFTMAX_TRACE_NAME in entry["trace_names"]
+    assert entry["model"] is None  # validated from --cases only
+    assert any(
+        key == "aiter_topk_softmax" and name == _TOPK_SOFTMAX_TRACE_NAME
+        for key, _category, _description, name in _CSV_ONLY_OPS
+    )
+
+
+def test_aiter_topk_softmax_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _TOPK_SOFTMAX_TRACE_NAME,
+        input_dims=[
+            (32, 10),
+            (32, 10),
+            (32, 10),
+            (32, 512),
+            (0,),
+            (),
+            (),
+            (),
+        ],
+        input_types=[
+            "float",
+            "int",
+            "int",
+            "c10::BFloat16",
+            "float",
+            "Scalar",
+            "Scalar",
+            "",
+        ],
+        input_strides=None,
+        concrete_inputs=["", "", "", "", "", "True", "0", ""],
+    )
+    assert (flops, nbytes, precision) == (167488, 36608, "fp32")
+
+
+@pytest.fixture
+def topk_replay(monkeypatch):
+    """Load replay/generic.py with a recording fake of aiter.ops.moe_op._topk_softmax."""
+    import importlib.util
+    from unittest import mock
+
+    calls = []
+
+    def _topk_softmax(*args):
+        calls.append(args)
+        return "topk-result"
+
+    moe_op = types.ModuleType("aiter.ops.moe_op")
+    moe_op._topk_softmax = _topk_softmax
+    aiter_pkg = types.ModuleType("aiter")
+    ops_pkg = types.ModuleType("aiter.ops")
+    aiter_pkg.ops = ops_pkg
+    ops_pkg.moe_op = moe_op
+    monkeypatch.setitem(sys.modules, "torch", mock.MagicMock(name="torch"))
+    monkeypatch.setitem(sys.modules, "aiter", aiter_pkg)
+    monkeypatch.setitem(sys.modules, "aiter.ops", ops_pkg)
+    monkeypatch.setitem(sys.modules, "aiter.ops.moe_op", moe_op)
+
+    path = Path(harnesses.__file__).parent / "replay" / "generic.py"
+    spec = importlib.util.spec_from_file_location("_generic_topk_under_test", path)
+    generic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generic)
+    return generic, calls
+
+
+def test_aiter_topk_softmax_call_spec(topk_replay):
+    generic, _ = topk_replay
+    spec = generic.OP_CALL_SPEC["aiter_topk_softmax"]
+    assert spec["call"] is generic._call_aiter_topk_softmax
+    assert spec["output_indices"] == [0, 1, 2]  # weights, indices, source indices
+    assert spec["skip_indices"] == []
+
+
+def test_aiter_topk_softmax_replay_defaults(topk_replay):
+    generic, calls = topk_replay
+    t = {i: object() for i in range(5)}
+    assert generic._call_aiter_topk_softmax(t, {}) == "topk-result"
+    (args,) = calls
+    # Tensors pass through in order; need_renorm defaults to True, no shared experts.
+    assert args[:5] == tuple(t[i] for i in range(5))
+    assert args[5:] == (True, 0, "")
+
+
+def test_aiter_topk_softmax_replay_with_shared_experts(topk_replay):
+    generic, calls = topk_replay
+    t = {i: object() for i in range(5)}
+    generic._call_aiter_topk_softmax(t, {5: False, 6: 2})
+    (args,) = calls
+    # Shared experts imply the sigmoid scoring function when none is traced.
+    assert args[5:] == (False, 2, "sigmoid")
+
+
+def test_aiter_topk_softmax_replay_uses_traced_scoring_func(topk_replay):
+    generic, calls = topk_replay
+    t = {i: object() for i in range(5)}
+    generic._call_aiter_topk_softmax(t, {5: True, 6: 1, 7: "sigmoid"})
+    (args,) = calls
+    assert args[5:] == (True, 1, "sigmoid")
