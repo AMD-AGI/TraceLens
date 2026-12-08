@@ -2626,9 +2626,12 @@ class aiter__fmha_v4_fwd(SDPA):
     Tensors are (B, N, H, d_h). Packed formats (fp4, fp6, int4) shorten the
     last dimension of q, k and v, so the head dim comes from ``out``; MHA v4
     uses one head dim for Q/K and V. The format IDs, not the traced dtypes,
-    give the precision and the bytes per element. Releases whose op ends at
-    softmax_scale have no causal mask. Block scales, the merge of KV splits
-    and the padding behind seqlens_k are not modelled.
+    give the precision and the bytes per element of q, k and v. A descale
+    counts as traced when its scale mode is set (aiter passes q, k or v in an
+    unused slot), and so do out and lse: with KV splits, out holds batch x
+    splits partial rows, merged by a separate op. Releases whose op ends at
+    softmax_scale have no causal mask. The padding behind seqlens_k is not
+    modelled: a trace records its shape, not the lengths.
     """
 
     @staticmethod
@@ -2671,10 +2674,19 @@ class aiter__fmha_v4_fwd(SDPA):
     def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         if bytes_per_element is not None:
             return super().bytes(bytes_per_element, kv_bytes_per_element)
-        q_bpe, k_bpe, v_bpe, out_bpe = self.param_details["bytes_per_element"]
+        q_bpe, k_bpe, v_bpe, _ = self.param_details["bytes_per_element"]
         q_elems = self.B * self.N_Q * self.H_Q * self.d_h_qk
         kv_elems = self.B * self.N_KV * self.H_KV * self.d_h_qk
-        return q_elems * (q_bpe + out_bpe) + kv_elems * (k_bpe + v_bpe)
+        args = self.event["args"]
+        dims, types = args["Input Dims"], args["Input type"]
+        modes = args["Concrete Inputs"][11:14]
+        scaled = [i for i, mode in zip((3, 4, 5), modes) if int(mode or 0)]
+        traced = sum(
+            prod(dims[i]) * name2bpe(types[i])
+            for i in (*scaled, 6, 16)
+            if i < len(types) and name2bpe(types[i])
+        )
+        return q_elems * q_bpe + kv_elems * (k_bpe + v_bpe) + traced
 
 
 class aiter__mha_bwd(SDPA):
