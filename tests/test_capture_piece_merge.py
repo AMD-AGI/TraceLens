@@ -325,7 +325,11 @@ def test_align_streams_tolerates_reorder_on_one_stream():
 
 
 def test_align_streams_rejects_kernel_missing_from_capture():
-    graph = [_graph_kernel("gemm_a", 1), _graph_kernel("comm", 2), _graph_kernel("x", 1)]
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("x", 1),
+    ]
     capture = [_capture_launch(n) for n in ["gemm_a", "comm"]]
 
     assert merge.align_streams(graph, capture) is None

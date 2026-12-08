@@ -258,7 +258,8 @@ ALIGN_LOOKAHEAD = 16
 
 def _lookahead_match(c_event, stream_queues):
     """Nearest (stream, position) within ALIGN_LOOKAHEAD of a queue head whose kernel
-    matches c_event, or None. Graph replay may reorder independent kernels on a stream."""
+    matches c_event, or None. Graph replay may reorder independent kernels on a stream.
+    """
     best = None
     for s, q in stream_queues.items():
         for pos in range(1, min(ALIGN_LOOKAHEAD, len(q))):
