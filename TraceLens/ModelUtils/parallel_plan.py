@@ -1868,10 +1868,13 @@ def _apply_tied_embedding(groups: list[ClassPlans], raw: dict[str, Any]) -> None
 
 
 def _tied(raw: dict[str, Any]) -> bool:
-    if raw.get("tie_word_embeddings") is True:
+    if TraceConstants(raw).read(TraceConstants.TIE_WORD_EMBEDDINGS) is True:
         return True
     for value in raw.values():
-        if isinstance(value, dict) and value.get("tie_word_embeddings") is True:
+        if (
+            isinstance(value, dict)
+            and TraceConstants(value).read(TraceConstants.TIE_WORD_EMBEDDINGS) is True
+        ):
             return True
     return False
 
