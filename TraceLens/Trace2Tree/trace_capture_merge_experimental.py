@@ -31,6 +31,7 @@ from ..TraceUtils.utils.annotation_utils import (
     SGLANG_RUNNER_BS_PATTERN,
     SPEC_ROLE_DRAFTER,
     SPEC_ROLE_DRAFTER_EXTEND,
+    SPEC_ROLE_ENCODER,
     SPEC_ROLE_TARGET,
     find_known_annotations,
     find_step_annotations,
@@ -729,7 +730,10 @@ def load_capture_folder(
         batch_size = entry["batch_size"]
         mode = entry["mode"]
         role = entry.get("capture_type", SPEC_ROLE_TARGET)
-        if not (mode in ["FULL", "PIECEWISE"] and isinstance(batch_size, int)):
+        # Encoder shards carry the encoder graph path name as their mode.
+        if not isinstance(batch_size, int) or not (
+            mode in ["FULL", "PIECEWISE"] or role == SPEC_ROLE_ENCODER
+        ):
             print("Warning: invalid batch size or mode, skipping: {}".format(entry))
             continue
         key = "{}_{}_{}".format(role, batch_size, mode)

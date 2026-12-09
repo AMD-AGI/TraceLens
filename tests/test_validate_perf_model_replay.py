@@ -817,3 +817,37 @@ def test_traced_dims_map_onto_harness_args(
 def test_comment_describes_the_ratio_band(fields, comment):
     (row,) = _enrich_results([_row("rms_norm", **fields)])
     assert row["comment"] == comment
+
+
+_GDN_PACKED_DECODE_TRACE_NAME = (
+    "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def test_gdn_packed_decode_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _GDN_PACKED_DECODE_TRACE_NAME,
+        input_dims=[
+            (32, 1536),
+            (32, 8),
+            (32, 8),
+            (8,),
+            (8,),
+            (2523, 8, 128, 128),
+            (32, 1, 8, 128),
+            (32,),
+        ],
+        input_types=[
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "int",
+        ],
+        input_strides=None,
+        concrete_inputs=None,
+    )
+    assert (flops, nbytes, precision) == (29483008, 33719472, "fp32")
