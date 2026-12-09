@@ -1073,7 +1073,7 @@ def _is_activation_dtype(dtype: str | None) -> bool:
 def _dtype_bytes(dtype: str | None) -> int | None:
     """Bytes per element, read from the real ``torch.dtype`` -- never a hand-kept
     table of numbers that can drift from what the installed torch build does."""
-    # Deferred: importing ModelUtils (e.g. config_resolve) must not require torch.
+    # Importing ModelUtils must not require torch.
     import torch
 
     if not dtype:
