@@ -102,10 +102,11 @@ image and patch file automatically:
 | `v32` | `vllm/vllm-openai-rocm:v0.32.0` | v0.32.0 | `config_vllm_v0.32.0.patch` |
 | `v33` | `vllm/vllm-openai-rocm:v0.33.0-rocm100` | v0.33.0 | `config_vllm_v0.33.0.patch` |
 | `v34` | `vllm/vllm-openai-rocm:v0.34.0-rocm100` | v0.34.0 | `config_vllm_v0.34.0.patch` |
+| `v35` | `vllm/vllm-openai-rocm:v0.35.0-rocm101` | v0.35.0 | `config_vllm_v0.35.0.patch` |
 
 ```{note}
 The profiler options these patches add
-([vllm-project/vllm#37524](https://github.com/vllm-project/vllm/pull/37524)) were merged into upstream vLLM and ship in **v0.26.0 and later**. The v26–v34 patches still add graph-capture tracing for the V2 model runner and the V1 encoder, which upstream leaves untraced. The v31, v32, v33, and v34 patches also add one `sample_*` span around the complete speculative-drafter serving step. A stock image is enough when you only need V1 decoder capture traces.
+([vllm-project/vllm#37524](https://github.com/vllm-project/vllm/pull/37524)) were merged into upstream vLLM and ship in **v0.26.0 and later**. The v26–v35 patches still add graph-capture tracing for the V2 model runner and the V1 encoder, which upstream leaves untraced. The v31, v32, v33, v34, and v35 patches also add one `sample_*` span around the complete speculative-drafter serving step. A stock image is enough when you only need V1 decoder capture traces.
 ```
 
 ```bash
@@ -268,11 +269,11 @@ To apply them:
 
 **vLLM.** Two `ProfilerConfig` flags control graph-capture tracing and roofline
 annotations. They are added by the `config_vllm_v*.patch` patches on **v0.14-v0.25**
-and are built into upstream vLLM from **v0.26.0** onwards. On **v0.26-v0.34** the
+and are built into upstream vLLM from **v0.26.0** onwards. On **v0.26-v0.35** the
 same patches still trace CUDA-graph capture for the V2 model runner and the V1
-encoder; v0.31 through v0.34 also annotate the complete speculative-drafter
-serving step. v0.34 stock marks `capture_torch_profiler` deprecated; the v34
-patch restores it. Pass the flags as server arguments:
+encoder; v0.31 through v0.35 also annotate the complete speculative-drafter
+serving step. v0.34 and v0.35 stock mark `capture_torch_profiler` deprecated; the v34
+and v35 patches restore it. Pass the flags as server arguments:
 
 | Flag                                            | Type     | Default   | Description                                                                                                                                                                                                                              |
 | ----------------------------------------------- | -------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -481,9 +482,9 @@ analysis. Each `execution_details.json` entry lists the following fields for eac
 | Entry | Description |
 | --- | --- |
 | `file` | The capture trace file name. |
-| `batch_size` | The token-level batch size. |
-| `mode` | Compilation strategy. Either `FULL` or `PIECEWISE`. |
-| `capture_type` | `target`, `drafter` or `drafter_extend`; `target` when absent. Used for speculative decoding. |
+| `batch_size` | The token-level batch size. Read from the `capture_{batch_size}_{mode}` annotation (a `draft_` prefix, used for speculator shards, is ignored) and otherwise taken from `token`. |
+| `mode` | Compilation strategy. Either `FULL` or `PIECEWISE`. Read from the same annotation and otherwise inferred from `num_captures`. |
+| `capture_type` | `target`, `drafter`, `drafter_extend` or `encoder`; `target` when absent. Used for speculative decoding and multimodal encoder graphs. |
 | `request_bs` | The request-level batch size. |
 | `token` | The most common leading dimension across the input tensors. Meant to be proxy for token-level batch size. |
 | `num_captures` | The number of `StreamBeginCapture` runtime events in the file; one or fewer is `FULL`, and more than one is `PIECEWISE`. |
@@ -499,6 +500,7 @@ TraceLens classifies capture files by role using filename patterns
 | --- | --- |
 | `*Draft*` / `*_speculator*` / `*draft_step_forward*` | `drafter` |
 | `*DraftExtend*` | `drafter_extend` |
+| `*_encoder*` | `encoder` |
 | Everything else | `target` |
 
 Each framework uses different annotations to mark execution roots in the replay
