@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "framework": "atom",
+  "package": "atom",
+  "dists": [
+    "atom",
+    "amd-atom",
+    "rocm-atom"
+  ],
+  "not_needed_if": [
+    {
+      "file": "atom/utils/envs.py",
+      "contains": "ATOM_ENABLE_DETAILED_ANNOTATION"
+    }
+  ],
+  "patch_sets": [
+    {
+      "dir": "atom_roofline_patches",
+      "covers": "patch"
+    }
+  ],
+  "tools": [
+    "generic_shape_profiler"
+  ],
+  "capabilities": {
+    "trace_markers": [
+      {
+        "enable": {
+          "server_args": [
+            "--mark-trace"
+          ],
+          "env": {
+            "ATOM_PROFILER_MORE": "1"
+          }
+        }
+      }
+    ],
+    "detailed_annotations": [
+      {
+        "requires": [
+          {
+            "files": [
+              "atom/utils/envs.py"
+            ],
+            "contains": "ATOM_ENABLE_DETAILED_ANNOTATION"
+          }
+        ],
+        "enable": {
+          "env": {
+            "ATOM_ENABLE_DETAILED_ANNOTATION": "1"
+          }
+        }
+      }
+    ],
+    "record_shapes": [
+      {
+        "requires": [
+          {
+            "files": [
+              "atom/utils/envs.py"
+            ],
+            "contains": "ATOM_PROFILER_RECORD_SHAPES"
+          }
+        ],
+        "enable": {
+          "env": {
+            "ATOM_PROFILER_RECORD_SHAPES": "1"
+          }
+        }
+      }
+    ],
+    "kernel_shapes": [
+      {
+        "requires": [
+          {
+            "tool": "generic_shape_profiler"
+          }
+        ],
+        "enable": {
+          "env": {
+            "TRACELENS_SHAPE_DISCOVERY": "1"
+          },
+          "env_prepend": {
+            "PYTHONPATH": [
+              "{tool:generic_shape_profiler}"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
