@@ -130,6 +130,10 @@ class gemm_a8w8_blockscale(GEMM):
 # FP8 MFMA runs 16-row tiles, so M rounds up to this when the launched tile is unknown.
 _MFMA_M_TILE = 16
 
+# Expert counts topkGatingSoftmaxKernelLauncher handles in one fused kernel:
+# powers of two up to 512.
+_TOPK_SOFTMAX_FUSED_EXPERTS = frozenset(1 << i for i in range(10))
+
 
 def _pad_mfma_m(M):
     return -(-M // _MFMA_M_TILE) * _MFMA_M_TILE
@@ -2696,3 +2700,166 @@ class bf16_splitk_gemm_partials(GEMM):
             + self.N * self.K * bpe_b  # B read
             + self.param_details["split_k"] * self.M * self.N * bpe_out  # partials
         )
+
+
+class aiter_topk_softmax(_MHCBase):
+    """
+    Performance model for aiter::_topk_softmax.
+
+    Reference implementation:
+        aiter/aiter/ops/moe_op.py (_topk_softmax, topk_softmax)
+        aiter/csrc/kernels/topk_softmax_kernels.cu (topkGatingSoftmax)
+
+    MoE router: per token, pick the top-k of the E routed gating logits, and
+    write their softmax probabilities, renormalized over the k picks when
+    need_renorm is set, else normalized over all E. Optional shared-expert
+    logits after the routed ones get a sigmoid score.
+
+    Signature:
+        def _topk_softmax(
+            topk_weights: torch.Tensor,          # [0] output, fp32 [M, k + S]
+            topk_indices: torch.Tensor,          # [1] output, int32 [M, k]
+            token_expert_indices: torch.Tensor,  # [2] output, int32 [M, k]
+            gating_output: torch.Tensor,         # [3] input, bf16/fp16/fp32 [M, E + S]
+            softmax_workspace: torch.Tensor,     # [4] scratch, fp32 [M * E] or [0]
+            need_renorm: bool,                   # [5] scalar, renormalize over k
+            num_shared_experts: int = 0,         # [6] scalar, S in {0, 1, 2, 4, 8}
+            shared_expert_scoring_func: str = "",  # [7] scalar, "" or "sigmoid"
+        ) -> None
+
+    Options:
+        Shape variants: E a power of two up to 512 runs one fused kernel
+            (topkGatingSoftmax); any other E runs moeSoftmax + moeTopK through
+            the fp32 workspace. This model covers the fused path; the other
+            returns no-perf.
+        Allowed values: S > 0 requires shared_expert_scoring_func "sigmoid".
+        Dtypes: gating_output bf16, fp16 or fp32; topk_weights fp32;
+            topk_indices and token_expert_indices int32.
+
+    Expected Input Dims from trace:
+        [(M, k + S), (M, k), (M, k), (M, E + S), (M * E,) or (0,), (), (), ()]
+
+    Expected Input type from trace:
+        ["float", "int", "int", <gating dtype>, "float", "Scalar", "Scalar", ""]
+
+    Concrete Inputs[5] = need_renorm ("True" / "False")
+    Concrete Inputs[6] = num_shared_experts S
+
+    Roofline -- FLOPs:
+        select    = k * E                     (k argmax passes over the row)
+        exp_picks = k * (sub + exp + add)     (softmax numerator, running sum)
+        norm      = div + k * mul
+        full_sum  = E * (sub + exp + add) + add   only when need_renorm is False
+        shared    = S * sigmoid
+        Total     = M * (select + exp_picks + norm + full_sum + shared)
+        Counts: top-k selection, softmax of the picks, normalization, shared
+        sigmoid. Leaves out: index arithmetic and the cross-lane argmax
+        all-reduce, which every lane of a row repeats.
+
+    Roofline -- bytes moved:
+        bytes_read_gating = M * (E + S) * bpe_in
+        bytes_write_w     = M * (k + S) * 4
+        bytes_write_idx   = M * k * 4
+        bytes_write_src   = M * k * 4         (token_expert_indices)
+        Total             = sum of the above
+        output_bpe (4, fp32 / int32) differs from input_bpe.
+
+    Notes:
+        The Python wrapper allocates softmax_workspace whenever E is not a
+        power of two or E > 256, but the fused path never touches it, so it is
+        not counted. M is gating_output.numel() / (E + S).
+
+    Vendor roofline reference:
+        aiter/op_tests/test_moeTopkSoftmax.py (correctness only, no roofline)
+    """
+
+    category = "MoE_aux"
+    sheet_category = "MoE_aux"
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        concrete = args.get("Concrete Inputs") or []
+        blank = {
+            "M": 0,
+            "n": 1,
+            "C": 0,
+            "E": 0,
+            "topk": 0,
+            "num_shared": 0,
+            "need_renorm": True,
+            "dtype_in": "c10::BFloat16",
+            "dtype_weights": "float",
+            "dtype_indices": "int",
+            "_no_perf": True,
+        }
+        if len(dims) < 4 or len(dims[1]) < 2 or len(dims[3]) < 1:
+            return blank
+        num_shared = 0
+        if len(concrete) > 6 and concrete[6] not in ("", None):
+            num_shared = int(concrete[6])
+        need_renorm = True
+        if len(concrete) > 5 and concrete[5] not in ("", None):
+            need_renorm = str(concrete[5]).lower() == "true"
+        e_total = dims[3][-1]
+        if not e_total:
+            return blank
+        # Gating is [M, E + S] row-major, so the rows are every dim but the last.
+        M = prod(dims[3][:-1])
+        E = e_total - num_shared
+        details = {
+            "M": M,
+            # n and C are read by _MHCBase.__init__; this class overrides
+            # flops() and bytes(), so they do not enter the math.
+            "n": 1,
+            "C": E,
+            "E": E,
+            "topk": dims[1][-1],
+            "num_shared": num_shared,
+            "need_renorm": need_renorm,
+            "dtype_in": types[3] if len(types) > 3 else "c10::BFloat16",
+            "dtype_weights": types[0] if types else "float",
+            "dtype_indices": types[1] if len(types) > 1 else "int",
+            "_no_perf": E not in _TOPK_SOFTMAX_FUSED_EXPERTS,
+        }
+        return add_logical_batch_size(details, event)
+
+    def flops(self):
+        p = self.param_details
+        if p["_no_perf"] or not self.M:
+            return None
+        E, k, S = p["E"], p["topk"], p["num_shared"]
+        exp_term = (
+            op_flops_per_elem("sub")
+            + op_flops_per_elem("exp")
+            + op_flops_per_elem("add")
+        )
+        per_token = k * E * op_flops_per_elem("gt")
+        per_token += k * exp_term
+        per_token += op_flops_per_elem("div") + k * op_flops_per_elem("mul")
+        if not p["need_renorm"]:
+            per_token += E * exp_term + op_flops_per_elem("add")
+        per_token += S * op_flops_per_elem("sigmoid")
+        return self.M * per_token
+
+    def get_compute_precision(self):
+        return "fp32"
+
+    def bytes(self):
+        p = self.param_details
+        if p["_no_perf"] or not self.M:
+            return None
+        if not dense_counted_tensor(self.event, (0, 1, 2, 3)):
+            return None
+        bpe_w = name2bpe(p["dtype_weights"])
+        bpe_i = name2bpe(p["dtype_indices"])
+        if None in {self.bpe_in, bpe_w, bpe_i}:
+            return None
+        E, k, S = p["E"], p["topk"], p["num_shared"]
+        read_gating = self.M * (E + S) * self.bpe_in
+        write_w = self.M * (k + S) * bpe_w
+        write_idx = self.M * k * bpe_i
+        write_src = self.M * k * bpe_i
+        return read_gating + write_w + write_idx + write_src

@@ -55,6 +55,7 @@ def _get_moe_mappings():
         "aiter::topk_softplus": perf_model_extensions.topk_softplus,
         "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
         "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,
+        "aiter::_topk_softmax": perf_model_extensions.aiter_topk_softmax,
     }
 
 

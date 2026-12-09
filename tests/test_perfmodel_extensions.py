@@ -63,6 +63,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     aiter_gelu_tanh_and_mul,
     aiter_rope_cached_positions_2c_fwd_impl,
     aiter_silu_and_mul,
+    aiter_topk_softmax,
     batched_gemm_a16wfp4,
     batched_gemm_a8w8,
     fused_flatten_mxfp4_quant,
@@ -229,6 +230,7 @@ class TestPseudoOpsPerfUtils:
         assert mappings.keys() == utils_mappings.keys()
         assert mappings["pseudo_op::moe_aiter_fused_1stage"] is moe_aiter_fused_1stage
         assert mappings["aiter::rms_norm"] is aiter_rms_norm
+        assert mappings["aiter::_topk_softmax"] is aiter_topk_softmax
         assert mappings["vllm::gdn_attention_core"] is gdn_attention_core
         assert mappings["aiter::gemm_a8w8_blockscale_ck"] is gemm_a8w8_blockscale
         assert mappings["_C_custom_ar::all_reduce"] is custom_ar_all_reduce
@@ -471,6 +473,154 @@ class TestMoeExtensions:
         model = MoeSortScatterGather(event)
         assert model.flops() == 128 * 8
         assert model.get_maf_type() == "vector"
+
+
+def _topk_softmax_event(
+    M=32,
+    E=512,
+    k=10,
+    S=0,
+    dtype="c10::BFloat16",
+    need_renorm="True",
+    concrete=True,
+    strides=None,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of aiter::_topk_softmax."""
+    args = {
+        "Input Dims": dims
+        or [(M, k + S), (M, k), (M, k), (M, E + S), (0,), (), (), ()],
+        "Input type": types
+        or ["float", "int", "int", dtype, "float", "Scalar", "Scalar", ""],
+    }
+    if concrete:
+        args["Concrete Inputs"] = [
+            "",
+            "",
+            "",
+            "",
+            "",
+            need_renorm,
+            str(S),
+            "sigmoid" if S else "",
+        ]
+    if strides is not None:
+        args["Input Strides"] = strides
+    return {"name": "aiter::_topk_softmax", "args": args}
+
+
+class TestAiterTopkSoftmax:
+    # Per-element FLOPs from op_flops: sub=1, add=1, exp=8, div=4, mul=1, gt=1,
+    # sigmoid=14. Fused path at M=32, E=512, k=10: M * (k*E + k*10 + 4 + k).
+    FUSED_FLOPS = 32 * (10 * 512 + 10 * 10 + 4 + 10)
+    FUSED_BYTES = 32 * 512 * 2 + 3 * 32 * 10 * 4
+
+    def test_fused_flops_and_bytes(self):
+        model = aiter_topk_softmax(_topk_softmax_event())
+        assert model.param_details["E"] == 512
+        assert model.param_details["topk"] == 10
+        assert model.param_details["_no_perf"] is False
+        assert model.flops() == self.FUSED_FLOPS == 167488
+        assert model.bytes() == self.FUSED_BYTES == 36608
+        assert model.category == "MoE_aux"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+
+    def test_no_renorm_adds_full_softmax_sum(self):
+        renorm = aiter_topk_softmax(_topk_softmax_event(need_renorm="True"))
+        full = aiter_topk_softmax(_topk_softmax_event(need_renorm="False"))
+        # Extra per token: E * (sub + exp + add) + add = 512 * 10 + 1.
+        assert full.flops() - renorm.flops() == 32 * (512 * 10 + 1)
+        # Bytes do not depend on need_renorm.
+        assert full.bytes() == renorm.bytes()
+
+    def test_defaults_without_concrete_inputs(self):
+        model = aiter_topk_softmax(_topk_softmax_event(concrete=False))
+        assert model.param_details["need_renorm"] is True
+        assert model.param_details["num_shared"] == 0
+        assert model.flops() == self.FUSED_FLOPS
+
+    def test_shared_experts_split_gating_row(self):
+        # Gating row = E routed + S shared logits; E is recovered by subtracting S.
+        model = aiter_topk_softmax(_topk_softmax_event(M=8, E=64, k=4, S=2))
+        assert model.param_details["E"] == 64
+        assert model.param_details["num_shared"] == 2
+        # Per token: k*E + k*10 + div + k*mul + S*sigmoid = 256 + 40 + 4 + 4 + 28.
+        assert model.flops() == 8 * 332
+        # Gating read covers E+S; weights write covers k+S; indices written twice.
+        assert model.bytes() == 8 * 66 * 2 + 8 * 6 * 4 + 2 * 8 * 4 * 4
+
+    @pytest.mark.parametrize(
+        "dtype, bpe",
+        [("c10::BFloat16", 2), ("c10::Half", 2), ("c10::Float", 4)],
+    )
+    def test_gating_dtype_sets_read_bytes(self, dtype, bpe):
+        model = aiter_topk_softmax(_topk_softmax_event(dtype=dtype))
+        assert model.get_compute_precision() == "fp32"
+        assert model.bytes() == 32 * 512 * bpe + 3 * 32 * 10 * 4
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"E": 96},  # not a power of two
+            {"E": 3},  # not a power of two
+            {"E": 1024},  # power of two above the fused range
+            {"M": 0},  # empty batch
+        ],
+        ids=["e96", "e3", "e1024", "empty_batch"],
+    )
+    def test_unfused_or_empty_shapes_abstain(self, kwargs):
+        model = aiter_topk_softmax(_topk_softmax_event(**kwargs))
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            {"name": "aiter::_topk_softmax", "args": {}},
+            {"name": "aiter::_topk_softmax", "args": {"Input Dims": [(32, 10)]}},
+            {
+                "name": "aiter::_topk_softmax",
+                "args": {
+                    "Input Dims": [(32, 10), (32, 10), (32, 10), (32, 0), (0,)],
+                    "Input type": [],
+                },
+            },
+        ],
+        ids=["no_args", "too_few_inputs", "zero_experts"],
+    )
+    def test_malformed_event_abstains(self, event):
+        model = aiter_topk_softmax(event)
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_unknown_dtype_has_no_bytes(self):
+        bad_gating = aiter_topk_softmax(_topk_softmax_event(dtype="c10::Foo"))
+        assert bad_gating.flops() == self.FUSED_FLOPS
+        assert bad_gating.bytes() is None
+        bad_index = aiter_topk_softmax(
+            _topk_softmax_event(
+                types=[
+                    "float",
+                    "Foo",
+                    "int",
+                    "c10::BFloat16",
+                    "float",
+                    "Scalar",
+                    "Scalar",
+                    "",
+                ]
+            )
+        )
+        assert bad_index.bytes() is None
+
+    def test_non_dense_gating_has_no_bytes(self):
+        # Gating [M, E] is a row slice of a wider [M, 1024] buffer, so its rows
+        # are not packed and the read is not dense.
+        strides = [[10, 1], [10, 1], [10, 1], [1024, 1], [1], [], [], []]
+        model = aiter_topk_softmax(_topk_softmax_event(strides=strides))
+        assert model.bytes() is None
 
 
 class TestRmsNormExtensions:
