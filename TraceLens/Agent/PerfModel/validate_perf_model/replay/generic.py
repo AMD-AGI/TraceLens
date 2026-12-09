@@ -352,35 +352,6 @@ def _call_flash_attn_varlen_forward(t):
     )
 
 
-def _call_sglang_gdn_packed_decode(t):
-    from sglang.kernels.ops.attention.fla.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_packed_decode,
-    )
-
-    mixed_qkv, state, out = t[0], t[5], t[6]
-    K = state.shape[-1]
-    # One distinct state slot per sequence, as the request-to-slot map gives;
-    # the generic allocator zero-fills integer tensors, which would send every
-    # sequence to slot 0. Built on the first (warmup) call so the measured call
-    # launches only the decode kernel.
-    if "gdn_slots" not in t:
-        slots = torch.randperm(state.shape[0], device="cuda")[: mixed_qkv.shape[0]]
-        t["gdn_slots"] = slots.to(t[7].dtype)
-    indices = t["gdn_slots"]
-    return fused_recurrent_gated_delta_rule_packed_decode(
-        mixed_qkv=mixed_qkv,
-        a=t[1],
-        b=t[2],
-        A_log=t[3],
-        dt_bias=t[4],
-        scale=K**-0.5,
-        initial_state=state,
-        out=out,
-        ssm_state_indices=indices,
-        use_qk_l2norm_in_kernel=True,
-    )
-
-
 OP_CALL_SPEC = {
     "gemm_a8w8_blockscale": {
         "call": _call_gemm_a8w8_blockscale,
@@ -456,11 +427,6 @@ OP_CALL_SPEC = {
     "flash_attn_varlen_forward": {
         "call": _call_flash_attn_varlen_forward,
         "output_indices": [],
-        "skip_indices": [],
-    },
-    "sglang_gdn_packed_decode": {
-        "call": _call_sglang_gdn_packed_decode,
-        "output_indices": [6],
         "skip_indices": [],
     },
     "silu_and_mul": {

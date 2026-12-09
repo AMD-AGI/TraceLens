@@ -143,12 +143,6 @@ _CSV_ONLY_OPS = (
         "flash-attn varlen forward (packed prefill)",
         "flash_attn::_flash_attn_varlen_forward",
     ),
-    (
-        "sglang_gdn_packed_decode",
-        "attention",
-        "SGLang GDN packed recurrent decode (triton)",
-        "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode",
-    ),
 )
 
 OP_REGISTRY = {}
