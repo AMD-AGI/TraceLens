@@ -141,6 +141,7 @@ from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     sgl_kernel_fast_topk_transform_fused,
     sgl_kernel_deepseek_v4_topk_transform_512,
     sgl_kernel_fast_topk,
+    sglang_gdn_packed_decode,
     fused_k_norm_rope_q_flashmla,
     vllm_unified_mla_attention_with_output,
 )
@@ -185,6 +186,42 @@ MOE_FUSED_EVENT = {
 }
 
 
+_GDN_PACKED_DECODE_OP = (
+    "sglang_profiler::" "fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def _gdn_packed_decode_event(
+    B=32,
+    H=2,
+    HV=8,
+    K=128,
+    V=128,
+    slots=2523,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of the packed decode call."""
+    bf16, fp32 = "c10::BFloat16", "float"
+    return {
+        "name": _GDN_PACKED_DECODE_OP,
+        "args": {
+            "Input Dims": dims
+            or [
+                (B, 2 * H * K + HV * V),
+                (B, HV),
+                (B, HV),
+                (HV,),
+                (HV,),
+                (slots, HV, V, K),
+                (B, 1, HV, V),
+                (B,),
+            ],
+            "Input type": types or [bf16, bf16, bf16, fp32, bf16, fp32, bf16, "int"],
+        },
+    }
+
+
 class TestPseudoOpsPerfUtils:
     def test_get_pseudo_op_mappings_covers_extension_modules(self):
         mappings = get_pseudo_op_mappings()
@@ -208,6 +245,7 @@ class TestPseudoOpsPerfUtils:
             is sgl_kernel_deepseek_v4_topk_transform_512
         )
         assert mappings["sgl_kernel::fast_topk"] is sgl_kernel_fast_topk
+        assert mappings[_GDN_PACKED_DECODE_OP] is sglang_gdn_packed_decode
         assert mappings["fused_k_norm_rope_q_flashmla"] is fused_k_norm_rope_q_flashmla
         assert (
             mappings["hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"]
@@ -747,6 +785,146 @@ class TestAttentionExtensions:
         expected_flops = 64 * 8 * 7 * 128 * 64
         assert model.flops() == expected_flops
         assert model.bytes() > 0
+
+    def test_sglang_gdn_packed_decode(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        assert (
+            resolve_perf_model_class(_GDN_PACKED_DECODE_OP) is sglang_gdn_packed_decode
+        )
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        assert model.param_details["B"] == 32
+        assert model.param_details["H"] == 2
+        assert model.param_details["HV"] == 8
+        assert model.param_details["K"] == 128
+        assert model.param_details["V"] == 128
+        assert model.category == "InferenceAttention"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+        # Values quoted in the PR validation table.
+        assert model.flops() == 29483008
+        assert model.bytes() == 33719472
+
+    def test_sglang_gdn_packed_decode_bytes_breakdown(self):
+        B, H, HV, K, V = 4, 1, 2, 8, 16
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(B=B, H=H, HV=HV, K=K, V=V, slots=10)
+        )
+        expected = (
+            B * (2 * H * K + HV * V) * 2  # packed qkv, bf16
+            + B * HV * (2 + 2)  # a, b, bf16
+            + HV * (4 + 2)  # A_log fp32, dt_bias bf16
+            + B * 4  # slot indices, int32
+            + 2 * B * HV * V * K * 4  # gathered fp32 state read and write-back
+            + B * HV * V * 2  # bf16 output
+        )
+        assert model.bytes() == expected
+        assert model.flops() == B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+
+    def test_sglang_gdn_packed_decode_ignores_state_pool_size(self):
+        small = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=64))
+        large = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=100000))
+        assert small.flops() == large.flops()
+        assert small.bytes() == large.bytes()
+
+    def test_sglang_gdn_packed_decode_scales_with_batch(self):
+        b1 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=1))
+        b8 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=8))
+        assert b8.flops() == 8 * b1.flops()
+        # Per-head gate vectors (A_log, dt_bias) are read once per launch.
+        gate_vec = 8 * (4 + 2)
+        assert b8.bytes() - gate_vec == 8 * (b1.bytes() - gate_vec)
+
+    def test_sglang_gdn_packed_decode_state_dtype(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        base = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        half_state = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, bf16, bf16, "int"]
+            )
+        )
+        assert half_state.flops() == base.flops()
+        assert base.bytes() - half_state.bytes() == 2 * 32 * 8 * 128 * 128 * 2
+
+    def test_sglang_gdn_packed_decode_gqa_head_split(self):
+        # qkv_dim = 2*H*K + HV*V recovers H even when HV > H.
+        for H, HV in [(1, 1), (2, 8), (4, 8), (8, 8)]:
+            model = sglang_gdn_packed_decode(
+                _gdn_packed_decode_event(B=2, H=H, HV=HV, K=16, V=32, slots=4)
+            )
+            assert model.param_details["H"] == H
+            assert model.param_details["HV"] == HV
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            # a / b gates are not [B, HV]
+            lambda d: d.__setitem__(1, (32, 4)),
+            lambda d: d.__setitem__(2, (31, 8)),
+            # output is not [B, 1, HV, V]
+            lambda d: d.__setitem__(6, (32, 8, 128)),
+            lambda d: d.__setitem__(6, (32, 2, 8, 128)),
+            # slot indices are not [B]
+            lambda d: d.__setitem__(7, (16,)),
+            # qkv_dim minus HV*V is not a multiple of 2*K
+            lambda d: d.__setitem__(0, (32, 2 * 2 * 128 + 8 * 128 + 1)),
+            # no q/k part at all
+            lambda d: d.__setitem__(0, (32, 8 * 128)),
+            # HV is not a multiple of H (3 q/k heads, 8 value heads)
+            lambda d: d.__setitem__(0, (32, 2 * 3 * 128 + 8 * 128)),
+        ],
+        ids=[
+            "gate_a_hv",
+            "gate_b_batch",
+            "out_rank",
+            "out_seq_axis",
+            "idx_len",
+            "qk_remainder",
+            "no_qk",
+            "hv_not_multiple_of_h",
+        ],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_inconsistent_dims(self, mutate):
+        dims = list(_gdn_packed_decode_event()["args"]["Input Dims"])
+        mutate(dims)
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event(dims=dims))
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {},
+            {"Input Dims": [(32, 1536)], "Input type": ["c10::BFloat16"]},
+            {"Input Dims": None, "Input type": None},
+            {"Input Dims": [], "Input type": []},
+        ],
+        ids=["missing_keys", "too_few_inputs", "none", "empty"],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_malformed_event(self, args):
+        model = sglang_gdn_packed_decode({"args": args})
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_unknown_dtype_has_no_bytes(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, "not_a_dtype", bf16, "int"]
+            )
+        )
+        assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_backward_is_undefined(self):
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        with pytest.raises(NotImplementedError):
+            model.flops_bwd()
+        with pytest.raises(NotImplementedError):
+            model.bytes_bwd()
 
     def test_muse_extend(self):
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class

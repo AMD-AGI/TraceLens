@@ -1040,6 +1040,169 @@ class gdn_attention_core(InferenceAttention):
         return "matrix"
 
 
+class sglang_gdn_packed_decode:
+    """
+    Performance model for sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode.
+
+    Reference implementation:
+        sglang/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
+        (fused_recurrent_gated_delta_rule_packed_decode and its Triton
+        fused_recurrent_gated_delta_rule_packed_decode_kernel), called from
+        sglang/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+        (TritonGDNKernel.packed_decode)
+
+    One decode token per sequence of the gated delta rule (GDN). For each
+    sequence and value head the kernel gathers the V x K fp32 state from the
+    state pool, L2-normalises q and k, computes g = -exp(A_log) *
+    softplus(a + dt_bias) and beta = sigmoid(b), then decays the state, applies
+    the delta-rule update and reads the output:
+        S *= exp(g);  v' = beta * (v - S k);  S += v' k^T;  o = S (scale * q)
+    The updated state is written back to the same slot.
+
+    Signature:
+        def fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv: torch.Tensor,      # [0] input, bf16 [B, 2*H*K + HV*V] (q | k | v)
+            a: torch.Tensor,              # [1] input, bf16 [B, HV] decay gate input
+            b: torch.Tensor,              # [2] input, bf16 [B, HV] beta gate input
+            A_log: torch.Tensor,          # [3] input, fp32 [HV]
+            dt_bias: torch.Tensor,        # [4] input, bf16 [HV]
+            scale: float,                 # not recorded, K ** -0.5
+            initial_state: torch.Tensor,  # [5] in place, fp32 [num_slots, HV, V, K] state pool
+            out: torch.Tensor,            # [6] output, bf16 [B, 1, HV, V]
+            ssm_state_indices: torch.Tensor,  # [7] input, int32 [B] state slot per sequence
+            use_qk_l2norm_in_kernel: bool = False,  # not recorded, True from packed_decode
+        ) -> tuple[torch.Tensor, torch.Tensor]
+
+    Options:
+        Shape variants: T = 1 decode only (the binding has no sequence axis);
+            requires NK = 1 (K a power of two that fits one block). The BV tile
+            choice does not change the work.
+        Allowed values: HV a multiple of H; qkv_dim = 2*H*K + HV*V.
+        Dtypes: mixed_qkv, a, b, dt_bias and out in bf16, fp16 or fp32; the
+            state pool in fp32, bf16 or fp16; arithmetic always in fp32.
+
+    Expected Input Dims from trace:
+        [(B, 2*H*K + HV*V), (B, HV), (B, HV), (HV,), (HV,),
+         (num_slots, HV, V, K), (B, 1, HV, V), (B,)]
+
+    Expected Input type from trace:
+        [c10::BFloat16, c10::BFloat16, c10::BFloat16, float, c10::BFloat16,
+         float, c10::BFloat16, int]
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+        Counts: decay (V*K), S k (2*V*K), rank-1 update (2*V*K), S q (2*V*K),
+        v correction and beta scaling (2*V), q/k L2 norm and q scaling (7*K
+        per q/k head). Leaves out: the scalar gate math and the kernel's
+        recomputation of the q/k norms in every value-head and V-tile program.
+
+    Roofline -- bytes moved:
+        bytes_read_qkv   = B * (2*H*K + HV*V) * bpe_qkv
+        bytes_read_gates = B * HV * (bpe_a + bpe_b) + HV * (bpe_A_log + bpe_dt_bias)
+        bytes_read_idx   = B * bpe_idx
+        bytes_read_state = B * HV * V * K * bpe_state
+        bytes_write_state= B * HV * V * K * bpe_state
+        bytes_write_out  = B * HV * V * bpe_out
+        Total            = sum of the above
+
+    Notes:
+        Only the B gathered state slots are counted, not the whole pool.
+        Every slot index is assumed valid; a negative index makes the kernel
+        write zeros for that sequence and skip its state, which this model
+        does not see. Compute precision is fp32 vector math (no MFMA).
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.python_path = python_path
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            dims = event["args"]["Input Dims"]
+            types = event["args"]["Input type"]
+            B, qkv_dim = dims[0]
+            _, HV, V, K = dims[5]
+            if (
+                tuple(dims[1]) != (B, HV)
+                or tuple(dims[2]) != (B, HV)
+                or tuple(dims[6]) != (B, 1, HV, V)
+                or tuple(dims[7]) != (B,)
+            ):
+                return {"_no_perf": True}
+            qk_dim = qkv_dim - HV * V
+            if qk_dim <= 0 or qk_dim % (2 * K):
+                return {"_no_perf": True}
+            H = qk_dim // (2 * K)
+            if HV % H:
+                return {"_no_perf": True}
+            return {
+                "B": B,
+                "H": H,
+                "HV": HV,
+                "K": K,
+                "V": V,
+                "dtype_qkv": types[0],
+                "dtype_a": types[1],
+                "dtype_b": types[2],
+                "dtype_A_log": types[3],
+                "dtype_dt_bias": types[4],
+                "dtype_state": types[5],
+                "dtype_out": types[6],
+                "dtype_idx": types[7],
+            }
+        except (ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        B, H, HV, K, V = p["B"], p["H"], p["HV"], p["K"], p["V"]
+        return B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe = {
+            k: name2bpe(p[f"dtype_{k}"])
+            for k in ("qkv", "a", "b", "A_log", "dt_bias", "state", "out", "idx")
+        }
+        if None in bpe.values():
+            return None
+        B, H, HV, K, V = p["B"], p["H"], p["HV"], p["K"], p["V"]
+        read_qkv = B * (2 * H * K + HV * V) * bpe["qkv"]
+        read_gates = B * HV * (bpe["a"] + bpe["b"]) + HV * (
+            bpe["A_log"] + bpe["dt_bias"]
+        )
+        read_idx = B * bpe["idx"]
+        state = B * HV * V * K * bpe["state"]
+        write_out = B * HV * V * bpe["out"]
+        return read_qkv + read_gates + read_idx + 2 * state + write_out
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for GDN decode is not defined.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward pass for GDN decode is not defined.")
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "fp32"
+
+    def get_maf_type(self):
+        return "vector"
+
+
 class mla_decode_v4_asm(InferenceAttention):
     """HBM bytes of the gathered KV pages, not the page pool; a multi-split launch leaves the BF16 output to stage 2.
 
