@@ -17,9 +17,6 @@ model suitable for performance analysis.
 
 from collections import Counter, OrderedDict, deque, defaultdict
 from typing import Dict, List, Optional, Tuple
-import ctypes
-import ctypes.util
-import functools
 import json
 import os
 import re
@@ -29,6 +26,7 @@ import TraceLens
 UID = TraceLens.util.TraceEventUtils.TraceKeys.UID
 from .trace_to_tree import TraceToTree
 from ..util import GPU_KERNEL_CATEGORIES, extract_rank
+from ..TraceUtils.kernel_source.demangle import canonical_kernel_name
 from ..TraceUtils.utils.annotation_utils import (
     SGLANG_RUNNER_BS_PATTERN,
     SPEC_ROLE_DRAFTER,
@@ -78,36 +76,11 @@ def get_subtree_events(tree, event, cat_filter=None, name_filter=None):
 
 
 def _capture_kernel_name(event):
-    return event.get("args", {}).get("kernel", event["name"])
-
-
-@functools.lru_cache(maxsize=None)
-def _demangle(name):
-    """Demangle an Itanium C++ name, keeping a clone suffix such as ``.kd``.
-
-    The profiler leaves some code-object kernels mangled (``_ZN5aiter...E.kd``)
-    while capture names arrive demangled, so both sides compare demangled.
-    """
-    if not name.startswith("_Z"):
-        return name
-    symbol, dot, suffix = name.partition(".")
-    try:
-        lib = ctypes.CDLL(ctypes.util.find_library("stdc++") or "libstdc++.so.6")
-        fn = lib.__cxa_demangle
-        fn.restype = ctypes.c_void_p
-        status = ctypes.c_int()
-        ptr = fn(symbol.encode(), None, None, ctypes.byref(status))
-        if status.value != 0 or not ptr:
-            return name
-        out = ctypes.string_at(ptr).decode()
-        ctypes.CDLL(None).free(ctypes.c_void_p(ptr))
-    except (OSError, AttributeError):
-        return name
-    return out + dot + suffix
+    return canonical_kernel_name(event.get("args", {}).get("kernel", event["name"]))
 
 
 def _graph_kernel_name(event):
-    return _demangle(event["name"])
+    return canonical_kernel_name(event["name"])
 
 
 def _capture_group_key(event):
@@ -206,7 +179,7 @@ def _names_match(c_event, g_name):
     for capture_key, graph_keys in KERNELLESS_DISPATCH_GRAPH_NAMES.items():
         if capture_key in c_event["name"] and any(key in g_name for key in graph_keys):
             return True
-    return _capture_kernel_name(c_event) == _demangle(g_name)
+    return _capture_kernel_name(c_event) == canonical_kernel_name(g_name)
 
 
 def _is_kernelless_dispatch(event):
