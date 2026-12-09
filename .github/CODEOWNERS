@@ -16,7 +16,7 @@
 /TraceLens/Agent/Analysis/skills/analysis-orchestrator/evals/ @Ahmedhasssan-aig @tsrikris
 /TraceLens/Agent/Analysis/skills/analysis-orchestrator/evals/partial_tests/ @amoskvic @tsrikris
 /TraceLens/Agent/Analysis/semantic_analyses/ @amoskvic @tsrikris
-/TraceLens/Agent/PerfModel/    @devalshahamd
+/TraceLens/Agent/PerfModel/    @devalshahamd @tsrikris
 /TraceLens/Agent/ModelBringup/ @devalshahamd @tsrikris
 
 # TraceDiff module and docs require Spandan review
@@ -24,8 +24,8 @@
 /docs/how-to/compare-traces.md   @spandoesai
 
 # Extensions and experimental trace merge require Deval review
-/TraceLens/PerfModel/extensions/                         @devalshahamd
-/TraceLens/Trace2Tree/extensions/                        @devalshahamd
+/TraceLens/PerfModel/extensions/                         @devalshahamd @ajassani @gabeweisz @tsrikris
+/TraceLens/Trace2Tree/extensions/                        @devalshahamd @ajassani @gabeweisz @tsrikris
 /TraceLens/Trace2Tree/trace_capture_merge_experimental.py @devalshahamd
 
 # Inference reporting, docs, tests, and workflows require Deval review
