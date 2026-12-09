@@ -54,6 +54,7 @@ def _row(name, kernel_details=None):
         ("CrossEntropyFunction", "CrossEntropy_fwd"),
         ("CrossEntropyFunctionBackward", "CrossEntropy_bwd"),
         ("aiter::topk_softmax", "MoE_aux"),
+        ("aiter::_topk_softmax", "MoE_aux"),
         ("_C_cache_ops::reshape_and_cache_flash", "InferenceAttention"),
         ("aiter::silu_and_mul", "elementwise"),
         ("aten::sum", "reduce"),
