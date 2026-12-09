@@ -352,26 +352,7 @@ def _call_flash_attn_varlen_forward(t):
     )
 
 
-def _call_sglang_hc_combine(t):
-    from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-
-    # (block_output[M,C], residual[M,n*C], normed_residual[M,n*C],
-    #  inject_weight[n,n*C]). hc_count and hidden_size are scalar args the
-    # trace does not record; derive them from the tensor shapes.
-    block_output, residual, normed_residual, inject_weight = t[0], t[1], t[2], t[3]
-    hidden_size = block_output.shape[-1]
-    hc_count = inject_weight.shape[0]
-    return hc_combine(
-        block_output, residual, normed_residual, inject_weight, hc_count, hidden_size
-    )
-
-
 OP_CALL_SPEC = {
-    "sglang_hc_combine": {
-        "call": _call_sglang_hc_combine,
-        "output_indices": [],
-        "skip_indices": [],
-    },
     "gemm_a8w8_blockscale": {
         "call": _call_gemm_a8w8_blockscale,
         "output_indices": [4],
