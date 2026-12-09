@@ -102,12 +102,6 @@ _CSV_ONLY_OPS = (
         "aiter::biased_grouped_topk_hip",
     ),
     (
-        "aiter_topk_softmax",
-        "moe",
-        "AITER fused top-k softmax MoE routing (HIP)",
-        "aiter::_topk_softmax",
-    ),
-    (
         "moe_sorting_fwd",
         "moe",
         "AITER MoE token sorting / expert bucketing",
