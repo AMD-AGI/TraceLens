@@ -64,6 +64,7 @@ SGLANG_VERIFY_PATTERN = re.compile(r"step\[(?:TARGET_)?VERIFY\b[^\]]*\]", re.IGN
 SPEC_ROLE_TARGET = "target"
 SPEC_ROLE_DRAFTER = "drafter"
 SPEC_ROLE_DRAFTER_EXTEND = "drafter_extend"
+SPEC_ROLE_ENCODER = "encoder"
 # SGLang spec-decode drafter annotations.
 # draft          <- drafter decode (graph replay)
 # draft_extend   <- drafter extend (eager, prefill-shaped)
@@ -96,6 +97,7 @@ SPEC_DRAFT_PATTERNS = [
 CAPTURE_ROLE_PATTERNS = [
     (re.compile(r"DraftExtend"), SPEC_ROLE_DRAFTER_EXTEND),
     (re.compile(r"Draft|_speculator|draft_step_forward"), SPEC_ROLE_DRAFTER),
+    (re.compile(r"_encoder"), SPEC_ROLE_ENCODER),
 ]
 
 SGLANG_RUNNER_BS_PATTERN = re.compile(r"^\w*CudaGraphRunner_bs_(\d+)_")
@@ -129,7 +131,9 @@ ATOM_DETAILED_PATTERN = re.compile(r"^(prefill|decode)\[.*sqsq=\d+.*\]")
 # capture_128_decode
 # capture_1_prefill
 # capture_256_mixed_prefill
-CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(.*)")
+# capture_64_draft_FULL   <- speculator shard; role comes from the file name
+# capture_512_encoder_default   <- encoder shard; mode is the encoder graph path
+CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(?:draft_|encoder_)?(.*)")
 
 # execute_diffusion_1_1024x1024   (diffusion replay: batch_size, resolution)
 DIFFUSION_NATIVE_PATTERN = re.compile(r"execute_diffusion_(\d+)_(\d+x\d+)")

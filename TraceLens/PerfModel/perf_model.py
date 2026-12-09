@@ -11,6 +11,7 @@ from math import prod
 from .kernel_name_parser import gemm_name_parser
 from .op_flops import OP_FLOPS_PER_ELEM, op_flops_per_elem, pow_flops_per_elem
 from .utils import (
+    MXFP4_GROUP_SIZE,
     name2bpe,
     optional_float,
     optional_tensor_passed,
@@ -1608,16 +1609,91 @@ class SDPA:
         return "matrix"
 
     @staticmethod
-    def bytes_func(B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element):
+    def bytes_func(
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
+    ):
+        # One attention moves
+        #   (Q + Out) * bytes_per_element + (K + V) * kv_bpe
+        # where
+        #   Q   = B * N_Q * H_Q * d_h_qk
+        #   Out = B * N_Q * H_Q * d_h_v
+        #   K   = B * N_KV * H_KV * d_h_qk
+        #   V   = B * N_KV * H_KV * d_h_v
+        # Q and the output use the activation width. K and V are the cache, so
+        # they use kv_bytes_per_element when it is set: an fp8 cache is 1 byte
+        # while a bfloat16 Q stays 2. Unset, K and V use bytes_per_element too.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         elems_q_read = B * N_Q * H_Q * d_h_qk
         elems_k_read = B * N_KV * H_KV * d_h_qk
         elems_v_read = B * N_KV * H_KV * d_h_v
         elems_out_write = B * N_Q * H_Q * d_h_v
-        total_elems_moved = elems_q_read + elems_k_read + elems_v_read + elems_out_write
-        return total_elems_moved * bytes_per_element
+        return (elems_q_read + elems_out_write) * bytes_per_element + (
+            elems_k_read + elems_v_read
+        ) * kv_bpe
 
-    # TODO make bytes_per_element based on profile info
-    def bytes(self, bytes_per_element=2):
+    # Where Q, K and V sit in the traced "Input type" list. A subclass whose op
+    # takes other tensors first (dout, out, a KV cache) overrides this.
+    qkv_input_idx = (0, 1, 2)
+    _DEFAULT_BYTES_PER_ELEMENT = 2
+
+    def traced_bytes_per_element(self):
+        """Element widths the trace records: ``(q_bpe, kv_bpe)``.
+
+        ``q_bpe`` is the width of Q. The output and, in backward, dout and dQ
+        share it. ``kv_bpe`` is the width of K and V, and of dK and dV. K and V
+        share one width in the byte formulas, so the wider of the two is used
+        if the trace gives them different dtypes. Either is ``None`` when the
+        trace does not say. A missing KV width is the Q width.
+        """
+        args = (self.event or {}).get("args") or {}
+        types = args.get("Input type") or []
+
+        def width(idx):
+            return name2bpe(types[idx]) if idx < len(types) else None
+
+        q_idx, k_idx, v_idx = self.qkv_input_idx
+        q_bpe = width(q_idx)
+        kv_widths = [w for w in (width(k_idx), width(v_idx)) if w is not None]
+        kv_bpe = max(kv_widths) if kv_widths else None
+        if q_bpe is None:
+            # Ops that record one dtype for the whole call.
+            dtypes = self.param_details.get("dtype_A_B") or [None]
+            q_bpe = name2bpe(dtypes[0])
+        if kv_bpe is None:
+            kv_bpe = q_bpe
+        return q_bpe, kv_bpe
+
+    def _resolve_bytes_per_element(self, bytes_per_element, kv_bytes_per_element):
+        """Fill in ``(bytes_per_element, kv_bytes_per_element)`` from the trace.
+
+        A caller who passes ``bytes_per_element`` and no KV width gets one
+        width for every tensor, as before. A caller who passes neither gets
+        the widths the trace records, or 2 bytes where it records none.
+        """
+        if bytes_per_element is not None:
+            return bytes_per_element, kv_bytes_per_element
+        q_bpe, kv_bpe = self.traced_bytes_per_element()
+        if q_bpe is None:
+            q_bpe = kv_bpe if kv_bpe is not None else self._DEFAULT_BYTES_PER_ELEMENT
+        if kv_bytes_per_element is not None:
+            kv_bpe = kv_bytes_per_element
+        return q_bpe, kv_bpe
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func(
             self.B,
             self.N_Q,
@@ -1628,6 +1704,7 @@ class SDPA:
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
 
     @staticmethod
@@ -1669,9 +1746,31 @@ class SDPA:
 
     @staticmethod
     def bytes_bwd_func(
-        B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
     ):
-        # This will be done for recompute in flash attention
+        # One attention backward moves
+        #   (Q + dOut + dQ) * bytes_per_element + (K + V + dK + dV) * kv_bpe
+        # where
+        #   Q  = dQ = B * N_Q * H_Q * d_h_qk
+        #   dOut    = B * N_Q * H_Q * d_h_v
+        #   K  = dK = B * N_KV * H_KV * d_h_qk
+        #   V  = dV = B * N_KV * H_KV * d_h_v
+        # Q, dOut and dQ use the activation width. K, V and their gradients use
+        # kv_bytes_per_element when it is set. Unset, they use bytes_per_element.
+        # This is the recompute-in-flash-attention traffic: Q, K and V are read
+        # again and the probabilities are not stored.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         elems_q_read = B * N_Q * H_Q * d_h_qk
         elems_k_read = B * N_KV * H_KV * d_h_qk
         elems_v_read = B * N_KV * H_KV * d_h_v
@@ -1682,16 +1781,11 @@ class SDPA:
         elems_k_grad_write = B * N_KV * H_KV * d_h_qk
         elems_v_grad_write = B * N_KV * H_KV * d_h_v
 
-        total_elems_moved = (
-            elems_q_read
-            + elems_k_read
-            + elems_v_read
-            + elems_o_grad_read
-            + elems_q_grad_write
-            + elems_k_grad_write
-            + elems_v_grad_write
+        q_side_elems = elems_q_read + elems_o_grad_read + elems_q_grad_write
+        kv_side_elems = (
+            elems_k_read + elems_v_read + elems_k_grad_write + elems_v_grad_write
         )
-        return total_elems_moved * bytes_per_element
+        return q_side_elems * bytes_per_element + kv_side_elems * kv_bpe
 
     def flops_bwd(self):
         return self.flops_bwd_func(
@@ -1708,8 +1802,10 @@ class SDPA:
 
     # @staticmethod
     # def bytes_bwd_func(B, N_Q, H, d_k, N_K, dropout, causal, flash_impl, bytes_per_element):
-    def bytes_bwd(self, bytes_per_element=2):
-        # Same as forward for now
+    def bytes_bwd(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_bwd_func(
             self.B,
             self.N_Q,
@@ -1720,6 +1816,7 @@ class SDPA:
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
 
 
@@ -1821,6 +1918,7 @@ class flash_attention_backward(SDPA):
     """Backward pass for flash_attn::_flash_attn_backward. Argument order: dout, q, k, v, ..."""
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -1869,10 +1967,8 @@ class flash_attention_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=None):
-        if bytes_per_element is None:
-            bytes_per_element = name2bpe(self.param_details["dtype_A_B"][0])
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class flash_attention_varlen_forward(SDPA):
@@ -1980,6 +2076,7 @@ class flash_attention_varlen_forward(SDPA):
 
 class flash_attention_varlen_backward(SDPA):
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     def __init__(self, event, arch=None):
         super().__init__(event, arch)
@@ -2083,8 +2180,8 @@ class flash_attention_varlen_backward(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aten__scaled_dot_product_cudnn_attention(SDPA):
@@ -2331,8 +2428,8 @@ class aiter__flash_attn_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class flash_attn_v3_forward(SDPA):
@@ -2370,6 +2467,7 @@ class flash_attn_v3_forward(SDPA):
 
 
 class aiter__fmha_v3_forward(SDPA):
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2405,6 +2503,7 @@ class aiter__fmha_v3_forward(SDPA):
 
 class aiter__fmha_v3_backward(SDPA):
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2440,8 +2539,8 @@ class aiter__fmha_v3_backward(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 def _parse_aiter_mha_fwd_args(event):
@@ -2498,11 +2597,92 @@ class aiter__fmha_v3_fwd(SDPA):
         return _parse_aiter_mha_fwd_args(event)
 
 
+# aiter MHA v4 operand formats (aiter.ops.mha_v4.AttentionFormat IDs): the
+# precision each runs at and the bytes of one logical element.
+_AITER_MHA_V4_FORMATS = {
+    0: ("fp32", 4),
+    1: ("fp16", 2),
+    2: ("bf16", 2),
+    3: ("fp8", 1),
+    4: ("fp8", 1),
+    5: ("fp8", 1),
+    6: ("fp8", 1),
+    7: ("fp6", 0.75),
+    8: ("fp6", 0.75),
+    9: ("fp4", 0.5),
+    10: ("int8", 1),
+    11: ("int8", 1),
+    12: ("int4", 0.5),
+    13: ("int4", 0.5),
+}
+
+
+class aiter__fmha_v4_fwd(SDPA):
+    """
+    aiter::_fmha_v4_fwd(q, k, v, q_descale, k_descale, v_descale, out,
+    q_format, k_format, v_format, v_pack, q_scale_mode, k_scale_mode,
+    v_scale_mode, softmax_scale[, seqlens_k, lse, causal_block, kv_splits])
+
+    Tensors are (B, N, H, d_h). Packed formats (fp4, fp6, int4) shorten the
+    last dimension of q, k and v, so the head dim comes from ``out``; MHA v4
+    uses one head dim for Q/K and V. The format IDs, not the traced dtypes,
+    give the precision and the bytes per element. Releases whose op ends at
+    softmax_scale have no causal mask. Block scales, the merge of KV splits
+    and the padding behind seqlens_k are not modelled.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        args = event["args"]
+        input_dims, concrete_inputs = args["Input Dims"], args["Concrete Inputs"]
+        d_h = input_dims[6][3]
+        q_shape = list(input_dims[0][:3]) + [d_h]
+        kv_shape = list(input_dims[1][:3]) + [d_h]
+        sdpa_cfg = extract_sdpa_cfg(q_shape, kv_shape, kv_shape, (0, 2, 1, 3))
+        q_fmt, k_fmt, v_fmt = (
+            _AITER_MHA_V4_FORMATS[int(concrete_inputs[i])] for i in (7, 8, 9)
+        )
+        causal_block = (
+            int(concrete_inputs[17])
+            if len(concrete_inputs) > 17 and concrete_inputs[17]
+            else 0
+        )
+        return {
+            **sdpa_cfg,
+            "dropout": 0.0,
+            "causal": causal_block > 0,
+            "flash_impl": True,
+            "formats": (q_fmt[0], k_fmt[0], v_fmt[0]),
+            "bytes_per_element": (
+                q_fmt[1],
+                k_fmt[1],
+                v_fmt[1],
+                name2bpe(args["Input type"][6]),
+            ),
+        }
+
+    def get_compute_precision(self):
+        # QK^T runs at K's precision and PV at V's: the narrower one's peak
+        # keeps the roofline time a lower bound.
+        _, k_bpe, v_bpe, _ = self.param_details["bytes_per_element"]
+        _, k_fmt, v_fmt = self.param_details["formats"]
+        return k_fmt if k_bpe <= v_bpe else v_fmt
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        if bytes_per_element is not None:
+            return super().bytes(bytes_per_element, kv_bytes_per_element)
+        q_bpe, k_bpe, v_bpe, out_bpe = self.param_details["bytes_per_element"]
+        q_elems = self.B * self.N_Q * self.H_Q * self.d_h_qk
+        kv_elems = self.B * self.N_KV * self.H_KV * self.d_h_qk
+        return q_elems * (q_bpe + out_bpe) + kv_elems * (k_bpe + v_bpe)
+
+
 class aiter__mha_bwd(SDPA):
     # aiter::mha_bwd(dout, q, k, v, out, softmax_lse, dropout_p, softmax_scale, is_causal, ...)
     # q[1], k[2], v[3] — raw shape (B, N, H, d_h) in bnhd order; bhnd_idx=(0,2,1,3) extracts B,H,N,d_h.
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2537,8 +2717,8 @@ class aiter__mha_bwd(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aiter__fmha_v3_bwd(SDPA):
@@ -2552,6 +2732,7 @@ class aiter__fmha_v3_bwd(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
@@ -2560,8 +2741,8 @@ class aiter__fmha_v3_bwd(SDPA):
     def flops(self):
         return self.flops_bwd()
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 def _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0):
@@ -2805,6 +2986,8 @@ class aiter__fmha_v3_varlen_forward(SDPA):
     arg indices shift by +1.
     """
 
+    qkv_input_idx = (1, 2, 3)
+
     def __init__(self, event, arch=None):
         super().__init__(event, arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
@@ -2852,6 +3035,7 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     def __init__(self, event, arch=None):
         super().__init__(event, arch)
@@ -2894,8 +3078,8 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aiter__fmha_v3_varlen_backward(SDPA):
@@ -2906,6 +3090,7 @@ class aiter__fmha_v3_varlen_backward(SDPA):
     """
 
     category = "SDPA_bwd"
+    qkv_input_idx = (2, 3, 4)
 
     def __init__(self, event, arch=None):
         super().__init__(event, arch)
@@ -2945,8 +3130,8 @@ class aiter__fmha_v3_varlen_backward(SDPA):
             )
         return accum_flops
 
-    def bytes(self, bytes_per_element=2):
-        return self.bytes_bwd(bytes_per_element)
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
 class aten___flash_attention_forward(SDPA):
@@ -3071,14 +3256,31 @@ class vllm_unified_attention_with_output(SDPA):
         return ctx_flops_qk + ctx_flops_pv + gen_flops_qk + gen_flops_pv
 
     def bytes_func_vllm(
-        self, B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v, causal, bytes_per_element
+        self,
+        B,
+        N_Q,
+        H_Q,
+        N_KV,
+        H_KV,
+        d_h_qk,
+        d_h_v,
+        causal,
+        bytes_per_element,
+        kv_bytes_per_element=None,
     ):
+        # Prefill moves (Q + Out) * bytes_per_element + (K + V) * kv_bpe, with
+        # Q, Out, K and V counted over the context tokens. See SDPA.bytes_func.
+        kv_bpe = (
+            bytes_per_element if kv_bytes_per_element is None else kv_bytes_per_element
+        )
         ## Prefill
         elems_q_read = B * self.param_details["sum_ctx_tokens"] * H_Q * d_h_qk
         elems_k_read = B * self.param_details["sum_ctx_tokens"] * H_KV * d_h_qk
         elems_v_read = B * self.param_details["sum_ctx_tokens"] * H_KV * d_h_v
         elems_out_write = B * self.param_details["sum_ctx_tokens"] * H_Q * d_h_v
-        total_elems_moved = elems_q_read + elems_k_read + elems_v_read + elems_out_write
+        total_bytes_moved = (elems_q_read + elems_out_write) * bytes_per_element + (
+            elems_k_read + elems_v_read
+        ) * kv_bpe
         # Decode - this will not be used as needs additional information from vLLM engine
 
         # elems_q_read = B * 1 * self.param_details["sum_gen_tokens"] * H_Q * d_h_qk
@@ -3086,11 +3288,12 @@ class vllm_unified_attention_with_output(SDPA):
         # elems_v_read = B * 1024 * self.param_details["sum_gen_tokens"] * H_KV * d_h_v
         # elems_out_write = B * 1 * self.param_details["sum_gen_tokens"]*  H_Q * d_h_v
         # total_elems_moved += elems_q_read + elems_k_read + elems_v_read + elems_out_write
-        return total_elems_moved * bytes_per_element
+        return total_bytes_moved
 
-    # TODO make bytes_per_element based on profile info
-    def bytes(self, bytes_per_element=2):
-
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        bytes_per_element, kv_bytes_per_element = self._resolve_bytes_per_element(
+            bytes_per_element, kv_bytes_per_element
+        )
         return self.bytes_func_vllm(
             self.B,
             self.N_Q,
@@ -3101,6 +3304,7 @@ class vllm_unified_attention_with_output(SDPA):
             self.d_h_v,
             self.param_details["causal"],
             bytes_per_element,
+            kv_bytes_per_element,
         )
 
 
@@ -4454,6 +4658,243 @@ class primus_turbo_grouped_gemm_variable_k(GroupedGemm):
         raise NotImplementedError(
             "Backward pass for primus_turbo::grouped_gemm_variable_k is not defined."
         )
+
+
+def _mxfp4_act_buffer_bytes(M, I):
+    """Bytes written for the row-wise and col-wise MXFP4 copies (+ E8M0 scales)
+    of an [M, I] activation, as emitted by the fused GLU / dGLU quantisation
+    epilogues (primus_turbo ``_alloc_act_buffers``):
+
+        2 copies x ( M*I/2   fp4 data,  two values per byte
+                   + M*I/32  e8m0 scales, one per 32-element block )
+
+    Kernel tile-alignment padding of the buffers is not modelled.
+    """
+    return 2 * (M * I // 2 + M * I // MXFP4_GROUP_SIZE)
+
+
+class primus_turbo_grouped_gemm_fp4(primus_turbo_grouped_gemm):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Fixed-K grouped MXFP4 GEMM, NT: C[g] = A[g] @ B[g]^T. Used for the MoE-MLP
+    fc2 forward (down) and the fc1 dgrad.
+
+    Signature: grouped_gemm_fp4_impl(a, b, a_scales, b_scales, group_lens,
+                                     group_offs, trans_a, trans_b, out_dtype, ...)
+        a         -- [M, K/2]     Float4_e2m1fn_x2 (two FP4 values per byte)
+        b         -- [G, N, K/2]  Float4_e2m1fn_x2
+        a_scales  -- [M, K/32]    Float8_e8m0fnu
+        b_scales  -- [G, N, K/32] Float8_e8m0fnu
+        group_lens [G], group_offs [G+1] -- long
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), (131072, 92), (32, 2880, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N, with K = 2 * dims[0][1] (unpacked). K is the padded K the
+        kernel runs on (hidden 2880 is stored padded to 2944).
+
+    Roofline -- bytes moved:
+        GroupedGemm.bytes_func with bpe_in = 0.5 (FP4, per unpacked element):
+            (M*K + G*N*K) * 0.5          read A, B
+          + M * N * 2                    write out[M, N] BF16
+        + (M + G*N) * K/32               read A, B E8M0 scales
+
+    Notes:
+        Parsing reuses primus_turbo_grouped_gemm._extract_impl_dims, which matches
+        [[M, K/2], [G, N, K/2]] since both operands store K packed. out_dtype is a
+        scalar arg (not in Input Dims); the kernel only supports BF16/FP16, so BF16
+        is assumed. The group tables (a few hundred bytes) are ignored, as in the
+        BF16 parent.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm.get_param_details(event)
+        pd["K"] *= 2  # Float4_e2m1fn_x2 packs two FP4 values per byte
+        # bytes per unpacked element = bytes per packed element / 2
+        pd["bpe_in"] = name2bpe(event["args"]["Input type"][0]) / 2
+        pd["bpe_out"] = name2bpe("c10::BFloat16")
+        return pd
+
+    def _scale_bytes(self):
+        return (self.M + self.G * self.N) * (self.K // MXFP4_GROUP_SIZE)
+
+    def bytes(self):
+        # GroupedGemm.bytes(): (M*K + G*N*K) * bpe_in + M*N * bpe_out
+        return super().bytes() + self._scale_bytes()
+
+
+class primus_turbo_grouped_gemm_fp4_glu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_glu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc1 forward: grouped MXFP4 GEMM X @ W1^T (W1 = gate||up, N = 2*I)
+    with the GLU activation and its MXFP4 quantisation fused into the epilogue.
+    The GEMM output is written as the BF16 ``intermediate`` [M, N] (kept for the
+    backward), so the parent output term M*N*2 covers it.
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, N, K/2), (M, K/32), (G, N, K/32), (G,), (G+1,), ..., (M,) probs, ...]
+        e.g. [(131072, 1472), (32, 5760, 1472), (131072, 92), (32, 5760, 92), (32,), (33,)]
+
+    Roofline -- FLOPs:
+        2 * M * K * N  (GLU elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes (operands, scales, intermediate write)
+        + M * 4                            read probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, N/2)        write activation, row + col MXFP4
+    """
+
+    def bytes(self):
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, self.N // 2)  # write activation
+        )
+
+
+class primus_turbo_grouped_gemm_fp4_dglu(primus_turbo_grouped_gemm_fp4):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_dglu_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP fc2 dgrad: grouped MXFP4 GEMM dY @ W2 giving the gradient wrt the
+    activation [M, I] (here N = I), fused with the GLU backward (against the saved
+    intermediate [M, 2I]) and the MXFP4 quantisation of grad_l1 [M, 2I]. The GEMM
+    output never leaves registers, so bpe_out = 0 and the real outputs are
+    added in bytes().
+
+    Expected Input Dims from trace:
+        [(M, K/2), (G, I, K/2), (M, K/32), (G, I, K/32), (G,), (G+1,), ...,
+         (M,) probs, (M, 2I) intermediate, ...]
+        e.g. [(131072, 1472), (32, 2880, 1472), ..., (131072,), (131072, 5760)]
+
+    Roofline -- FLOPs:
+        2 * M * K * I  (GLU backward elementwise is not MFMA work)
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_fp4 bytes with bpe_out = 0 (operands, scales)
+        + M * 4                            read probs[M] fp32
+        + M * 2I * 2                       read intermediate[M, 2I] BF16
+        + M * 4                            write grad_probs[M] fp32
+        + _mxfp4_act_buffer_bytes(M, 2I)         write grad_l1, row + col MXFP4
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        pd = primus_turbo_grouped_gemm_fp4.get_param_details(event)
+        pd["bpe_out"] = 0  # d_act is consumed in registers by the fused epilogue
+        return pd
+
+    def bytes(self):
+        # here N = I (the activation width); grad_l1 / intermediate are [M, 2N]
+        return (
+            super().bytes()
+            + self.M * 4  # read probs[M] fp32
+            + self.M * 2 * self.N * 2  # read intermediate[M, 2N] BF16
+            + self.M * 4  # write grad_probs[M] fp32
+            + _mxfp4_act_buffer_bytes(self.M, 2 * self.N)  # write grad_l1
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_fp4(primus_turbo_grouped_gemm_variable_k):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    MoE-MLP weight gradient: C[g][out, in] = lhs[:, g] @ rhs[:, g]^T, contracting
+    over the tokens routed to expert g (the variable K). Returns grad_W[G, out, in].
+
+    Signature: grouped_gemm_fp4_variable_k_impl(a, b, a_scales, b_scales,
+               group_lens, group_offs, trans_a, trans_b, trans_c, out_dtype, ...)
+        a  -- [out, T/2]  Float4_e2m1fn_x2 (feature-major, tokens packed)
+        b  -- [in,  T/2]  Float4_e2m1fn_x2
+        a_scales [out, T/32], b_scales [in, T/32] -- Float8_e8m0fnu
+
+    Expected Input Dims from trace:
+        [(out, T/2), (in, T/2), (out, T/32), (in, T/32), (G,), (G+1,), ...]
+        e.g. [(2880, 69632), (2880, 69632), (2880, 4352), (2880, 4352), (32,), (33,), ...]
+
+    Roofline -- FLOPs:
+        2 * M * K * N with M = out = dims[0][0], N = in = dims[1][0],
+        K = T = 2 * dims[0][1] (tokens, including the per-expert 256-row padding
+        of the col-wise layout).
+
+    Roofline -- bytes moved:
+            (M + N) * K * 0.5            read lhs, rhs (FP4)
+          + (M + N) * K/32               read lhs, rhs E8M0 scales
+          + G * M * N * 2                write grad_W[G, M, N] BF16
+
+    Notes:
+        GroupedGemm.bytes_func does not fit: it assumes one shared activation, G
+        per-expert weights and an [M, N] output, whereas the wgrad reads two
+        token-major operands and writes G per-expert outputs.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        return {
+            "M": dims[0][0],  # out-features
+            "N": dims[1][0],  # in-features
+            "K": dims[0][1] * 2,  # tokens (contract), FP4-packed
+            "G": dims[4][0],  # group_lens
+            "bpe_in": name2bpe(types[0]) / 2,  # per unpacked FP4 element
+            "bpe_out": name2bpe("c10::BFloat16"),
+        }
+
+    def flops(self):
+        return 2 * self.M * self.K * self.N
+
+    def bytes(self):
+        M, N, K, G = self.M, self.N, self.K, self.G
+        return (
+            (M + N) * K * self.bpe_in
+            + (M + N) * (K // MXFP4_GROUP_SIZE)
+            + G * M * N * self.bpe_out
+        )
+
+
+class primus_turbo_grouped_gemm_variable_k_accum_fp4(
+    primus_turbo_grouped_gemm_variable_k_fp4
+):
+    """
+    Performance model for primus_turbo::grouped_gemm_fp4_variable_k_accum_impl.
+
+    Reference implementation:
+        primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+
+    Same wgrad as grouped_gemm_fp4_variable_k_impl, but accumulates into an
+    existing grad_W buffer (``out += ...``, beta = 1, mutates_args={"out"}), so
+    grad_W is read as well as written.
+
+    Expected Input Dims from trace:
+        as grouped_gemm_fp4_variable_k_impl, plus (G, out, in) BF16 ``out``
+        e.g. [..., (32, 2880, 2880), ...]
+
+    Roofline -- bytes moved:
+        primus_turbo_grouped_gemm_variable_k_fp4 bytes
+        + G * M * N * 2                  read grad_W[G, M, N] BF16 (accumulate)
+    """
+
+    def bytes(self):
+        # accumulate: grad_W is read as well as written
+        return super().bytes() + self.G * self.M * self.N * self.bpe_out
 
 
 # Jax Perf Models

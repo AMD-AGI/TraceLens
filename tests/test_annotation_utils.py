@@ -843,6 +843,9 @@ def test_iter_details_fallback_for_unmatched():
         ("capture_128_decode", 128, "decode"),
         ("capture_1_prefill", 1, "prefill"),
         ("capture_256_mixed_prefill", 256, "mixed_prefill"),
+        ("capture_64_draft_FULL", 64, "FULL"),
+        ("capture_152_draft_PIECEWISE", 152, "PIECEWISE"),
+        ("capture_512_encoder_default", 512, "default"),
     ],
 )
 def test_capture_annotations(name, batch_size, mode):
