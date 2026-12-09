@@ -315,7 +315,7 @@ def _with_derived_config_values(
         values = getattr(source, "__dict__", None)
         if not isinstance(values, dict):
             return target
-        depth = _as_int(values.get("num_hidden_layers"))
+        depth = _as_int(TraceConstants(values).read(TraceConstants.NUM_HIDDEN_LAYERS))
         merged = dict(target)
         for key, value in values.items():
             if str(key).startswith("_") or merged.get(key) is not None:
@@ -513,9 +513,9 @@ def _infer_attention(
         else:
             spec.attention_type = "MHA"
 
-    if _as_bool(_get(config, "use_sliding_window")):
+    if _as_bool(constants.read(TraceConstants.USE_SLIDING_WINDOW)):
         window = _as_int(constants.read(TraceConstants.SLIDING_WINDOW))
-        max_window_layers = _as_int(_get(config, "max_window_layers"))
+        max_window_layers = _as_int(constants.read(TraceConstants.MAX_WINDOW_LAYERS))
         if max_window_layers and spec.num_hidden_layers:
             global_layers = spec.num_hidden_layers - max_window_layers
             spec.layer_mix = (
@@ -536,23 +536,33 @@ def _infer_attention(
         spec.norm_notes.append("QK-Norm inside attention")
 
 
-def _infer_positional(config: dict[str, Any], spec: ArchitectureSpec) -> None:
+def _infer_positional(
+    config: dict[str, Any], constants: TraceConstants, spec: ArchitectureSpec
+) -> None:
     model_type = (spec.model_type or "").lower()
     # Three DIFFERENT keys, not three spellings of one: a parameters dict, a
     # scaling dict and a bare theta. Any of them present means the model has
     # rope, which is what is being asked here.
-    rope = _get(config, "rope_parameters", "rope_scaling", "rope_theta")
+    rope = _get(
+        config,
+        TraceConstants.ROPE_PARAMETERS,
+        TraceConstants.ROPE_SCALING,
+        TraceConstants.ROPE_THETA,
+    )
 
-    if _get(config, "position_embedding_type") == "nope" or "nope" in model_type:
+    if (
+        constants.read(TraceConstants.POSITION_EMBEDDING_TYPE) == "nope"
+        or "nope" in model_type
+    ):
         spec.positional_encoding = "NoPE"
         return
 
-    alibi = _as_bool(_get(config, "alibi"))
+    alibi = _as_bool(constants.read(TraceConstants.ALIBI))
     if alibi:
         spec.positional_encoding = "ALiBi"
         return
 
-    if _get(config, "position_embedding_type") == "absolute":
+    if constants.read(TraceConstants.POSITION_EMBEDDING_TYPE) == "absolute":
         spec.positional_encoding = "Learned absolute"
         return
 
@@ -562,7 +572,7 @@ def _infer_positional(config: dict[str, Any], spec: ArchitectureSpec) -> None:
 
     if rope or spec.max_position_embeddings:
         spec.positional_encoding = "RoPE"
-        theta = _get(config, "rope_theta")
+        theta = constants.read(TraceConstants.ROPE_THETA)
         if theta:
             spec.attention_notes.append(f"RoPE theta={theta}")
 
@@ -574,13 +584,13 @@ def _infer_ffn_and_moe(
         # GPT-2 states `activation_function`, and `GPT2Config` declares no
         # rename for it -- it is that model's own key, not an alias. Both
         # spellings are read because both are in use.
-        _get(config, "hidden_act", "activation_function")
+        constants.read(TraceConstants.HIDDEN_ACT)
         or "silu"
     ).lower()
     if hidden_act in {"silu", "swish"}:
         spec.ffn_type = "SwiGLU"
     elif hidden_act == "gelu":
-        spec.ffn_type = "GeGLU" if _get(config, "gated_ffn") else "GELU"
+        spec.ffn_type = "GeGLU" if constants.read(TraceConstants.GATED_FFN) else "GELU"
     else:
         spec.ffn_type = hidden_act.upper()
 
@@ -609,10 +619,10 @@ def _infer_ffn_and_moe(
     else:
         spec.decoder_type = "Dense"
 
-    first_k_dense = _as_int(_get(config, "first_k_dense_replace"))
-    moe_layer_start = _as_int(_get(config, "moe_layer_start_index"))
-    moe_layer_interval = _as_int(_get(config, "moe_layer_interval"))
-    mlp_only_layers = _get(config, "mlp_only_layers")
+    first_k_dense = _as_int(constants.read(TraceConstants.FIRST_K_DENSE_REPLACE))
+    moe_layer_start = _as_int(constants.read(TraceConstants.MOE_LAYER_START_INDEX))
+    moe_layer_interval = _as_int(constants.read(TraceConstants.MOE_LAYER_INTERVAL))
+    mlp_only_layers = constants.read(TraceConstants.MLP_ONLY_LAYERS)
 
     if first_k_dense:
         spec.moe_notes.append(f"First {first_k_dense} layers are dense FFN")
@@ -634,17 +644,18 @@ def _infer_ffn_and_moe(
 
 def _config_has_ffn_layer_variation(config: dict[str, Any]) -> bool:
     """True when config selects different FFN/MoE modules by layer index."""
-    mlp_layer_types = _get(config, "mlp_layer_types")
+    constants = TraceConstants(config)
+    mlp_layer_types = constants.read(TraceConstants.MLP_LAYER_TYPES)
     if (
         isinstance(mlp_layer_types, list)
         and len({str(item) for item in mlp_layer_types}) > 1
     ):
         return True
-    first_k_dense = _as_int(_get(config, "first_k_dense_replace")) or 0
-    num_experts = _as_int(TraceConstants(config).read(TraceConstants.NUM_EXPERTS))
+    first_k_dense = _as_int(constants.read(TraceConstants.FIRST_K_DENSE_REPLACE)) or 0
+    num_experts = _as_int(constants.read(TraceConstants.NUM_EXPERTS))
     if first_k_dense and num_experts and num_experts > 1:
         return True
-    moe_pattern = _get(config, "moe_layer_freq")
+    moe_pattern = constants.read(TraceConstants.MOE_LAYER_FREQ)
     if (
         isinstance(moe_pattern, list)
         and len({bool(_as_int(item)) for item in moe_pattern}) > 1
@@ -742,7 +753,7 @@ def _resolve_ffn_from_config_lists(
     dense_option: str | None,
 ) -> tuple[str | None, str | None]:
     """Map config.mlp_layer_types entries to the FFN class a decoder layer builds."""
-    mlp_layer_types = _get(config, "mlp_layer_types")
+    mlp_layer_types = TraceConstants(config).read(TraceConstants.MLP_LAYER_TYPES)
     if isinstance(mlp_layer_types, list) and layer_idx < len(mlp_layer_types):
         layer_kind = str(mlp_layer_types[layer_idx] or "").strip().lower()
         if layer_kind in {"sparse", "moe"}:
@@ -1964,25 +1975,28 @@ def _walk_block_nodes(node: BlockNode):
 
 
 def _config_moe_layer(layer_idx: int, config: dict[str, Any]) -> bool:
-    num_experts = _as_int(TraceConstants(config).read(TraceConstants.NUM_EXPERTS))
+    constants = TraceConstants(config)
+    num_experts = _as_int(constants.read(TraceConstants.NUM_EXPERTS))
     if not num_experts or num_experts <= 1:
         return False
-    moe_pattern = _get(config, "moe_layer_freq")
+    moe_pattern = constants.read(TraceConstants.MOE_LAYER_FREQ)
     if isinstance(moe_pattern, list):
         if 0 <= layer_idx < len(moe_pattern):
             return bool(_as_int(moe_pattern[layer_idx]) or 0)
         return False
-    first_k_dense = _as_int(_get(config, "first_k_dense_replace")) or 0
-    moe_freq = _as_int(_get(config, "moe_layer_freq")) or 1
+    first_k_dense = _as_int(constants.read(TraceConstants.FIRST_K_DENSE_REPLACE)) or 0
+    moe_freq = _as_int(constants.read(TraceConstants.MOE_LAYER_FREQ)) or 1
     return layer_idx >= first_k_dense and layer_idx % moe_freq == 0
 
 
-def _infer_norm(config: dict[str, Any], spec: ArchitectureSpec) -> None:
+def _infer_norm(
+    config: dict[str, Any], constants: TraceConstants, spec: ArchitectureSpec
+) -> None:
     model_type = (spec.model_type or "").lower()
 
-    if _get(config, "rms_norm_eps") is not None:
+    if constants.read(TraceConstants.RMS_NORM_EPS) is not None:
         spec.norm_type = "RMSNorm"
-    elif _get(config, "layer_norm_eps") is not None or model_type in {
+    elif constants.read(TraceConstants.LAYER_NORM_EPS) is not None or model_type in {
         "gpt2",
         "gpt_neox",
         "opt",
@@ -2000,7 +2014,7 @@ def _infer_norm(config: dict[str, Any], spec: ArchitectureSpec) -> None:
         spec.norm_placement = "Post-Norm (inside residual)"
         spec.norm_notes.append("Sandwich / post-norm variant")
 
-    if _get(config, "post_norm") is True:
+    if constants.read(TraceConstants.POST_NORM) is True:
         spec.norm_placement = "Post-Norm"
 
 
@@ -2455,7 +2469,7 @@ def vision_scoped_config(spec: ArchitectureSpec) -> dict[str, Any]:
 # has an image-placeholder mask (``input_ids == <id>``) pairing with the pixel
 # inputs — the control tensor of the ``masked_scatter`` that injects vision
 # embeddings.
-_IMAGE_TOKEN_CONFIG_KEYS = ("image_token_id", "image_token_index", "image_token")
+_IMAGE_TOKEN_CONFIG_KEYS = TraceConstants.keys(TraceConstants.IMAGE_TOKEN_ID)
 
 
 def image_placeholder_token_id(config: dict[str, Any] | None) -> int | None:
@@ -2691,9 +2705,9 @@ def parse_architecture(
                 declared,
             )
         ),
-        vocab_size=_as_int(_declared_get(config, "vocab_size", declared)),
+        vocab_size=_as_int(_declared_get(config, TraceConstants.VOCAB_SIZE, declared)),
         max_position_embeddings=_as_int(
-            _declared_get(config, "max_position_embeddings", declared)
+            _declared_get(config, TraceConstants.MAX_POSITION_EMBEDDINGS, declared)
         ),
         num_attention_heads=_as_int(
             _declared_get(
@@ -2710,7 +2724,9 @@ def parse_architecture(
             )
         ),
         head_dim=_as_int(_declared_get(config, TraceConstants.HEAD_DIM, declared)),
-        tie_word_embeddings=_as_bool(_get(config, "tie_word_embeddings")),
+        tie_word_embeddings=_as_bool(
+            constants.read(TraceConstants.TIE_WORD_EMBEDDINGS)
+        ),
         source_path=source,
         raw_config=config,
         device_sensitive=bool(code_analysis and code_analysis.device_sensitive),
@@ -2721,9 +2737,9 @@ def parse_architecture(
         spec.total_params_hint = str(total_params)
 
     _infer_attention(config, constants, spec)
-    _infer_positional(config, spec)
+    _infer_positional(config, constants, spec)
     _infer_ffn_and_moe(config, constants, spec)
-    _infer_norm(config, spec)
+    _infer_norm(config, constants, spec)
 
     if code_analysis is not None and code_analysis.has_block_graph():
         _merge_code_analysis(spec, code_analysis, constants)

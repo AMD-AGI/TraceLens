@@ -2296,7 +2296,9 @@ def _activation_bpe(spec: ArchitectureSpec) -> tuple[float | None, str | None]:
     """``(bytes per element, dtype name)`` from the checkpoint's torch dtype."""
     cfg = getattr(spec, "raw_config", None) or {}
     text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
-    raw = text.get("torch_dtype") or cfg.get("torch_dtype")
+    raw = TraceConstants(text).read(TraceConstants.TORCH_DTYPE) or TraceConstants(
+        cfg
+    ).read(TraceConstants.TORCH_DTYPE)
     if not isinstance(raw, str):
         return 2.0, "bfloat16"
     mapped = torch_dtype_map(raw)

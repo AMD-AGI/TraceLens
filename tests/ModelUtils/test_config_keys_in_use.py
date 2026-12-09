@@ -90,6 +90,19 @@ def _multi_key_reads() -> set[tuple[str, ...]]:
         names = tuple(re.findall(r'"([^"]+)"', match.group(1)))
         if len(names) > 1:
             found.add(names)
+    # ``_get(config, TraceConstants.A, TraceConstants.B, ...)`` reads several
+    # different constants, first one stated.
+    for match in re.finditer(
+        r"_get\(\s*config,\s*((?:TraceConstants\.[A-Z_0-9]+\s*,?\s*)+)\)", text
+    ):
+        names = re.findall(r"TraceConstants\.([A-Z_0-9]+)", match.group(1))
+        keys = tuple(
+            key
+            for name in names
+            for key in TraceConstants.keys(getattr(TraceConstants, name))
+        )
+        if len(keys) > 1:
+            found.add(keys)
     for name in re.findall(r"\.read\(TraceConstants\.([A-Z_0-9]+)\)", text):
         keys = TraceConstants.keys(getattr(TraceConstants, name))
         if len(keys) > 1:

@@ -349,7 +349,7 @@ def _config_is_mla(config: dict[str, Any]) -> bool:
 
 
 def _config_is_moe(config: dict[str, Any]) -> bool:
-    num_experts = config.get("num_experts")
+    num_experts = TraceConstants(config).read(TraceConstants.NUM_EXPERTS)
     return num_experts is not None
 
 

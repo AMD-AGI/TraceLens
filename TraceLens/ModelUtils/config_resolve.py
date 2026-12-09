@@ -57,6 +57,8 @@ class TraceConstants:
     LOCAL_LAYER_IDS = "local_layer_ids"
     LAYER_TYPES = "layer_types"
     QK_NORM = ("qk_norm", "use_qk_norm")
+    USE_SLIDING_WINDOW = "use_sliding_window"
+    MAX_WINDOW_LAYERS = "max_window_layers"
     IS_CAUSAL = ("is_causal", "causal")
 
     # Biases
@@ -64,9 +66,28 @@ class TraceConstants:
     MLP_BIAS = "mlp_bias"
     LM_HEAD_BIAS = ("lm_head_bias", "head_bias")
 
-    # Model size
+    # Model size, vocabulary and dtype
     HIDDEN_SIZE = "hidden_size"
     NUM_HIDDEN_LAYERS = "num_hidden_layers"
+    VOCAB_SIZE = "vocab_size"
+    TIE_WORD_EMBEDDINGS = "tie_word_embeddings"
+    IMAGE_TOKEN_ID = ("image_token_id", "image_token_index", "image_token")
+    # transformers 4.56 renamed the config attribute ``torch_dtype`` to ``dtype``;
+    # checkpoints saved by either version are in use.
+    TORCH_DTYPE = ("torch_dtype", "dtype")
+
+    # Positional encoding
+    MAX_POSITION_EMBEDDINGS = "max_position_embeddings"
+    POSITION_EMBEDDING_TYPE = "position_embedding_type"
+    ROPE_PARAMETERS = "rope_parameters"
+    ROPE_SCALING = "rope_scaling"
+    ROPE_THETA = "rope_theta"
+    ALIBI = "alibi"
+
+    # Normalization
+    RMS_NORM_EPS = "rms_norm_eps"
+    LAYER_NORM_EPS = "layer_norm_eps"
+    POST_NORM = "post_norm"
 
     # Mixture of experts
     NUM_EXPERTS = (
@@ -89,6 +110,18 @@ class TraceConstants:
         "moe_num_shared_experts",
         "n_shared_experts",
     )
+
+    # MoE and dense layer layout
+    FIRST_K_DENSE_REPLACE = "first_k_dense_replace"
+    MOE_LAYER_FREQ = "moe_layer_freq"
+    MOE_LAYER_START_INDEX = "moe_layer_start_index"
+    MOE_LAYER_INTERVAL = "moe_layer_interval"
+    MLP_ONLY_LAYERS = "mlp_only_layers"
+    MLP_LAYER_TYPES = "mlp_layer_types"
+
+    # MLP activation
+    HIDDEN_ACT = ("hidden_act", "activation_function")
+    GATED_FFN = "gated_ffn"
 
     # MLP / MoE widths
     INTERMEDIATE_SIZE = "intermediate_size"
@@ -148,11 +181,14 @@ class TraceConstants:
     def get(self, constant: str | tuple[str, ...]):
         """Value of ``constant``, or None when the config does not state one.
 
-        A JSON ``true`` / ``false`` is returned as a boolean and a number as an
+        A JSON ``true`` / ``false`` is returned as a boolean, a number with a
+        fractional part (a norm epsilon) as a float and any other number as an
         integer; a list or any other value does not state the constant.
         """
         value = self.read(constant)
         if isinstance(value, bool):
+            return value
+        if isinstance(value, float) and not value.is_integer():
             return value
         return optional_int(value)
 

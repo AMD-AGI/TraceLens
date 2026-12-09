@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from TraceLens.ModelUtils.config_resolve import TraceConstants
+
 _log = logging.getLogger(__name__)
 
 # What each Hugging Face parallel style does to the activation. The mesh the
@@ -56,8 +58,11 @@ _STYLE_EFFECTS: dict[str, tuple[str, str, str]] = {
     "mla_kv_a_proj": ("output features", "sharded output", "tp"),
 }
 
-_TP_WIDTH_KEYS = {"intermediate_size", "moe_intermediate_size"}
-_EP_COUNT_KEYS = ("num_experts", "num_local_experts", "n_routed_experts")
+_TP_WIDTH_KEYS = {
+    TraceConstants.INTERMEDIATE_SIZE,
+    TraceConstants.MOE_INTERMEDIATE_SIZE,
+}
+_EP_COUNT_KEYS = TraceConstants.keys(TraceConstants.NUM_EXPERTS)
 _PLAN_FIELDS = {
     "base_model_tp_plan": "tp",
     "base_model_pp_plan": "pp",
