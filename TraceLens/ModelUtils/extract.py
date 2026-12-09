@@ -42,6 +42,7 @@ from TraceLens.ModelUtils.blocks import (
     RepeatedGroup,
 )
 from TraceLens.ModelUtils.config_resolve import (
+    TraceConstants,
     apply_config_attribute_aliases,
     declared_config_aliases,
     declared_config_defaults,
@@ -484,11 +485,13 @@ def _resolve_checkpoint(
     )
 
 
-def _infer_attention(config: dict[str, Any], spec: ArchitectureSpec) -> None:
+def _infer_attention(
+    config: dict[str, Any], constants: TraceConstants, spec: ArchitectureSpec
+) -> None:
     model_type = (spec.model_type or "").lower()
-    kv_lora_rank = _as_int(_get(config, "kv_lora_rank"))
-    q_lora_rank = _as_int(_get(config, "q_lora_rank"))
-    qk_nope_head_dim = _as_int(_get(config, "qk_nope_head_dim"))
+    kv_lora_rank = _as_int(constants.read(TraceConstants.KV_LORA_RANK))
+    q_lora_rank = _as_int(constants.read(TraceConstants.Q_LORA_RANK))
+    qk_nope_head_dim = _as_int(constants.read(TraceConstants.QK_NOPE_HEAD_DIM))
 
     if kv_lora_rank or q_lora_rank or "deepseek" in model_type and qk_nope_head_dim:
         spec.attention_type = "MLA"
@@ -511,7 +514,7 @@ def _infer_attention(config: dict[str, Any], spec: ArchitectureSpec) -> None:
             spec.attention_type = "MHA"
 
     if _as_bool(_get(config, "use_sliding_window")):
-        window = _as_int(_get(config, "sliding_window"))
+        window = _as_int(constants.read(TraceConstants.SLIDING_WINDOW))
         max_window_layers = _as_int(_get(config, "max_window_layers"))
         if max_window_layers and spec.num_hidden_layers:
             global_layers = spec.num_hidden_layers - max_window_layers
@@ -522,13 +525,13 @@ def _infer_attention(config: dict[str, Any], spec: ArchitectureSpec) -> None:
         elif window:
             spec.layer_notes.append(f"Sliding window attention (window={window})")
 
-    if _as_bool(_get(config, "attention_bias")):
+    if _as_bool(constants.read(TraceConstants.ATTENTION_BIAS)):
         spec.attention_notes.append("Attention projections use bias")
 
     # Both spellings are in USE, not guessed: MiniMax-M3 states `use_qk_norm`
     # and neither config class declares a rename for it, so this is the
     # model's own key rather than an alias something could resolve.
-    if _get(config, "qk_norm", "use_qk_norm") is True:
+    if constants.read(TraceConstants.QK_NORM) is True:
         spec.attention_notes.append("QK-Norm enabled")
         spec.norm_notes.append("QK-Norm inside attention")
 
@@ -564,7 +567,9 @@ def _infer_positional(config: dict[str, Any], spec: ArchitectureSpec) -> None:
             spec.attention_notes.append(f"RoPE theta={theta}")
 
 
-def _infer_ffn_and_moe(config: dict[str, Any], spec: ArchitectureSpec) -> None:
+def _infer_ffn_and_moe(
+    config: dict[str, Any], constants: TraceConstants, spec: ArchitectureSpec
+) -> None:
     hidden_act = str(
         # GPT-2 states `activation_function`, and `GPT2Config` declares no
         # rename for it -- it is that model's own key, not an alias. Both
@@ -579,40 +584,16 @@ def _infer_ffn_and_moe(config: dict[str, Any], spec: ArchitectureSpec) -> None:
     else:
         spec.ffn_type = hidden_act.upper()
 
-    num_experts = _as_int(
-        _get(
-            config,
-            "num_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-            "num_local_experts",
-            "num_moe_experts",
-        )
-    )
-    experts_per_tok = _as_int(
-        _get(
-            config,
-            "num_experts_per_token",
-            "num_experts_per_tok",
-            "moe_k",
-            "num_selected_experts",
-            "top_k",
-            "moe_top_k",
-        )
-    )
-    shared_experts = _as_int(
-        _get(
-            config,
-            "num_shared_experts",
-            "moe_num_shared_experts",
-            "n_shared_experts",
-        )
-    )
+    num_experts = _as_int(constants.read(TraceConstants.NUM_EXPERTS))
+    experts_per_tok = _as_int(constants.read(TraceConstants.NUM_EXPERTS_PER_TOK))
+    shared_experts = _as_int(constants.read(TraceConstants.NUM_SHARED_EXPERTS))
 
     spec.num_experts = num_experts
     spec.num_experts_per_tok = experts_per_tok
     spec.num_shared_experts = shared_experts
-    spec.moe_intermediate_size = _as_int(_get(config, "moe_intermediate_size"))
+    spec.moe_intermediate_size = _as_int(
+        constants.read(TraceConstants.MOE_INTERMEDIATE_SIZE)
+    )
 
     if num_experts and num_experts > 1:
         spec.decoder_type = "Sparse MoE"
@@ -623,7 +604,7 @@ def _infer_ffn_and_moe(config: dict[str, Any], spec: ArchitectureSpec) -> None:
             spec.moe_notes.append(
                 f"{experts_per_tok}/{num_experts} experts active (~{active_ratio:.1f}%)"
             )
-    elif _get(config, "layer_types"):
+    elif constants.read(TraceConstants.LAYER_TYPES):
         spec.decoder_type = "Hybrid"
     else:
         spec.decoder_type = "Dense"
@@ -642,7 +623,7 @@ def _infer_ffn_and_moe(config: dict[str, Any], spec: ArchitectureSpec) -> None:
     if isinstance(mlp_only_layers, list) and mlp_only_layers:
         spec.moe_notes.append(f"Dense FFN on layer indices: {mlp_only_layers}")
 
-    layer_types = _get(config, "layer_types")
+    layer_types = constants.read(TraceConstants.LAYER_TYPES)
     if isinstance(layer_types, list) and layer_types:
         from collections import Counter
 
@@ -660,16 +641,7 @@ def _config_has_ffn_layer_variation(config: dict[str, Any]) -> bool:
     ):
         return True
     first_k_dense = _as_int(_get(config, "first_k_dense_replace")) or 0
-    num_experts = _as_int(
-        _get(
-            config,
-            "num_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-            "num_local_experts",
-            "num_moe_experts",
-        )
-    )
+    num_experts = _as_int(TraceConstants(config).read(TraceConstants.NUM_EXPERTS))
     if first_k_dense and num_experts and num_experts > 1:
         return True
     moe_pattern = _get(config, "moe_layer_freq")
@@ -683,13 +655,13 @@ def _config_has_ffn_layer_variation(config: dict[str, Any]) -> bool:
 
 def _resolve_attention_from_config_lists(
     layer_idx: int,
-    config: dict[str, Any],
+    constants: TraceConstants,
     *,
     class_registry: dict | None,
     decoder_class: str | None,
 ) -> str | None:
     """Map config.layer_types entries to the attention class a decoder layer builds."""
-    layer_types = _get(config, "layer_types")
+    layer_types = constants.read(TraceConstants.LAYER_TYPES)
     if not isinstance(layer_types, list) or layer_idx >= len(layer_types):
         return None
     block_type = str(layer_types[layer_idx] or "").strip().lower()
@@ -782,9 +754,11 @@ def _resolve_ffn_from_config_lists(
     return "mlp", dense_option
 
 
-def _config_has_per_layer_typing(config: dict[str, Any]) -> bool:
+def _config_has_per_layer_typing(
+    config: dict[str, Any], constants: TraceConstants
+) -> bool:
     """True when config encodes per-layer module selection beyond a flat layer_types list."""
-    if isinstance(_get(config, "layer_types"), list):
+    if isinstance(constants.read(TraceConstants.LAYER_TYPES), list):
         return False
     for container in [
         config,
@@ -932,6 +906,7 @@ def _apply_uniform_attention_component(
 
 def _infer_layer_variants(
     config: dict[str, Any],
+    constants: TraceConstants,
     spec: ArchitectureSpec,
     *,
     class_registry: dict | None = None,
@@ -942,7 +917,7 @@ def _infer_layer_variants(
     if not num_layers:
         return
 
-    layer_types = _get(config, "layer_types")
+    layer_types = constants.read(TraceConstants.LAYER_TYPES)
     has_config_layer_lists = isinstance(layer_types, list) and layer_types
     has_ffn_layer_variation = _config_has_ffn_layer_variation(config)
 
@@ -961,13 +936,13 @@ def _infer_layer_variants(
         has_config_layer_lists
         and not has_ffn_layer_variation
         and not conditionals
-        and not _config_has_per_layer_typing(config)
+        and not _config_has_per_layer_typing(config, constants)
     ):
         return
 
     if (
         not conditionals
-        and not _config_has_per_layer_typing(config)
+        and not _config_has_per_layer_typing(config, constants)
         and not (has_config_layer_lists or has_ffn_layer_variation)
     ):
         return
@@ -1036,7 +1011,7 @@ def _infer_layer_variants(
         if attn_class is None and has_config_layer_lists:
             attn_class = _resolve_attention_from_config_lists(
                 layer_idx,
-                config,
+                constants,
                 class_registry=class_registry,
                 decoder_class=decoder_class,
             )
@@ -1989,16 +1964,7 @@ def _walk_block_nodes(node: BlockNode):
 
 
 def _config_moe_layer(layer_idx: int, config: dict[str, Any]) -> bool:
-    num_experts = _as_int(
-        _get(
-            config,
-            "num_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-            "num_local_experts",
-            "num_moe_experts",
-        )
-    )
+    num_experts = _as_int(TraceConstants(config).read(TraceConstants.NUM_EXPERTS))
     if not num_experts or num_experts <= 1:
         return False
     moe_pattern = _get(config, "moe_layer_freq")
@@ -2038,13 +2004,15 @@ def _infer_norm(config: dict[str, Any], spec: ArchitectureSpec) -> None:
         spec.norm_placement = "Post-Norm"
 
 
-def _estimate_kv_cache(spec: ArchitectureSpec, config: dict[str, Any]) -> None:
+def _estimate_kv_cache(spec: ArchitectureSpec, constants: TraceConstants) -> None:
     layers = spec.num_hidden_layers
     if not layers:
         return
 
-    if spec.attention_type == "MLA" or _as_int(_get(config, "kv_lora_rank")):
-        kv_lora_rank = _as_int(_get(config, "kv_lora_rank")) or 512
+    if spec.attention_type == "MLA" or _as_int(
+        constants.read(TraceConstants.KV_LORA_RANK)
+    ):
+        kv_lora_rank = _as_int(constants.read(TraceConstants.KV_LORA_RANK)) or 512
         kv_heads = spec.num_key_value_heads or spec.num_attention_heads or 1
         bytes_per_layer = kv_heads * kv_lora_rank * BYTES_PER_BF16
         spec.kv_cache_per_token_bf16 = _human_bytes(bytes_per_layer * layers)
@@ -2228,7 +2196,9 @@ def _finalize_layer_repeat_lines(spec: ArchitectureSpec) -> None:
     spec.layer_repeat_lines = lines
 
 
-def _merge_code_analysis(spec: ArchitectureSpec, analysis: CodeAnalysis) -> None:
+def _merge_code_analysis(
+    spec: ArchitectureSpec, analysis: CodeAnalysis, constants: TraceConstants
+) -> None:
     spec.decoder_class = analysis.decoder_class
     spec.stack_model_class = analysis.stack_model_class
     spec.block_components = list(analysis.block_components)
@@ -2244,6 +2214,7 @@ def _merge_code_analysis(spec: ArchitectureSpec, analysis: CodeAnalysis) -> None
     if spec.raw_config and spec.num_hidden_layers:
         _infer_layer_variants(
             spec.raw_config,
+            constants,
             spec,
             class_registry=spec.class_registry,
             decoder_class=spec.decoder_class,
@@ -2686,6 +2657,7 @@ def parse_architecture(
     code_analysis: CodeAnalysis | None = None,
 ) -> ArchitectureSpec:
     """Convert a config dict into an ArchitectureSpec."""
+    constants = TraceConstants(config)
     # A checkpoint need not store a canonical name under that name -- GPT-2 keeps
     # its head count in `n_head` -- but its config class says which key holds it.
     # Reading that declaration beats guessing spellings, which cannot tell a
@@ -2706,20 +2678,38 @@ def parse_architecture(
         name=display_name,
         model_type=model_type,
         architectures=[str(a) for a in architectures],
-        hidden_size=_as_int(_declared_get(config, "hidden_size", declared)),
-        num_hidden_layers=_as_int(_declared_get(config, "num_hidden_layers", declared)),
-        intermediate_size=_as_int(_declared_get(config, "intermediate_size", declared)),
+        hidden_size=_as_int(
+            _declared_get(config, TraceConstants.HIDDEN_SIZE, declared)
+        ),
+        num_hidden_layers=_as_int(
+            _declared_get(config, TraceConstants.NUM_HIDDEN_LAYERS, declared)
+        ),
+        intermediate_size=_as_int(
+            _declared_get(
+                config,
+                TraceConstants.INTERMEDIATE_SIZE,
+                declared,
+            )
+        ),
         vocab_size=_as_int(_declared_get(config, "vocab_size", declared)),
         max_position_embeddings=_as_int(
             _declared_get(config, "max_position_embeddings", declared)
         ),
         num_attention_heads=_as_int(
-            _declared_get(config, "num_attention_heads", declared)
+            _declared_get(
+                config,
+                TraceConstants.NUM_ATTENTION_HEADS,
+                declared,
+            )
         ),
         num_key_value_heads=_as_int(
-            _declared_get(config, "num_key_value_heads", declared)
+            _declared_get(
+                config,
+                TraceConstants.NUM_KEY_VALUE_HEADS,
+                declared,
+            )
         ),
-        head_dim=_as_int(_declared_get(config, "head_dim", declared)),
+        head_dim=_as_int(_declared_get(config, TraceConstants.HEAD_DIM, declared)),
         tie_word_embeddings=_as_bool(_get(config, "tie_word_embeddings")),
         source_path=source,
         raw_config=config,
@@ -2730,16 +2720,16 @@ def parse_architecture(
     if total_params:
         spec.total_params_hint = str(total_params)
 
-    _infer_attention(config, spec)
+    _infer_attention(config, constants, spec)
     _infer_positional(config, spec)
-    _infer_ffn_and_moe(config, spec)
+    _infer_ffn_and_moe(config, constants, spec)
     _infer_norm(config, spec)
 
     if code_analysis is not None and code_analysis.has_block_graph():
-        _merge_code_analysis(spec, code_analysis)
+        _merge_code_analysis(spec, code_analysis, constants)
         _refine_positional_from_code(spec, code_analysis)
 
-    _estimate_kv_cache(spec, config)
+    _estimate_kv_cache(spec, constants)
     _estimate_param_hint(config, spec)
     _build_highlights(spec)
     return spec

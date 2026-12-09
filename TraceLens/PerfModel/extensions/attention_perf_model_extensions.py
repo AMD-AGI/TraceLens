@@ -9,17 +9,7 @@ Performance models for pseudo-op extensions.
 """
 
 from TraceLens.PerfModel import perf_model
-from TraceLens.PerfModel.trace_constants import (
-    HeadDim,
-    IndexTopK,
-    KvLoraRank,
-    LinearNumKeyHeads,
-    LinearNumValueHeads,
-    NumAttentionHeads,
-    QkRopeHeadDim,
-    SlidingWindow,
-    NO_TRACE_CONSTANTS,
-)
+from TraceLens.ModelUtils.config_resolve import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.PerfModel.utils import (
     dense_counted_tensor,
     name2bpe,
@@ -351,18 +341,6 @@ class InferenceAttention:
         return "matrix"
 
 
-def _v4_window_and_index_topk(args, trace_constants):
-    """DeepSeek-V4 sliding window and CSA index budget: the ``v4_window`` /
-    ``v4_index_topk`` event args, else the model config; None for one stated by
-    neither."""
-    window = args.get("v4_window") or trace_constants.get(SlidingWindow)
-    index_topk = args.get("v4_index_topk") or trace_constants.get(IndexTopK)
-    return (
-        None if window is None else int(window),
-        None if index_topk is None else int(index_topk),
-    )
-
-
 class _V4PagedDecodeBase(InferenceAttention):
     """Base perf model for the DeepSeek-V4 sparse paged-decode pseudo ops.
 
@@ -373,13 +351,18 @@ class _V4PagedDecodeBase(InferenceAttention):
 
     The window and CSA index budget come from the ``v4_window`` /
     ``v4_index_topk`` event args when stamped, else the model config
-    (``SlidingWindow``, ``IndexTopK``). The head count and head dim the
+    (``sliding_window``, ``index_topk``). The head count and head dim the
     injector could not read from the kernel name come from the model config
-    (``NumAttentionHeads``, ``HeadDim``). Without them the op is no-perf.
+    (``num_attention_heads``, ``head_dim``). Without them the op is no-perf.
     """
 
     MODE = "swa"
-    TRACE_CONSTANTS = (NumAttentionHeads, HeadDim, SlidingWindow, IndexTopK)
+    TRACE_CONSTANTS = (
+        TraceConstants.NUM_ATTENTION_HEADS,
+        TraceConstants.HEAD_DIM,
+        TraceConstants.SLIDING_WINDOW,
+        TraceConstants.INDEX_TOPK,
+    )
 
     CSA_COMPRESS_STRIDE = 4
     HCA_COMPRESS_STRIDE = 128
@@ -396,10 +379,10 @@ class _V4PagedDecodeBase(InferenceAttention):
             constants = self.trace_constants
             H_Q = args.get("v4_H_Q")
             if not H_Q:
-                n_heads = constants.get(NumAttentionHeads)
+                n_heads = constants.get(TraceConstants.NUM_ATTENTION_HEADS)
                 tp = args.get("v4_tp") or 1
                 H_Q = max(1, n_heads // int(tp))
-            d_h = args.get("v4_d_h") or constants.get(HeadDim)
+            d_h = args.get("v4_d_h") or constants.get(TraceConstants.HEAD_DIM)
             H_Q = int(H_Q)
             d_h = int(d_h)
 
@@ -408,12 +391,19 @@ class _V4PagedDecodeBase(InferenceAttention):
             if dims and dims[0] and len(dims[0]) >= 1:
                 N_Q = dims[0][0] or N_Q
 
-            window, index_topk = _v4_window_and_index_topk(args, constants)
+            window = args.get("v4_window") or constants.get(
+                TraceConstants.SLIDING_WINDOW
+            )
+            index_topk = args.get("v4_index_topk") or constants.get(
+                TraceConstants.INDEX_TOPK
+            )
             if window is None or (self.MODE == "csa" and index_topk is None):
                 raise ValueError(
                     "sliding_window / index_topk missing from event and model config"
                 )
-            sliding_window = self._sliding_window(stats, window, index_topk)
+            sliding_window = self._sliding_window(
+                stats, int(window), None if index_topk is None else int(index_topk)
+            )
 
             return {
                 "B": 1,
@@ -490,11 +480,11 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
     (``v4_mode == "csa"``, stamped by the injector) are modeled; HCA and
     SWA-only layers launch the same kernel and are no-perf. ``window`` and
     ``index_topk`` come from the ``v4_window`` / ``v4_index_topk`` event args,
-    else the model config (``SlidingWindow``, ``IndexTopK``); without them the
+    else the model config (``sliding_window``, ``index_topk``); without them the
     op is no-perf.
     """
 
-    TRACE_CONSTANTS = (SlidingWindow, IndexTopK)
+    TRACE_CONSTANTS = (TraceConstants.SLIDING_WINDOW, TraceConstants.INDEX_TOPK)
 
     _KV_RECORD_BYTES = 576
     _INDEX_BYTES = 4
@@ -521,9 +511,15 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
             ann = IterationAnnotation(str(event.get("annotation")))
             if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
                 raise ValueError
-            window, index_topk = _v4_window_and_index_topk(args, self.trace_constants)
+            window = args.get("v4_window") or self.trace_constants.get(
+                TraceConstants.SLIDING_WINDOW
+            )
+            index_topk = args.get("v4_index_topk") or self.trace_constants.get(
+                TraceConstants.INDEX_TOPK
+            )
             if window is None or index_topk is None:
                 raise ValueError
+            window, index_topk = int(window), int(index_topk)
             mean_ctx = int(ann.g_sk // ann.g_sq)
             attended = min(mean_ctx, window) + min(
                 mean_ctx // self.CSA_COMPRESS_STRIDE, index_topk
@@ -838,7 +834,7 @@ class mla_tilelang_sparse_fwd(InferenceAttention):
     either the op is no-perf.
     """
 
-    TRACE_CONSTANTS = (KvLoraRank,)
+    TRACE_CONSTANTS = (TraceConstants.KV_LORA_RANK,)
 
     def get_param_details(self, event):
         params = InferenceAttention.get_param_details(event)
@@ -848,7 +844,7 @@ class mla_tilelang_sparse_fwd(InferenceAttention):
         concrete = args.get("Concrete Inputs") or []
         d_h_v = optional_int(concrete[4]) if len(concrete) > 4 else None
         if d_h_v is None:
-            d_h_v = self.trace_constants.get(KvLoraRank)
+            d_h_v = self.trace_constants.get(TraceConstants.KV_LORA_RANK)
         if d_h_v is None:
             return InferenceAttention.no_perf_param_details()
         params["d_h_v"] = d_h_v
@@ -944,7 +940,7 @@ class gdn_attention_core(InferenceAttention):
 
     Head relationship: multiple v-heads share one q/k head, in the ratio of the
     model config's ``linear_num_value_heads`` to ``linear_num_key_heads``
-    (``LinearNumValueHeads`` / ``LinearNumKeyHeads``); without them the op is
+    (``linear_num_value_heads`` / ``linear_num_key_heads``); without them the op is
     no-perf.
 
     Input Dims layout:
@@ -962,7 +958,10 @@ class gdn_attention_core(InferenceAttention):
         total:           7 * d_v * d_k
     """
 
-    TRACE_CONSTANTS = (LinearNumKeyHeads, LinearNumValueHeads)
+    TRACE_CONSTANTS = (
+        TraceConstants.LINEAR_NUM_KEY_HEADS,
+        TraceConstants.LINEAR_NUM_VALUE_HEADS,
+    )
 
     def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
         super().__init__(event, arch, trace_constants)
@@ -971,8 +970,8 @@ class gdn_attention_core(InferenceAttention):
         self.d_v = self.param_details["d_h_v"]
 
     def get_param_details(self, event):
-        num_k_heads = self.trace_constants.get(LinearNumKeyHeads)
-        num_v_heads = self.trace_constants.get(LinearNumValueHeads)
+        num_k_heads = self.trace_constants.get(TraceConstants.LINEAR_NUM_KEY_HEADS)
+        num_v_heads = self.trace_constants.get(TraceConstants.LINEAR_NUM_VALUE_HEADS)
         if num_k_heads is None or num_v_heads is None:
             return {**InferenceAttention.no_perf_param_details(), "H_V": 0}
 
@@ -1082,7 +1081,12 @@ class mla_decode_v4_asm(InferenceAttention):
     dim falls back to its ``qk_rope_head_dim``; without them the op is no-perf.
     """
 
-    TRACE_CONSTANTS = (HeadDim, QkRopeHeadDim, SlidingWindow, IndexTopK)
+    TRACE_CONSTANTS = (
+        TraceConstants.HEAD_DIM,
+        TraceConstants.QK_ROPE_HEAD_DIM,
+        TraceConstants.SLIDING_WINDOW,
+        TraceConstants.INDEX_TOPK,
+    )
 
     INDEX_ALIGN = 64
     COMPRESS_STRIDE = {
@@ -1108,11 +1112,16 @@ class mla_decode_v4_asm(InferenceAttention):
         ann = IterationAnnotation(str(annotation))
         if not ann.has_sqsk or ann.g_sq <= 0 or ann.g_sk <= 0:
             return None
-        window, index_topk = _v4_window_and_index_topk(
-            event.get("args") or {}, self.trace_constants
+        args = event.get("args") or {}
+        window = args.get("v4_window") or self.trace_constants.get(
+            TraceConstants.SLIDING_WINDOW
+        )
+        index_topk = args.get("v4_index_topk") or self.trace_constants.get(
+            TraceConstants.INDEX_TOPK
         )
         if window is None or index_topk is None:
             return None
+        window, index_topk = int(window), int(index_topk)
         capacity_per_req = capacity // num_seqs
         mode = self._layer_mode(capacity_per_req, window, index_topk)
         mean_ctx = ann.g_sk / ann.g_sq
@@ -1162,7 +1171,7 @@ class mla_decode_v4_asm(InferenceAttention):
         kv_rope_dim = (
             dims[3][-1]
             if len(dims) > 3 and dims[3]
-            else self.trace_constants.get(QkRopeHeadDim)
+            else self.trace_constants.get(TraceConstants.QK_ROPE_HEAD_DIM)
         )
         if (
             page_size != 1
@@ -1170,7 +1179,7 @@ class mla_decode_v4_asm(InferenceAttention):
             or max_seqlen_q != 1
             or q_tokens <= 0
             or kv_capacity <= 0
-            or d_qk != self.trace_constants.get(HeadDim)
+            or d_qk != self.trace_constants.get(TraceConstants.HEAD_DIM)
             or kv_rope_dim is None
         ):
             return add_logical_batch_size(
@@ -1686,7 +1695,7 @@ class sgl_kernel_deepseek_v4_topk_transform_512:
 
     category = "InferenceAttention"
     bwd_category = None
-    TRACE_CONSTANTS = (IndexTopK,)
+    TRACE_CONSTANTS = (TraceConstants.INDEX_TOPK,)
 
     def __init__(
         self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
@@ -1707,7 +1716,7 @@ class sgl_kernel_deepseek_v4_topk_transform_512:
             topk = (
                 dims[3][1]
                 if len(dims) > 3 and dims[3] and len(dims[3]) > 1
-                else self.trace_constants.get(IndexTopK)
+                else self.trace_constants.get(TraceConstants.INDEX_TOPK)
             )
             if topk is None:
                 raise ValueError("index_topk missing from model config")
@@ -1849,12 +1858,12 @@ class fused_k_norm_rope_q_flashmla:
 
     Tokens from the step annotation (else the ``num_tokens`` stamp); head dim
     and rope dim from the ``d_h`` / ``rope_dim`` event args, else the model
-    config (``HeadDim``, ``QkRopeHeadDim``), no-perf without them.
+    config (``head_dim``, ``qk_rope_head_dim``), no-perf without them.
     """
 
     category = "FusedRoPE"
     bwd_category = None
-    TRACE_CONSTANTS = (HeadDim, QkRopeHeadDim)
+    TRACE_CONSTANTS = (TraceConstants.HEAD_DIM, TraceConstants.QK_ROPE_HEAD_DIM)
 
     def __init__(
         self, event, arch=None, python_path=None, trace_constants=NO_TRACE_CONSTANTS
@@ -1874,8 +1883,10 @@ class fused_k_norm_rope_q_flashmla:
                 tokens = stats["c_sq"] + stats["g_sq"]
             except (NotImplementedError, ValueError, TypeError):
                 tokens = int(args.get("num_tokens") or 0)
-            d_h = args.get("d_h") or self.trace_constants.get(HeadDim)
-            rope_dim = args.get("rope_dim") or self.trace_constants.get(QkRopeHeadDim)
+            d_h = args.get("d_h") or self.trace_constants.get(TraceConstants.HEAD_DIM)
+            rope_dim = args.get("rope_dim") or self.trace_constants.get(
+                TraceConstants.QK_ROPE_HEAD_DIM
+            )
             if tokens <= 0 or d_h is None or rope_dim is None:
                 return {"_no_perf": True}
             d_h, rope_dim = int(d_h), int(rope_dim)

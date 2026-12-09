@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 
 from TraceLens.PerfModel.torch_op_mapping import op_to_perf_model_class_map
-from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS
+from TraceLens.ModelUtils.config_resolve import NO_TRACE_CONSTANTS
 from TraceLens.TraceUtils.utils.annotation_utils import IterationAnnotation
 from TraceLens.TreePerf.tree_perf import _perf_model_init_kwargs
 

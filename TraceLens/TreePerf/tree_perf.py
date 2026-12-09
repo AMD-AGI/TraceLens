@@ -24,7 +24,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 from ..PerfModel.jax_op_mapping import jax_op_to_perf_model_class_map
-from ..PerfModel.trace_constants import NO_TRACE_CONSTANTS
+from ..ModelUtils.config_resolve import NO_TRACE_CONSTANTS, TraceConstants
 from ..PerfModel.torch_op_mapping import (
     categorize_torch_op,
     get_perf_model_category,
@@ -215,9 +215,9 @@ def missing_trace_constants(tree, trace_constants):
     for name in sorted({event["name"] for event in tree.events}):
         perf_model_class = resolve_perf_model_class(name)
         missing = [
-            constant.CONFIG_KEY
-            for constant in getattr(perf_model_class, "TRACE_CONSTANTS", ())
-            if trace_constants.get(constant) is None
+            TraceConstants.keys(key)[0]
+            for key in getattr(perf_model_class, "TRACE_CONSTANTS", ())
+            if trace_constants.get(key) is None
         ]
         if missing:
             missing_by_op[name] = missing

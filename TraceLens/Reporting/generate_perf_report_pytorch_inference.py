@@ -24,7 +24,7 @@ from TraceLens import NcclAnalyser, TraceToTree, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.util import DataLoader, most_common_first_dim
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Reporting.generate_perf_report_pytorch import _find_entry_point
 from TraceLens.Reporting.reporting_utils import (

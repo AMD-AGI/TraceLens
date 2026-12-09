@@ -160,7 +160,7 @@ from TraceLens.PerfModel.utils import (
     torch_dtype_map,
 )
 from TraceLens.PerfModel import origami_helper, sdpa_tile
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.TreePerf import tree_perf
 
 _GDN_ANNOTATION = (
@@ -2530,6 +2530,19 @@ class TestPerfModelExtensions:
             ([2, 8, 16], 0),
         ):
             assert model(partial, block_k).param_details.get("_no_perf") is True
+        # Without a window and index budget, from the event or the config, no perf.
+        no_config = aext.vllm_sparse_attn_decode(
+            {
+                "annotation": self._decode_annotation(2, 1000),
+                "args": {
+                    "Input Dims": [[2, 16, 512], [2, 16, 8]],
+                    "Input type": ["c10::BFloat16", "float"],
+                    "v4_block_k": 32,
+                    "v4_mode": "csa",
+                },
+            }
+        )
+        assert no_config.param_details.get("_no_perf") is True
 
     @staticmethod
     def _list_tree():
@@ -4267,6 +4280,12 @@ class TestAttentionExtensionsCoverage:
         # 8K context: window + min(8192 / 4, index_topk) compressed slots.
         assert flash.param_details["sliding_window"] == 128 + 512
         assert pro.param_details["sliding_window"] == 128 + 1024
+        # SWA needs only the window; CSA also needs the index budget.
+        window_only = TraceConstants({"sliding_window": 128})
+        swa = pseudo_v4_paged_decode_swa(event, trace_constants=window_only)
+        assert swa.param_details["sliding_window"] == 128
+        csa = pseudo_v4_paged_decode_csa(event, trace_constants=window_only)
+        assert csa.param_details["_no_perf"] is True
 
     @staticmethod
     def _decode_annotation_v4(requests, ctx):
@@ -7887,6 +7906,19 @@ class TestFlashDSv41PerfModels:
         )
         assert pro.param_details["topk"] == 1024
         assert pro.flops() == model.flops()
+        # Without the dst indices the budget comes from the config, else no perf.
+        no_dst = {
+            "annotation": self._ANN,
+            "args": {
+                "Input Dims": [(8, 1048640), (8,), (8, 8194)],
+                "Input type": ["float", "int", "int"],
+            },
+        }
+        from_config = sgl_kernel_deepseek_v4_topk_transform_512(
+            no_dst, trace_constants=TraceConstants({"index_topk": 1024})
+        )
+        assert from_config.param_details["topk"] == 1024
+        assert sgl_kernel_deepseek_v4_topk_transform_512(no_dst).flops() is None
         no_ann = sgl_kernel_deepseek_v4_topk_transform_512(
             {"annotation": "NA", "args": event["args"]}
         )

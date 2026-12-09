@@ -8,7 +8,7 @@ import warnings
 
 import pytest
 
-from TraceLens.PerfModel.trace_constants import NO_TRACE_CONSTANTS, TraceConstants
+from TraceLens.ModelUtils.config_resolve import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.TraceUtils.utils.trace_check import Status
 from TraceLens.TreePerf.tree_perf import missing_trace_constants

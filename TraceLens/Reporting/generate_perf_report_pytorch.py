@@ -19,7 +19,7 @@ from TraceLens import NcclAnalyser, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.IdleTimeAnalyser import IdleThresholds, IdleTimeAnalyser
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,

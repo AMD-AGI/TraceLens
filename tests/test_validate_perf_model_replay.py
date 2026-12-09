@@ -31,7 +31,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.validator import (
     parse_counter_csv,
     parse_kernel_runtime_ns,
 )
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 
 # Warmup, L2 flush and marker, then a measured call that launches two kernels.
 _DISPATCHES = [

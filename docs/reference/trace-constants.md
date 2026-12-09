@@ -39,21 +39,29 @@ The following tools accept the model:
 
 ## Available constants
 
-Each constant is a class in `TraceLens/PerfModel/trace_constants.py` that names the
-`config.json` key it reads.
+All constants live in the `TraceConstants` class in `TraceLens/ModelUtils/config_resolve.py`.
+Each constant is a class attribute naming the `config.json` key that holds the value. When
+checkpoints store one value under different names, the attribute is a tuple of them, preferred
+first (`SLIDING_WINDOW` reads `sliding_window`, then `sliding_window_size`), and every read takes
+the first key the config states. An instance of `TraceConstants` wraps one model config: the
+performance models get one built from `--model`, and the model extractor and the roofline
+projection wrap the config they already hold, so every module reads the same keys the same way.
+The class also holds the other model-architecture keys the extractor and the projection read (MLA
+and indexer widths, biases, layer types, MoE and MTP sizes). The table lists the constants
+performance models read.
 
 | Constant | Config key | Description |
 |----------|------------|-------------|
-| `HeadDim` | `head_dim` | Attention head dimension. |
-| `QkRopeHeadDim` | `qk_rope_head_dim` | Rotary part of the query and key head dimension. |
-| `KvLoraRank` | `kv_lora_rank` | MLA latent (compressed KV) dimension. |
-| `NumAttentionHeads` | `num_attention_heads` | Number of query heads in the whole model. |
-| `SlidingWindow` | `sliding_window` | Sliding-window attention size. |
-| `IndexTopK` | `index_topk` | Sparse-attention index budget (top-k selected slots). |
-| `LinearNumKeyHeads` | `linear_num_key_heads` | Key heads of a gated delta network layer. |
-| `LinearNumValueHeads` | `linear_num_value_heads` | Value heads of a gated delta network layer. |
+| `TraceConstants.HEAD_DIM` | `head_dim` | Attention head dimension. |
+| `TraceConstants.QK_ROPE_HEAD_DIM` | `qk_rope_head_dim` | Rotary part of the query and key head dimension. |
+| `TraceConstants.KV_LORA_RANK` | `kv_lora_rank` | MLA latent (compressed KV) dimension. |
+| `TraceConstants.NUM_ATTENTION_HEADS` | `num_attention_heads` | Number of query heads in the whole model. |
+| `TraceConstants.SLIDING_WINDOW` | `sliding_window`, else `sliding_window_size` | Sliding-window attention size. |
+| `TraceConstants.INDEX_TOPK` | `index_topk` | Sparse-attention index budget (top-k selected slots). |
+| `TraceConstants.LINEAR_NUM_KEY_HEADS` | `linear_num_key_heads` | Key heads of a gated delta network layer. |
+| `TraceConstants.LINEAR_NUM_VALUE_HEADS` | `linear_num_value_heads` | Value heads of a gated delta network layer. |
 
-A constant counts as stated only when the config holds an integer for its key. A missing key or any non-integer value leaves the constant unset.
+A constant counts as stated when the config holds a number or a boolean for its key. `TraceConstants.get` returns a number as an integer (a numeric string is accepted) and `true` / `false` as a boolean. A missing key, a list or any other value returns `None`. `TraceConstants.read` returns the raw value, lists included.
 
 ## How performance models use the constants
 
@@ -65,7 +73,7 @@ A performance model that reads constants declares them in a `TRACE_CONSTANTS` cl
 
 No performance model falls back to a hardcoded model value.
 
-To add a constant, add a subclass of `TraceConstant` with its `CONFIG_KEY`, list it in the performance model's `TRACE_CONSTANTS`, and read it with `self.trace_constants.get(...)`.
+To add a constant, add a class attribute to `TraceConstants` (unless one already names the key), list it in the performance model's `TRACE_CONSTANTS`, and read it with `self.trace_constants.get(TraceConstants...)`.
 
 ## Missing-constants check
 

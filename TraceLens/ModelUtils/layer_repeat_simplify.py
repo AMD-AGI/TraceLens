@@ -14,6 +14,8 @@ import operator
 import re
 from typing import Any
 
+from TraceLens.ModelUtils.config_resolve import TraceConstants
+
 _BRANCH_LINE_RE = re.compile(
     r"^(?P<prefix>.+) \((?P<branch>if|elif|else)(?: (?P<expr>.*))?\)$"
 )
@@ -333,13 +335,14 @@ def _parse_default(raw: str) -> Any:
 
 
 def _config_is_mla(config: dict[str, Any]) -> bool:
+    constants = TraceConstants(config)
     return any(
         [
-            config.get("q_lora_rank") is not None,
-            config.get("kv_lora_rank") is not None,
-            config.get("qk_nope_head_dim") is not None,
-            config.get("qk_rope_head_dim") is not None,
-            config.get("v_head_dim") is not None,
+            constants.read(TraceConstants.Q_LORA_RANK) is not None,
+            constants.read(TraceConstants.KV_LORA_RANK) is not None,
+            constants.read(TraceConstants.QK_NOPE_HEAD_DIM) is not None,
+            constants.read(TraceConstants.QK_ROPE_HEAD_DIM) is not None,
+            constants.read(TraceConstants.V_HEAD_DIM) is not None,
             config.get("mla_use_nope") is True,
         ]
     )

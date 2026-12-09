@@ -66,7 +66,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.replay.attention import (
     compute_varlen_annotation_stats,
     make_varlen_seqlens,
 )
-from TraceLens.PerfModel.trace_constants import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 
 # Constants
 
