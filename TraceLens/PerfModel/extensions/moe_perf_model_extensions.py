@@ -2519,7 +2519,7 @@ class sgl_kernel_moe_align_block_size:
             return None
         else:
             sorted_elems = pairs
-        blocks = -(-pairs // block)
+        blocks = (pairs + block - 1) // block
         if p.get("max_blocks"):
             blocks = min(blocks, p["max_blocks"])
         cumsum_elems = 0 if p["small_batch"] else p["num_experts"] + 1
