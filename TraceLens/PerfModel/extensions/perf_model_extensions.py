@@ -130,6 +130,10 @@ class gemm_a8w8_blockscale(GEMM):
 # FP8 MFMA runs 16-row tiles, so M rounds up to this when the launched tile is unknown.
 _MFMA_M_TILE = 16
 
+# Expert counts topkGatingSoftmaxKernelLauncher handles in one fused kernel:
+# powers of two up to 512.
+_TOPK_SOFTMAX_FUSED_EXPERTS = frozenset(1 << i for i in range(10))
+
 
 def _pad_mfma_m(M):
     return -(-M // _MFMA_M_TILE) * _MFMA_M_TILE
@@ -2698,10 +2702,6 @@ class bf16_splitk_gemm_partials(GEMM):
         )
 
 
-# Expert counts topkGatingSoftmaxKernelLauncher handles in one fused kernel.
-_TOPK_SOFTMAX_FUSED_EXPERTS = frozenset(1 << i for i in range(10))
-
-
 class aiter_topk_softmax(_MHCBase):
     """
     Performance model for aiter::_topk_softmax.
@@ -2806,10 +2806,13 @@ class aiter_topk_softmax(_MHCBase):
         e_total = dims[3][-1]
         if not e_total:
             return blank
-        M = prod(dims[3]) // e_total
+        # Gating is [M, E + S] row-major, so the rows are every dim but the last.
+        M = prod(dims[3][:-1])
         E = e_total - num_shared
         details = {
             "M": M,
+            # n and C are read by _MHCBase.__init__; this class overrides
+            # flops() and bytes(), so they do not enter the math.
             "n": 1,
             "C": E,
             "E": E,
