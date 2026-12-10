@@ -5014,10 +5014,18 @@ class jax_gemm(GEMM):
 
 class jax_te_fused_attn(SDPA):
     """
-    Jax TE fused attention:
+    Jax TE fused attention.
 
-    TODO: Verify "causal": False, "flash_impl": True,  bytes_per_element= dict_jax_dtype2bpe # todo
+    The causal flag is derived from the op's ``mask_type`` attribute (parsed from
+    the HLO backend config); sliding-window attention is not modeled.
+
+    TODO: Verify "flash_impl": True
     """
+
+    # NVTE_Mask_Type values that apply a causal mask:
+    # CAUSAL (2), PADDING_CAUSAL (3), CAUSAL_BOTTOM_RIGHT (4),
+    # PADDING_CAUSAL_BOTTOM_RIGHT (5).
+    CAUSAL_MASK_TYPES = frozenset({2, 3, 4, 5})
 
     @staticmethod
     def get_param_details(event):
@@ -5040,6 +5048,10 @@ class jax_te_fused_attn(SDPA):
             dtype_jax2torch(_type) for _type in event["args"]["Input type"][0:2]
         )
         bias = tuple(event["args"]["Concrete Inputs"][0:1])
+        # The SDPA flop model only supports causal masking for square (N_Q == N_KV)
+        # attention; for other shapes keep the (upper bound) unmasked estimate.
+        mask_type = event["args"].get("mask_type")
+        causal = mask_type in jax_te_fused_attn.CAUSAL_MASK_TYPES and N_Q == N_KV
 
         return {
             "B": B,
@@ -5051,7 +5063,8 @@ class jax_te_fused_attn(SDPA):
             "d_h_v": d_h_v,
             "bias": bias,
             "dtype_A_B": dtype_A_B,
-            "causal": False,
+            "mask_type": mask_type,
+            "causal": causal,
             "flash_impl": True,
             "fused": True,
             "bytes_per_element": bytes_per_element,

@@ -3356,6 +3356,8 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
             dict_metadata["Input Dims"] = operand_list[:3]
             dict_metadata["Input type"] = operand_type[:3]
             dict_metadata["Concrete Inputs"] = operand_list[3:4]  # bias
+            # mask type / sliding window, used to pick the right work estimate
+            dict_metadata.update(event["metadata"].get("te_fused_attn_config") or {})
         return dict_metadata
 
     @staticmethod
@@ -3627,7 +3629,14 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
     #############
     ## OP metrics
     #############
-    def compute_perf_metrics(self, event, bwd=False, perf_model_class=None):
+    def compute_perf_metrics(
+        self, event, bwd=False, perf_model_class=None, kernel_time_us=None
+    ):
+        """Compute perf metrics for ``event``.
+
+        ``kernel_time_us`` overrides the measured time (default: the event's own
+        duration); it is used when one op is executed by several kernels.
+        """
         # Select the appropriate dictionary for FLOPS and memory functions
         perf_model_name = None
         if perf_model_class is None:
@@ -3648,7 +3657,11 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
         )
 
         work = op_work(perf_model, bwd)
-        busy_kernel_time = event[TraceEventUtils.TraceKeys.Duration]
+        busy_kernel_time = (
+            kernel_time_us
+            if kernel_time_us is not None
+            else event[TraceEventUtils.TraceKeys.Duration]
+        )
 
         dict_metrics = build_perf_metrics_dict(
             work.gflops, work.bytes_moved, busy_kernel_time
@@ -3663,6 +3676,66 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
 
         return dict_metrics
 
+    @staticmethod
+    def _op_execution_key(event):
+        """Identify the HLO op execution a kernel event belongs to.
+
+        All kernels launched for one execution of an HLO op share the process,
+        module, op name and scope range id.
+        """
+        args = event.get("args")
+        if not isinstance(args, dict):
+            return None
+        hlo_op = args.get("hlo_op")
+        scope = args.get("scope_range_id")
+        if hlo_op is None or scope is None:
+            return None
+        return (event.get("pid"), args.get("hlo_module"), hlo_op, scope)
+
+    @staticmethod
+    def _busy_time_us(events):
+        """Total time covered by the union of the events' [ts, ts + dur) spans."""
+        spans = sorted((e["ts"], e["ts"] + e["dur"]) for e in events)
+        total = 0.0
+        cur_start, cur_end = spans[0]
+        for start, end in spans[1:]:
+            if start > cur_end:
+                total += cur_end - cur_start
+                cur_start, cur_end = start, end
+            else:
+                cur_end = max(cur_end, end)
+        return total + cur_end - cur_start
+
+    def _get_op_execution_groups(self):
+        """Group the kernels of each modeled HLO op execution.
+
+        A custom call such as TE fused attention launches several kernels (RNG
+        setup, buffer fills, the main kernel) that all carry the op's HLO
+        metadata, and therefore the op's perf model. The perf model describes the
+        work of the whole op, so it must be compared against the time of all of
+        its kernels, not against each kernel separately.
+
+        Only kernels that resolve to the same (non-"rest") perf model are grouped,
+        so unrelated kernels sharing a scope (e.g. inside a command buffer) are
+        never merged. Returns {key: [kernel events]} for groups with >1 kernel.
+        """
+        if getattr(self, "_op_execution_groups", None) is None:
+            groups = defaultdict(list)
+            for event in self.tree.events:
+                if event.get("cat") != "kernel":
+                    continue
+                key = self._op_execution_key(event)
+                if key is None:
+                    continue
+                perf_model_name = JaxTreePerfAnalyzer.get_event_perf_model_name(event)
+                if perf_model_name == "rest":
+                    continue
+                groups[key + (perf_model_name,)].append(event)
+            self._op_execution_groups = {
+                key: events for key, events in groups.items() if len(events) > 1
+            }
+        return self._op_execution_groups
+
     def build_df_perf_metrics(
         self,
         events,
@@ -3676,6 +3749,7 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
         list_warn_non_zero_flops_and_zero_time = []
         list_warn_perf_metrics_failed = []
         list_no_bwd_events = []
+        op_execution_groups = self._get_op_execution_groups()
         for event in events:
             # update event metadata, required for perf model: perf_model_name, kernel names, args['Input Dims']
             event["kernel_details"] = [
@@ -3684,7 +3758,24 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
                     "dur": event["dur"],
                 }
             ]
+            kernel_time_us = None  # None: use the event's own duration
             perf_model_name = JaxTreePerfAnalyzer.get_event_perf_model_name(event)
+            op_key = self._op_execution_key(event)
+            op_kernels = (
+                op_execution_groups.get(op_key + (perf_model_name,))
+                if op_key is not None
+                else None
+            )
+            if op_kernels is not None:
+                # Several kernels execute this op: report one row for the op,
+                # anchored on its longest kernel and timed over all its kernels.
+                if event is not max(op_kernels, key=lambda e: e["dur"]):
+                    continue
+                op_kernels = sorted(op_kernels, key=lambda e: e["ts"])
+                event["kernel_details"] = [
+                    {"name": e["name"], "dur": e["dur"]} for e in op_kernels
+                ]
+                kernel_time_us = self._busy_time_us(op_kernels)
             dict_jax_metadata = JaxTreePerfAnalyzer.get_event_metadata(event)
             if not isinstance(event.get("args"), dict):
                 event["args"] = {}
@@ -3704,6 +3795,7 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
                         event,
                         bwd=bwd_flag,
                         perf_model_class=perf_model_class,
+                        kernel_time_us=kernel_time_us,
                     )
                 except Exception as e:
                     list_warn_perf_metrics_failed.append(event)
@@ -3727,7 +3819,7 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
                     "thread_name": self.tree.metadata.get(event["pid"], {})
                     .get(event["tid"], {})
                     .get("thread_name", "Unknown"),
-                    "dur": event["dur"],
+                    "dur": event["dur"] if kernel_time_us is None else kernel_time_us,
                     "cat": event["cat"],
                     "op category": event["gpu_kernel_op_cat"],
                     "perf model": perf_model_name,

@@ -432,6 +432,7 @@ class JaxAnalyses:
         events = TraceEventUtils.split_events_by_pid_tid(
             TraceEventUtils.non_metadata_events(all_profile_events)
         )
+        program_id = None
         if module_name is None:
             # extract the first module name from the XLA Modules thread.
             # xprof 2.23 names that derived row "XLA Modules - from #<stream>".
@@ -443,10 +444,16 @@ class JaxAnalyses:
                     TraceEventUtils.JaxSpecialThreads.XlaModules,
                 ),
             )
-            module_name = events[1][xla_module_thread][0][
+            module_event_name = events[1][xla_module_thread][0][
                 TraceEventUtils.TraceKeys.Name
-            ].split("(")[0]
-        hlo_ops = JaxProfileProcessor.process_protobuf_file(pb_file_name, module_name)
+            ]
+            module_name = module_event_name.split("(")[0]
+            program_match = re.fullmatch(r".+\((\d+)\)", module_event_name)
+            if program_match is not None:
+                program_id = program_match.group(1)
+        hlo_ops = JaxProfileProcessor.process_protobuf_file(
+            pb_file_name, module_name, program_id=program_id
+        )
         gemm_ops = JaxProfileProcessor.process_gemm_ops(hlo_ops)
         # the keys in gemm ops start with % while the keys in the events don't - strip out the %
         gemm_ops = dict((x[0][1:], x[1]) for x in gemm_ops.items())
