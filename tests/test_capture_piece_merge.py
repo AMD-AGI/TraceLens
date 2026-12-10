@@ -315,3 +315,82 @@ def test_merge_capture_trace_into_graph_skips_and_aborts(monkeypatch):
         graph_tree=tree,
     )
     assert result is None
+
+
+def _graph_kernel(name, stream):
+    return {"name": name, "args": {"stream": stream}}
+
+
+def _capture_launch(name):
+    return {"name": "hipLaunchKernel", "args": {"kernel": name}}
+
+
+def test_align_streams_tolerates_reorder_on_one_stream():
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("gemm_b", 1),
+        _graph_kernel("gate", 1),
+        _graph_kernel("norm", 1),
+    ]
+    capture = [_capture_launch(n) for n in ["gate", "gemm_a", "comm", "gemm_b", "norm"]]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [_c["args"]["kernel"] for _c in aligned] == [g["name"] for g in graph]
+
+
+def test_align_streams_rejects_kernel_missing_from_capture():
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("x", 1),
+    ]
+    capture = [_capture_launch(n) for n in ["gemm_a", "comm"]]
+
+    assert merge.align_streams(graph, capture) is None
+
+
+def test_align_streams_matches_mangled_graph_name():
+    mangled = "_ZN5aiter50fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128E.kd"
+    demangled = "aiter::fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128"
+    graph = [_graph_kernel(mangled, 1), _graph_kernel("comm", 2)]
+    capture = [_capture_launch(demangled), _capture_launch("comm")]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [c["args"]["kernel"] for c in aligned] == [demangled, "comm"]
+
+
+def test_alignment_matches_same_mangled_name_on_both_sides():
+    # bfloat16 (DF16b) decodes only on newer libstdc++; equal either way.
+    mangled = "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bEEvPT_"
+    graph = [_graph_kernel(mangled + ".kd", 1), _graph_kernel("comm", 2)]
+    capture = [_capture_launch(mangled), _capture_launch("comm")]
+
+    by_group = merge._align_graph_to_capture_by_group(capture, graph)
+    by_stream = merge.align_streams(graph, capture)
+
+    assert [g["name"] for g in by_group] == [mangled + ".kd", "comm"]
+    assert [c["args"]["kernel"] for c in by_stream] == [mangled, "comm"]
+
+
+def test_group_alignment_pairs_memset_dispatch_with_fill_kernel():
+    capture = [
+        _capture_launch("gemm_a"),
+        {"name": "hipMemsetAsync", "args": {}},
+        _capture_launch("norm"),
+    ]
+    graph = [
+        _graph_kernel("norm", 1),
+        _graph_kernel("__amd_rocclr_fillBufferUnAligned.kd", 1),
+        _graph_kernel("gemm_a", 1),
+    ]
+
+    aligned = merge._align_graph_to_capture_by_group(capture, graph)
+
+    assert [g["name"] for g in aligned] == [
+        "gemm_a",
+        "__amd_rocclr_fillBufferUnAligned.kd",
+        "norm",
+    ]
