@@ -151,20 +151,32 @@ _V4_SHAPE = [_V4_B, _V4_N, _V4_H, _V4_D]
 _V4_ELEMS = _V4_B * _V4_N * _V4_H * _V4_D
 
 
-def _v4_event(formats=(2, 2, 2), causal_block=None, qkv_shape=None, qkv_type=None):
-    concrete = [""] * 7 + [str(f) for f in formats] + ["0"] * 4 + ["0.0884"]
-    if causal_block is not None:
-        concrete += ["", "", str(causal_block), "1"]
-    scalars = len(concrete) - 7
+def _v4_event(
+    formats=(2, 2, 2),
+    causal_block=None,
+    qkv_shape=None,
+    qkv_type=None,
+    descale=None,
+    out=(_V4_SHAPE, "c10::BFloat16"),
+    lse=([], ""),
+    kv_splits=None,
+):
+    # Without a scale mode, aiter passes q, k and v in the descale slots.
+    qkv = (qkv_shape or _V4_SHAPE, qkv_type or "c10::BFloat16")
+    descale, mode = (descale, 5) if descale else (qkv, 0)
+    concrete = [""] * 7 + [str(f) for f in formats] + ["0"] + [str(mode)] * 3
+    concrete += ["0.0884"]
+    dims = [qkv[0]] * 3 + [descale[0]] * 3 + [out[0]] + [[]] * 8
+    types = [qkv[1]] * 3 + [descale[1]] * 3 + [out[1]] + ["Scalar"] * 8
+    if causal_block is not None or kv_splits is not None:
+        concrete += ["", "", str(causal_block or 0), str(kv_splits or 1)]
+        dims += [[], lse[0], [], []]
+        types += ["", lse[1], "Scalar", "Scalar"]
     return {
         "name": "aiter::_fmha_v4_fwd",
         "args": {
-            "Input Dims": [qkv_shape or _V4_SHAPE] * 3
-            + [[], [], [], _V4_SHAPE]
-            + [[]] * scalars,
-            "Input type": [qkv_type or "c10::BFloat16"] * 3
-            + ["", "", "", "c10::BFloat16"]
-            + ["Scalar"] * scalars,
+            "Input Dims": dims,
+            "Input type": types,
             "Concrete Inputs": concrete,
         },
     }
@@ -210,3 +222,35 @@ def test_aiter_fmha_v4_fwd_packed_mxfp4_reads_head_dim_from_output():
 def test_aiter_fmha_v4_fwd_mixed_formats_take_the_narrower_precision():
     model = aiter__fmha_v4_fwd(_v4_event(formats=(3, 3, 2)))
     assert model.get_compute_precision() == "fp8"
+
+
+def test_aiter_fmha_v4_fwd_counts_mx_block_scales():
+    packed = [_V4_B, _V4_N, _V4_H, _V4_D // 2]
+    scales = [_V4_B, _V4_N, _V4_H, _V4_D // 32]
+    model = aiter__fmha_v4_fwd(
+        _v4_event(
+            formats=(9, 9, 9),
+            qkv_shape=packed,
+            qkv_type="c10::Byte",
+            descale=(scales, "c10::Float8_e8m0fnu"),
+        )
+    )
+    # One E8M0 scale per 32 elements of each of Q, K and V.
+    unscaled = _V4_ELEMS * (0.5 + 2) + _V4_ELEMS * (0.5 + 0.5)
+    assert model.bytes() == unscaled + 3 * _V4_ELEMS // 32
+
+
+def test_aiter_fmha_v4_fwd_counts_kv_split_partials():
+    splits = 2
+    partials = [_V4_B * splits, _V4_N, _V4_H, _V4_D]
+    lse = [_V4_B * splits, _V4_H, _V4_N]
+    model = aiter__fmha_v4_fwd(
+        _v4_event(
+            out=(partials, "c10::Float"),
+            lse=(lse, "c10::Float"),
+            kv_splits=splits,
+        )
+    )
+    # FP32 partial outputs and LSE rows, one set per split.
+    qkv = 3 * _V4_ELEMS * 2
+    assert model.bytes() == qkv + splits * (_V4_ELEMS + _V4_H * _V4_N) * 4
