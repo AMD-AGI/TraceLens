@@ -3786,7 +3786,7 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
                 perf_model_class=perf_model_class,
                 kernel_time_us=kernel_time_us,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(
                 f"\nException occurred when computing perf metrics for Event: \n\n {event}"
             )
