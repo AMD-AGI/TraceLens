@@ -48,6 +48,8 @@ _GDN_OPS = {
     "atom_flydsl_gdr_decode": "aiter::linear_attention_with_output_base",
 }
 
+_TOPK_SOFTMAX_TRACE_NAME = "aiter::_topk_softmax"
+
 
 def _write(path, header, rows):
     with open(path, "w", newline="") as f:
@@ -817,6 +819,35 @@ def test_traced_dims_map_onto_harness_args(
 def test_comment_describes_the_ratio_band(fields, comment):
     (row,) = _enrich_results([_row("rms_norm", **fields)])
     assert row["comment"] == comment
+
+
+def test_aiter_topk_softmax_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _TOPK_SOFTMAX_TRACE_NAME,
+        input_dims=[
+            (32, 10),
+            (32, 10),
+            (32, 10),
+            (32, 512),
+            (0,),
+            (),
+            (),
+            (),
+        ],
+        input_types=[
+            "float",
+            "int",
+            "int",
+            "c10::BFloat16",
+            "float",
+            "Scalar",
+            "Scalar",
+            "",
+        ],
+        input_strides=None,
+        concrete_inputs=["", "", "", "", "", "True", "0", ""],
+    )
+    assert (flops, nbytes, precision) == (167488, 36608, "fp32")
 
 
 _GDN_PACKED_DECODE_TRACE_NAME = (
