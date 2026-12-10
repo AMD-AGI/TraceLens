@@ -106,6 +106,22 @@ def test_launch_outside_cut_run_batch_maps_to_its_step_label():
     ]
 
 
+def test_launch_belongs_only_to_innermost_root():
+    # run_batch wraps the spec-decode roots; each launch is merged once.
+    run_batch = _span(1, "scheduler.run_batch", 0, 1000)
+    draft = _span(2, "draft", 10, 100)
+    draft_launch = _span(3, "hipGraphLaunch", 20, 10)
+    verify = _span(4, "step[VERIFY bs=2 forward_id=9]", 200, 100)
+    verify_launch = _span(5, "hipGraphLaunch", 220, 10)
+    events = [run_batch, draft, draft_launch, verify, verify_launch]
+    root_map = build_execution_graph_root_map(SimpleNamespace(events=events))
+    assert [(r[UID], [g[UID] for g in gs]) for r, gs in root_map] == [
+        (1, []),
+        (2, [3]),
+        (4, [5]),
+    ]
+
+
 def test_step_annotations_keep_only_cpu_labels():
     cpu = _span(1, "step[VERIFY bs=8 forward_id=4]", 0, 100)
     gpu = dict(cpu, **{UID: 2, "cat": "gpu_user_annotation"})

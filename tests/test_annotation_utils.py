@@ -955,8 +955,29 @@ def test_spec_decode_role():
     assert spec_decode_role("step[TARGET_VERIFY bs=7]") == SPEC_ROLE_TARGET
     assert spec_decode_role("draft") == SPEC_ROLE_DRAFTER
     assert spec_decode_role("draft_extend") == SPEC_ROLE_DRAFTER_EXTEND
-    assert spec_decode_role("step[DRAFT bs=32]") is None
+    assert spec_decode_role("step[DRAFT bs=32]") == SPEC_ROLE_DRAFTER
+    assert spec_decode_role("step[DRAFT bs=1 toks=1362]") is None
     assert spec_decode_role("step[DECODE bs=32]") is None
+
+
+DFLASH_DRAFT = "step[DRAFT bs=1 g_sq=8 g_sqsq=64 g_sqsk=16512 g_sk=2064 forward_id=7]"
+DFLASH_VERIFY = (
+    "step[VERIFY bs=1 g_sq=8 g_sqsq=64 g_sqsk=1335040 g_sk=166880 forward_id=47]"
+)
+
+
+def test_draft_step_is_drafter_root_without_stage_spans():
+    # DFlash / DSpark: the drafter graph replays under step[DRAFT], no draft span.
+    events = [_span(DFLASH_DRAFT, ts=0), _span(DFLASH_VERIFY, ts=20)]
+    roots = find_spec_decode_annotations(events)
+    assert [e["name"] for e in roots] == [DFLASH_DRAFT, DFLASH_VERIFY]
+    assert spec_decode_batch_sizes(roots) == [(1,), (1,)]
+
+
+def test_draft_step_is_not_a_root_beside_stage_spans():
+    # EAGLE / MTP: draft owns the drafter graph replays.
+    events = [_span("step[DRAFT bs=32]", ts=0), _span("draft", ts=1)]
+    assert [e["name"] for e in find_spec_decode_annotations(events)] == ["draft"]
 
 
 def test_find_spec_decode_annotations_coexists_with_detailed_tier():
