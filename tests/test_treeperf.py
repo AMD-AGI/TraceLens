@@ -2164,6 +2164,18 @@ class TestJaxOpExecutionRoofline:
         assert bool(df.loc[0, "param: causal"]) is True
         assert by_causal[True] == pytest.approx(by_causal[False] / 2)
 
+    @pytest.mark.parametrize(
+        "mask_type, upper_bound",
+        [(0, False), (2, False), (4, False), (1, True), (3, True), (5, True)],
+    )
+    def test_padding_mask_marks_work_as_upper_bound(self, mask_type, upper_bound):
+        # Padding masks take the real sequence lengths from runtime data, so the
+        # work computed from the compile-time shapes is only an upper bound.
+        kernel = _te_attn_kernel(1, "k", ts=0, dur=100, mask_type=mask_type)
+        analyzer = _jax_analyzer_with_kernels([kernel])
+        df = analyzer.build_df_perf_metrics([kernel])
+        assert bool(df.loc[0, "param: work_is_upper_bound"]) is upper_bound
+
     def test_te_mask_type_is_propagated_to_event_args(self):
         event = _te_attn_kernel(1, "k", ts=0, dur=1, mask_type=3)
         meta = JaxTreePerfAnalyzer.parse_te_fused_attn_metadata(event)
