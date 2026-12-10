@@ -628,13 +628,28 @@ class SparseMLAAttention(InferenceAttention):
             return None
         return self.param_details["pairs"] * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
 
+    def _sparse_bpe(self, bytes_per_element, kv_bytes_per_element):
+        """(bpe_q, bpe_kv, bpe_out). An explicit ``bytes_per_element`` sets every
+        tensor's width and ``kv_bytes_per_element`` overrides only the KV width
+        (the ``SDPA`` rule); unset, each width comes from its traced dtype."""
+        p = self.param_details
+        if bytes_per_element is not None:
+            bpe_q = bpe_out = bpe_kv = bytes_per_element
+        else:
+            bpe_q = name2bpe(p.get("dtype_Q"))
+            bpe_kv = name2bpe(p.get("dtype_KV"))
+            bpe_out = name2bpe(p.get("dtype_out"))
+        if kv_bytes_per_element is not None:
+            bpe_kv = kv_bytes_per_element
+        return bpe_q, bpe_kv, bpe_out
+
     def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
         p = self.param_details
         if p.get("_no_perf"):
             return None
-        bpe_q = bytes_per_element or name2bpe(p.get("dtype_Q"))
-        bpe_kv = kv_bytes_per_element or name2bpe(p.get("dtype_KV"))
-        bpe_out = name2bpe(p.get("dtype_out"))
+        bpe_q, bpe_kv, bpe_out = self._sparse_bpe(
+            bytes_per_element, kv_bytes_per_element
+        )
         if None in (bpe_q, bpe_kv, bpe_out, p["index_bytes"]):
             return None
         return (
@@ -840,7 +855,7 @@ class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
         # The base reads d_h_qk elements per KV row; a scaled row is wider.
         p = self.param_details
         extra = p["kv_row_width"] - self.d_h_qk
-        bpe_kv = kv_bytes_per_element or name2bpe(p["dtype_KV"])
+        _, bpe_kv, _ = self._sparse_bpe(bytes_per_element, kv_bytes_per_element)
         return total + p["kv_rows"] * extra * bpe_kv
 
     def get_compute_precision(self):
