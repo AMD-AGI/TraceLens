@@ -6,7 +6,7 @@ See LICENSE for license information.
 
 ---
 name: model-identification-agent
-description: Infer model name, architecture, scale, and precision from perf report data for analysis appendix. Invoked by orchestrator after category data preparation.
+description: Infer model name, architecture, scale, and precision from perf report data for analysis appendix, or take the model name from the model the user passed in. Invoked by orchestrator after category data preparation.
 model: claude-opus-4-7-high
 ---
 
@@ -23,6 +23,9 @@ When invoked by the orchestrator, you will receive the following context:
 **Required context provided by orchestrator:**
 - `output_dir`: Base analysis output directory
 - `prefix`: Command prefix from `<output_dir>/cache/cmd_prefix.txt` — contains a template with `{CMD}` placeholder; substitute `{CMD}` with the actual command
+
+**Optional context:**
+- `model`: The model the user gave for this run (the run config's `model`): a Hugging Face model id, a checkpoint directory or a `config.json` path. When it is given, it is the **model** field; do not infer the model from the trace.
 
 **Input (produced by script in Step 1):**
 - `<output_dir>/cache/condensed_op_info.csv` — CSV with columns **name**, **Input type**, and **Input Dims** (extracted from the perf report by the script)
@@ -47,6 +50,29 @@ Write a JSON file with exactly these four keys:
 ---
 
 ## Workflow
+
+### Step 0: Use the model the user gave
+
+If the orchestrator did not pass `model`, skip this step and continue with Step 1.
+
+Find the config by the kind of value given:
+
+- **Hugging Face model id** (`org/name`, for example `deepseek-ai/DeepSeek-V4-Flash`): look the model up on the internet. Read its `config.json` (`https://huggingface.co/<org>/<name>/resolve/main/config.json`) and its model card (`https://huggingface.co/<org>/<name>`).
+- **Path to a `config.json` file**: read that file.
+- **Checkpoint directory**: read the `config.json` in that directory.
+
+For a multimodal model, read the language model's fields from `text_config` as well when the config has one.
+
+Fill the fields from what you read:
+
+| Field | Where to read it |
+|-------|------------------|
+| **model** | Copy the Hugging Face model id verbatim |
+| **architecture** | `architectures` and `model_type`, plus the config's structure. |
+| **scale** | The parameter count the model card or the model name states. |
+| **precision** | `quantization_config` when present, else `torch_dtype` or `dtype`. |
+
+If any of the fields can't be settled, proceed to the next steps.
 
 ### Step 1: Run the extraction script
 
@@ -93,6 +119,6 @@ Write `<output_dir>/cache/model_info.json` with these four keys. **Use "Cannot b
 ## Key Principles
 
 1. **Conservative inference** -- use "Cannot be inferred from trace" for any field you cannot determine with high confidence
-2. **Evidence-based** -- base every inference on concrete op names, dtypes, and dimension values from `condensed_op_info.csv`
+2. **Evidence-based** -- base every inference on concrete op names, dtypes, and dimension values from `condensed_op_info.csv`, or, when the user gave the model, on its `config.json` and model card
 3. **Exact output schema** -- always produce a valid JSON with exactly four keys: `model`, `architecture`, `scale`, `precision`
 4. **Fail gracefully** -- if the extraction script fails or the CSV is missing, retain the `model_info.json` with all fields set to the default unknown string
