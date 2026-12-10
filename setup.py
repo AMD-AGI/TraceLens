@@ -114,6 +114,10 @@ def _extras_require():
         "jax": [
             "xprof==2.23.2",  # Current release; still writes HLO sidecars.
             "protobuf>=6.33.5",  # Minimum pulled in with xprof; protobuf 7 works.
+            # Reads HLO op_name scopes for TraceLens_generate_trace_diff_jax. Only
+            # validated with jaxlib 0.12.1; without it the diff still runs, matching
+            # ops by signature alone.
+            "jaxlib",
         ],
         "comparative": [
             "slodels[openai,anthropic,google-genai]",
@@ -196,6 +200,7 @@ setup(
     entry_points={
         "console_scripts": [
             "TraceLens_generate_perf_report_jax = TraceLens.Reporting.generate_perf_report_jax:main",
+            "TraceLens_generate_trace_diff_jax = TraceLens.Reporting.generate_trace_diff_jax:main [jax]",
             "TraceLens_generate_perf_report_pytorch = TraceLens.Reporting.generate_perf_report_pytorch:main",
             "TraceLens_generate_perf_report_pytorch_inference = TraceLens.Reporting.generate_perf_report_pytorch_inference:main",
             "TraceLens_generate_perf_report_from_config = TraceLens.Reporting.generate_perf_report_from_config:main",
