@@ -42,7 +42,7 @@ usage() {
     echo "  the complete speculative-drafter serving step."
     echo ""
     echo "  Base images default to vllm/vllm-openai-rocm:v0.<minor>.0; v14-v16 and v20 use"
-    echo "  rocm/vllm-dev preview images and v33-v34 the -rocm100 tags. Pass --base-image to"
+    echo "  rocm/vllm-dev preview images and v33-v35 the -rocm100 tags. Pass --base-image to"
     echo "  override any of them."
     echo ""
     echo "Examples:"
@@ -72,7 +72,7 @@ case "${MINOR}" in
     15) BASE_IMAGE="rocm/vllm-dev:preview_releases_rocm_v0.15.0_20260130" ;;
     16) BASE_IMAGE="rocm/vllm-dev:preview_rocm70_releases_rocm_v0.16.0_20260223" ;;
     20) BASE_IMAGE="rocm/vllm-dev:preview_v0.20.0_20260429" ;;
-    33|34) BASE_IMAGE="vllm/vllm-openai-rocm:v0.${MINOR}.0-rocm100" ;;
+    33|34|35) BASE_IMAGE="vllm/vllm-openai-rocm:v0.${MINOR}.0-rocm100" ;;
     *) BASE_IMAGE="vllm/vllm-openai-rocm:v0.${MINOR}.0" ;;
 esac
 
