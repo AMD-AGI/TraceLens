@@ -2417,6 +2417,86 @@ class sglang_hc_combine_split(_MHCBase):
         )
 
 
+class sglang_hc_combine(sglang_hc_combine_split):
+    """
+    Performance model for sglang_profiler::hc_combine_hc_combine.
+
+    Reference implementation:
+        sglang/python/sglang/kernels/jit/csrc/elementwise/hc_combine.cuh
+        (HcCombineKernel: hc_combine_kernel)
+        sglang/python/sglang/kernels/ops/elementwise/hc_combine.py (hc_combine)
+
+    Single-kernel (non-split) HyperConnection gated-residual combine. One CTA
+    handles one token row: phase 1 reduces the n gate dots over the full n*C
+    row in fp32, phase 2 streams the n*C output elements. Unlike the split
+    variant the gate dots stay in registers/shared memory, so there is no fp32
+    partials buffer.
+
+        a[c] = 2 * sigmoid(dot(normed, weight[c]) / n)
+        out[c] = residual[c] + a[c] * block_output
+
+    Signature:
+        def hc_combine(
+            block_output: torch.Tensor,     # [0] input, bf16/fp16 [M, C]
+            residual: torch.Tensor,         # [1] input, bf16/fp16 [M, n*C]
+            normed_residual: torch.Tensor,  # [2] input, bf16/fp16 [M, n*C]
+            inject_weight: torch.Tensor,    # [3] input, bf16/fp16 [n, n*C]
+            hc_count: int,                  # n, = inject_weight shape[0]
+            hidden_size: int,               # C, = block_output shape[1]
+            out: Optional[torch.Tensor] = None,  # in-place output [M, n*C]
+        ) -> torch.Tensor
+
+    Options:
+        Dtypes: bf16, fp16 (the kernel asserts a 2-byte element type); this
+            model covers both. Shape variant: the split kernel used for small
+            batches (block_output rows <= 32) is a separate op
+            (sglang_hc_combine_split); this model covers the non-split path.
+
+    Expected Input Dims from trace:
+        [0] block_output    (M, C)
+        [1] residual        (M, n*C)
+        [2] normed_residual (M, n*C)
+        [3] inject_weight   (n, n*C)
+
+    Expected Input type from trace:
+        [bf16, bf16, bf16, bf16]
+
+    Roofline -- FLOPs:
+        2 * M * n * C * (n + 1)
+        Counts: the n gate dots over the n*C row (2 flops/elem) and the n*C
+        fused multiply-add apply (2 flops/elem). Leaves out: the per
+        (row, stream) sigmoid.
+
+    Roofline -- bytes moved:
+        read_block_output = M * C * bpe
+        read_residual     = M * n * C * bpe
+        read_normed       = M * n * C * bpe
+        read_weight       = n * n * C * bpe
+        write_out         = M * n * C * bpe
+        Total = read_block_output + read_residual + read_normed
+                + read_weight + write_out
+
+    Notes:
+        get_param_details and flops are inherited from
+        sglang_hc_combine_split; only the bytes differ (no partials buffer).
+        bpe is the bf16/fp16 element width. Math accumulates in fp32, a vector
+        (not matrix) op.
+    """
+
+    def bytes(self):
+        if self.bpe_in is None or not self.M:
+            return None
+        if not dense_counted_tensor(self.event, (0, 1, 2, 3)):
+            return None
+        row = self.n * self.C * self.bpe_in
+        read_block_output = self.M * self.C * self.bpe_in
+        read_residual = self.M * row
+        read_normed = self.M * row
+        read_weight = self.n * row
+        write_out = self.M * row
+        return read_block_output + read_residual + read_normed + read_weight + write_out
+
+
 class topk_softplus(_MHCBase):
     """
     Performance model for aiter::topk_softplus.

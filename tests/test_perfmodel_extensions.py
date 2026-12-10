@@ -73,6 +73,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     gemm_afp4wfp4,
     mhc_fused_post_pre_gemm_sqrsum,
     mhc_post,
+    sglang_hc_combine,
     sglang_hc_combine_split,
     mhc_pre_big_fuse_rmsnorm,
     mhc_pre_gemm_sqrsum,
@@ -4083,6 +4084,55 @@ class TestPerfModelExtensionsCoverage:
         assert (
             get_pseudo_op_mappings()["sglang_profiler::hc_combine_hc_combine_split"]
             is sglang_hc_combine_split
+        )
+
+    def test_sglang_hc_combine(self):
+        # Non-split path: M > 32 rows, C=2560, n=4.
+        event = {
+            "args": {
+                "Input Dims": [
+                    (128, 2560),
+                    (128, 10240),
+                    (128, 10240),
+                    (4, 10240),
+                    (),
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["Scalar"],
+                "Input Strides": [(2560, 1), (10240, 1), (10240, 1), (10240, 1), ()],
+            }
+        }
+        model = sglang_hc_combine(event)
+        assert model.flops() == 2 * 128 * 4 * 2560 * 5
+        assert model.bytes() == (128 * 2560 * 2 + 3 * 128 * 10240 * 2 + 4 * 10240 * 2)
+        assert model.get_compute_precision() == "bf16"
+        assert model.get_maf_type() == "vector"
+        assert model.category == "mHC"
+
+        fp16 = {
+            "args": {
+                "Input Dims": event["args"]["Input Dims"],
+                "Input type": ["c10::Half"] * 4 + ["Scalar"],
+                "Input Strides": event["args"]["Input Strides"],
+            }
+        }
+        assert sglang_hc_combine(fp16).bytes() == model.bytes()
+
+        gapped = {
+            "args": {
+                "Input Dims": event["args"]["Input Dims"],
+                "Input type": event["args"]["Input type"],
+                "Input Strides": [(2560, 1), (20480, 1), (10240, 1), (10240, 1), ()],
+            }
+        }
+        assert sglang_hc_combine(gapped).flops() == model.flops()
+        assert sglang_hc_combine(gapped).bytes() is None
+
+        missing = sglang_hc_combine({"args": {"Input Dims": [(128, 2560)]}})
+        assert missing.flops() is None
+        assert missing.bytes() is None
+        assert (
+            get_pseudo_op_mappings()["sglang_profiler::hc_combine_hc_combine"]
+            is sglang_hc_combine
         )
 
     def test_misc_extension_ops(self):
