@@ -7567,6 +7567,51 @@ class TestGlm52DsaPerfModels:
         assert model.flops() == 32 * 16 * 2 * (576 + 512)
         assert model.bytes() is None
 
+    def test_sparse_mla_decode_launcher_registered_and_parsed(self):
+        """The shape profiler records every triton_sparse_mla_decode_splitk call
+        under one name (no ``__6t`` arity suffix), with 10 args whose optional
+        workspaces are ''; the model reads only the first four."""
+        from TraceLens.PerfModel.extensions.pseudo_ops_perf_utils import (
+            _get_attention_mappings,
+        )
+
+        name = "launcher_shapes::triton_sparse_mla_decode_splitk"
+        assert _get_attention_mappings()[name] is aext.sglang_triton_sparse_mla_fwd
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [
+                    [2, 16, 512],
+                    [2, 16, 64],
+                    [1000, 1, 576],
+                    [2, 1, 8],
+                    [],
+                    [],
+                    [],
+                    [],
+                    [],
+                    [],
+                ],
+                "Input type": [
+                    self.FP8,
+                    self.FP8,
+                    self.FP8,
+                    "int",
+                    "Scalar",
+                    "Scalar",
+                    "",
+                    "",
+                    "Scalar",
+                    "",
+                ],
+            },
+            "annotation": _sglang_step(2, 100, requests=2),
+        }
+        model = aext.sglang_triton_sparse_mla_fwd(event)
+        assert model.param_details["pairs"] == 2 * 8
+        assert model.flops() == 2 * 8 * 16 * 2 * (576 + 512)
+        assert model.bytes() is not None
+
     def test_sparse_mla_malformed_dims_is_no_perf(self):
         event = {"args": {"Input Dims": [[4, 16]], "Input type": [self.FP8]}}
         model = aext.sglang_triton_sparse_mla_fwd(event)

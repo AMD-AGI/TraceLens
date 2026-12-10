@@ -708,10 +708,16 @@ class pa_sparse_prefill_opus_fwd(SparseMLAAttention):
 
 class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
     """
-    Performance model for launcher_shapes::_triton_sparse_mla_fwd_splitk.
+    Performance model for launcher_shapes::_triton_sparse_mla_fwd_splitk and
+    launcher_shapes::triton_sparse_mla_decode_splitk.
 
     Reference implementation:
         python/sglang/srt/layers/attention/dsa/triton_sparse_mla.py
+        python/sglang/srt/layers/attention/dsa/triton_sparse_mla_decode.py
+
+    triton_sparse_mla_decode_splitk (EAGLE draft decode) takes the same first
+    four inputs and always runs split-K + reduce; its trailing args (kv_splits
+    and the optional split-K workspaces) are not read.
 
     DSA sparse MLA attention: every query row attends only the KV slots its top-k
     index list selects. Each selected slot is one shared MLA latent row (no KV

@@ -84,7 +84,7 @@ def _get_attention_mappings():
         "sgl_kernel::fast_topk_transform_fused": attention_perf_model_extensions.sgl_kernel_fast_topk_transform_fused,
         # SGLang DSA (GLM-5.2) launchers recorded by the generic shape profiler
         "launcher_shapes::_triton_sparse_mla_fwd_splitk": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
-        "launcher_shapes::triton_sparse_mla_decode_splitk__6t": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
+        "launcher_shapes::triton_sparse_mla_decode_splitk": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
         "launcher_shapes::fp8_mqa_logits": attention_perf_model_extensions.sglang_fp8_mqa_logits,
         "launcher_shapes::Gfx950FusedIndexer_run": attention_perf_model_extensions.sglang_gfx950_fused_indexer,
         "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
