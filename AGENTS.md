@@ -19,6 +19,7 @@ traces, and drives an agentic optimization report.
 | Topic | Source of truth |
 |---|---|
 | Overview, capabilities, supported formats | [`docs/what-is-tracelens.md`](docs/what-is-tracelens.md) |
+| End-to-end sample flow: collect a trace, analyze it | [`TraceLens/Agent/Walkthroughs/README.md`](TraceLens/Agent/Walkthroughs/README.md) |
 | Module architecture, per-module guides | [`README.md`](README.md) § Documentation, [`docs/`](docs/) |
 | Dev setup, branch and commit style, updating references | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 

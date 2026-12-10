@@ -33,7 +33,9 @@ from TraceLens.PerfModel.extensions.custom_collectives_perf_model_extensions imp
     custom_ar_qr_all_reduce,
     sgl_kernel_all_reduce_reg,
     sgl_kernel_qr_all_reduce,
+    record_param_comms_all_reduce,
     sgl_kernel_reg_all_gather_into_tensor,
+    vllm_all_reduce,
 )
 from TraceLens.PerfModel.extensions.moe_perf_model_extensions import (
     BiasedGroupedTopk,
@@ -61,6 +63,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     aiter_gelu_tanh_and_mul,
     aiter_rope_cached_positions_2c_fwd_impl,
     aiter_silu_and_mul,
+    aiter_topk_softmax,
     batched_gemm_a16wfp4,
     batched_gemm_a8w8,
     fused_flatten_mxfp4_quant,
@@ -70,6 +73,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     gemm_afp4wfp4,
     mhc_fused_post_pre_gemm_sqrsum,
     mhc_post,
+    sglang_hc_combine,
     sglang_hc_combine_split,
     mhc_pre_big_fuse_rmsnorm,
     mhc_pre_gemm_sqrsum,
@@ -139,6 +143,7 @@ from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     sgl_kernel_fast_topk_transform_fused,
     sgl_kernel_deepseek_v4_topk_transform_512,
     sgl_kernel_fast_topk,
+    sglang_gdn_packed_decode,
     fused_k_norm_rope_q_flashmla,
     vllm_unified_mla_attention_with_output,
 )
@@ -183,6 +188,42 @@ MOE_FUSED_EVENT = {
 }
 
 
+_GDN_PACKED_DECODE_OP = (
+    "sglang_profiler::" "fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def _gdn_packed_decode_event(
+    B=32,
+    H=2,
+    HV=8,
+    K=128,
+    V=128,
+    slots=2523,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of the packed decode call."""
+    bf16, fp32 = "c10::BFloat16", "float"
+    return {
+        "name": _GDN_PACKED_DECODE_OP,
+        "args": {
+            "Input Dims": dims
+            or [
+                (B, 2 * H * K + HV * V),
+                (B, HV),
+                (B, HV),
+                (HV,),
+                (HV,),
+                (slots, HV, V, K),
+                (B, 1, HV, V),
+                (B,),
+            ],
+            "Input type": types or [bf16, bf16, bf16, fp32, bf16, fp32, bf16, "int"],
+        },
+    }
+
+
 class TestPseudoOpsPerfUtils:
     def test_get_pseudo_op_mappings_covers_extension_modules(self):
         mappings = get_pseudo_op_mappings()
@@ -190,6 +231,7 @@ class TestPseudoOpsPerfUtils:
         assert mappings.keys() == utils_mappings.keys()
         assert mappings["pseudo_op::moe_aiter_fused_1stage"] is moe_aiter_fused_1stage
         assert mappings["aiter::rms_norm"] is aiter_rms_norm
+        assert mappings["aiter::_topk_softmax"] is aiter_topk_softmax
         assert mappings["vllm::gdn_attention_core"] is gdn_attention_core
         assert mappings["aiter::gemm_a8w8_blockscale_ck"] is gemm_a8w8_blockscale
         assert mappings["_C_custom_ar::all_reduce"] is custom_ar_all_reduce
@@ -206,7 +248,12 @@ class TestPseudoOpsPerfUtils:
             is sgl_kernel_deepseek_v4_topk_transform_512
         )
         assert mappings["sgl_kernel::fast_topk"] is sgl_kernel_fast_topk
+        assert mappings[_GDN_PACKED_DECODE_OP] is sglang_gdn_packed_decode
         assert mappings["fused_k_norm_rope_q_flashmla"] is fused_k_norm_rope_q_flashmla
+        assert (
+            mappings["hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"]
+            is aext.sparse_gqa
+        )
         assert (
             mappings["hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"]
             is aext.mla_decode_v4_stage2_asm
@@ -220,6 +267,10 @@ class TestPseudoOpsPerfUtils:
             category_only["aiter::fused_dynamic_mxfp4_quant_moe_sort_hip"] == "MoE_aux"
         )
         assert category_only["aiter::indexer_score_topk"] == "InferenceAttention"
+        assert (
+            "hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"
+            not in category_only
+        )
         assert (
             "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)"
             not in category_only
@@ -263,6 +314,128 @@ class TestFusedMoEHelpers:
 
 
 class TestMoeExtensions:
+    def test_compact_a4_experts(self):
+        dims = [
+            [8, 4096],
+            [8, 8],
+            [32, 8192, 2048],
+            [32, 4096, 2048],
+            [32, 8192, 128],
+            [32, 4096, 128],
+            [8, 2048],
+            [8, 128],
+        ]
+        types = ["c10::BFloat16", "int"] + ["unsigned char"] * 6
+        # Resolves at the launcher cpu-op level (whole op, one row) -- not the
+        # per-kernel ``->_expert_a4`` row.
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        cpu_name = "launcher_shapes::compact_a4_experts"
+        assert resolve_perf_model_class(cpu_name).__name__ == "compact_a4_experts"
+        assert (
+            resolve_perf_model_class(cpu_name + "->_expert_a4 (Synthetic Op)") is None
+        )
+        event = {"name": cpu_name, "args": {"Input Dims": dims, "Input type": types}}
+        m = moe_ext.compact_a4_experts(event)
+        # num_rows = 8*8 = 64; up (2*inter=8192) + down (inter=4096) over hidden=4096
+        assert m.flops() == 2 * 64 * 4096 * (8192 + 4096)
+        assert m.get_compute_precision() == "fp4"
+        assert m.get_maf_type() == "matrix"
+        # Whole-op bytes = route_quant + both expert GEMMs; per-expert weights
+        # discounted to the active experts. num_experts is scaled x8 (temporary
+        # EP=8 hardcode) -> global 256, top_k 8 -> E_active frac ~0.224, so the
+        # weight-dominated total is ~193 MB.
+        assert 185e6 < m.bytes() < 200e6
+
+    def test_mfma_moe1_silu_mul(self):
+        from TraceLens.PerfModel.torch_op_mapping import (
+            categorize_torch_op,
+            resolve_perf_model_class,
+        )
+
+        # The stage-1 kernel is isolated under pseudo_op::mfma_moe1_silu_mul,
+        # which inherits run_a4w4's shapes: x(num_tokens,hidden),
+        # scores/ids(num_tokens,top_k), norm_weight(hidden).
+        name = "pseudo_op::mfma_moe1_silu_mul"
+        assert resolve_perf_model_class(name).__name__ == "mfma_moe1_silu_mul"
+        assert categorize_torch_op({"name": name}) == "MoE_unfused"
+        # run_a4w4 itself is the whole MoE, so it must not take the stage-1 model,
+        # and the raw kernel row is no longer matched.
+        assert resolve_perf_model_class("launcher_shapes::run_a4w4") is None
+        assert (
+            resolve_perf_model_class(
+                "launcher_shapes::run_a4w4->"
+                "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1_fp4q_sort_async_v33"
+                " (Synthetic Op)"
+            )
+            is None
+        )
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [[1362, 4096], [1362, 8], [1362, 8], [4096]],
+                "Input type": ["c10::BFloat16", "float", "int", "c10::BFloat16"],
+            },
+        }
+        m = moe_ext.mfma_moe1_silu_mul(event)
+        assert isinstance(m, moe_ext.MoEStage1)
+        pd = m.param_details
+        assert pd["num_tokens"] == 1362 * 8  # routed rows
+        assert pd["hidden_dim"] == 4096
+        assert pd["inter_dim"] == 4096
+        # stage-1 gate+up (gated): 2 * rows * hidden * (2*inter)
+        assert m.flops() == 2 * (1362 * 8) * 4096 * (2 * 4096)
+        # UnfusedMoE_Up bytes (fp4 act/weights, bf16 out) + e8m0 scales on the
+        # activations and the active experts' gate+up weights.
+        rows, K, N, E = 1362 * 8, 4096, 4096, 32
+        e_active = E * (1 - ((E - 1) / E) ** rows)
+        base = moe_ext.UnfusedMoE_Up.bytes_func(rows, K, N, E, 1, True, 0.5, 0.5, 2)
+        scales = (rows * K + e_active * 2 * K * N) / 32
+        assert m.bytes() == pytest.approx(base + scales)
+        assert m.get_compute_precision() == "fp4"
+        assert m.get_maf_type() == "matrix"
+        with pytest.raises(NotImplementedError):
+            m.flops_bwd()
+
+    def test_mfma_moe1_silu_mul_no_dims_abstains(self):
+        m = moe_ext.mfma_moe1_silu_mul({"args": {"Input Dims": None}})
+        assert m.flops() is None
+        assert m.bytes() is None
+        assert m.get_compute_precision() is None
+
+    def test_moe_stage1_base(self):
+        # Both stage-1 models share MoEStage1's FLOPs / bytes; only the arg
+        # parsing differs. The base itself has no arg layout.
+        assert issubclass(moe_ext.moe_flydsl_stage1, moe_ext.MoEStage1)
+        assert issubclass(moe_ext.mfma_moe1_silu_mul, moe_ext.MoEStage1)
+        with pytest.raises(NotImplementedError):
+            moe_ext.MoEStage1({"args": {}})
+
+        class _Stage1(moe_ext.MoEStage1):
+            @staticmethod
+            def get_param_details(event):
+                return dict(
+                    num_tokens=16,
+                    hidden_dim=2048,
+                    inter_dim=1024,
+                    num_experts=4,
+                    topk=2,
+                    gated=False,
+                    input_bpe=2,
+                    weight_bpe=2,
+                    output_bpe=2,
+                    compute_dtype="c10::BFloat16",
+                )
+
+        m = _Stage1({})
+        assert m.flops() == 2 * 16 * 2048 * 1024 * 2  # not gated
+        assert m.bytes() == moe_ext.UnfusedMoE_Up.bytes_func(
+            16, 2048, 1024, 4, 2, False, 2, 2, 2
+        )  # no scale_block -> no scale bytes
+        assert m.get_compute_precision() == "bf16"
+        with pytest.raises(NotImplementedError):
+            m.bytes_bwd()
+
     def test_moe_aiter_fused_1stage_constructs_and_estimates(self):
         model = moe_aiter_fused_1stage(MOE_FUSED_EVENT)
         details = model.param_details
@@ -303,6 +476,154 @@ class TestMoeExtensions:
         assert model.get_maf_type() == "vector"
 
 
+def _topk_softmax_event(
+    M=32,
+    E=512,
+    k=10,
+    S=0,
+    dtype="c10::BFloat16",
+    need_renorm="True",
+    concrete=True,
+    strides=None,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of aiter::_topk_softmax."""
+    args = {
+        "Input Dims": dims
+        or [(M, k + S), (M, k), (M, k), (M, E + S), (0,), (), (), ()],
+        "Input type": types
+        or ["float", "int", "int", dtype, "float", "Scalar", "Scalar", ""],
+    }
+    if concrete:
+        args["Concrete Inputs"] = [
+            "",
+            "",
+            "",
+            "",
+            "",
+            need_renorm,
+            str(S),
+            "sigmoid" if S else "",
+        ]
+    if strides is not None:
+        args["Input Strides"] = strides
+    return {"name": "aiter::_topk_softmax", "args": args}
+
+
+class TestAiterTopkSoftmax:
+    # Per-element FLOPs from op_flops: sub=1, add=1, exp=8, div=4, mul=1, gt=1,
+    # sigmoid=14. Fused path at M=32, E=512, k=10: M * (k*E + k*10 + 4 + k).
+    FUSED_FLOPS = 32 * (10 * 512 + 10 * 10 + 4 + 10)
+    FUSED_BYTES = 32 * 512 * 2 + 3 * 32 * 10 * 4
+
+    def test_fused_flops_and_bytes(self):
+        model = aiter_topk_softmax(_topk_softmax_event())
+        assert model.param_details["E"] == 512
+        assert model.param_details["topk"] == 10
+        assert model.param_details["_no_perf"] is False
+        assert model.flops() == self.FUSED_FLOPS == 167488
+        assert model.bytes() == self.FUSED_BYTES == 36608
+        assert model.category == "MoE_aux"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+
+    def test_no_renorm_adds_full_softmax_sum(self):
+        renorm = aiter_topk_softmax(_topk_softmax_event(need_renorm="True"))
+        full = aiter_topk_softmax(_topk_softmax_event(need_renorm="False"))
+        # Extra per token: E * (sub + exp + add) + add = 512 * 10 + 1.
+        assert full.flops() - renorm.flops() == 32 * (512 * 10 + 1)
+        # Bytes do not depend on need_renorm.
+        assert full.bytes() == renorm.bytes()
+
+    def test_defaults_without_concrete_inputs(self):
+        model = aiter_topk_softmax(_topk_softmax_event(concrete=False))
+        assert model.param_details["need_renorm"] is True
+        assert model.param_details["num_shared"] == 0
+        assert model.flops() == self.FUSED_FLOPS
+
+    def test_shared_experts_split_gating_row(self):
+        # Gating row = E routed + S shared logits; E is recovered by subtracting S.
+        model = aiter_topk_softmax(_topk_softmax_event(M=8, E=64, k=4, S=2))
+        assert model.param_details["E"] == 64
+        assert model.param_details["num_shared"] == 2
+        # Per token: k*E + k*10 + div + k*mul + S*sigmoid = 256 + 40 + 4 + 4 + 28.
+        assert model.flops() == 8 * 332
+        # Gating read covers E+S; weights write covers k+S; indices written twice.
+        assert model.bytes() == 8 * 66 * 2 + 8 * 6 * 4 + 2 * 8 * 4 * 4
+
+    @pytest.mark.parametrize(
+        "dtype, bpe",
+        [("c10::BFloat16", 2), ("c10::Half", 2), ("c10::Float", 4)],
+    )
+    def test_gating_dtype_sets_read_bytes(self, dtype, bpe):
+        model = aiter_topk_softmax(_topk_softmax_event(dtype=dtype))
+        assert model.get_compute_precision() == "fp32"
+        assert model.bytes() == 32 * 512 * bpe + 3 * 32 * 10 * 4
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"E": 96},  # not a power of two
+            {"E": 3},  # not a power of two
+            {"E": 1024},  # power of two above the fused range
+            {"M": 0},  # empty batch
+        ],
+        ids=["e96", "e3", "e1024", "empty_batch"],
+    )
+    def test_unfused_or_empty_shapes_abstain(self, kwargs):
+        model = aiter_topk_softmax(_topk_softmax_event(**kwargs))
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            {"name": "aiter::_topk_softmax", "args": {}},
+            {"name": "aiter::_topk_softmax", "args": {"Input Dims": [(32, 10)]}},
+            {
+                "name": "aiter::_topk_softmax",
+                "args": {
+                    "Input Dims": [(32, 10), (32, 10), (32, 10), (32, 0), (0,)],
+                    "Input type": [],
+                },
+            },
+        ],
+        ids=["no_args", "too_few_inputs", "zero_experts"],
+    )
+    def test_malformed_event_abstains(self, event):
+        model = aiter_topk_softmax(event)
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_unknown_dtype_has_no_bytes(self):
+        bad_gating = aiter_topk_softmax(_topk_softmax_event(dtype="c10::Foo"))
+        assert bad_gating.flops() == self.FUSED_FLOPS
+        assert bad_gating.bytes() is None
+        bad_index = aiter_topk_softmax(
+            _topk_softmax_event(
+                types=[
+                    "float",
+                    "Foo",
+                    "int",
+                    "c10::BFloat16",
+                    "float",
+                    "Scalar",
+                    "Scalar",
+                    "",
+                ]
+            )
+        )
+        assert bad_index.bytes() is None
+
+    def test_non_dense_gating_has_no_bytes(self):
+        # Gating [M, E] is a row slice of a wider [M, 1024] buffer, so its rows
+        # are not packed and the read is not dense.
+        strides = [[10, 1], [10, 1], [10, 1], [1024, 1], [1], [], [], []]
+        model = aiter_topk_softmax(_topk_softmax_event(strides=strides))
+        assert model.bytes() is None
+
+
 class TestRmsNormExtensions:
     def test_aiter_rms_norm(self):
         event = {
@@ -321,6 +642,34 @@ class TestRmsNormExtensions:
         assert model.param_details["num_channels"] == 512
         assert model.flops() > 0
         assert model.bytes() > 0
+
+    def test_fused_norm_residual_triton(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # Launcher cpu_op: fp32 stream + bf16 branch, both [M, N].
+        name = "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton"
+        assert resolve_perf_model_class(name).__name__ == "fused_norm_residual_triton"
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [(1360, 8192), (1360, 8192)],
+                "Input type": ("float", "c10::BFloat16"),
+                "Input Strides": [(8192, 1), (8192, 1)],
+            },
+        }
+        model = rms_ext.fused_norm_residual_triton(event)
+        M, N = 1360, 8192
+        assert model.num_channels == N
+        assert model.num_elems == M * N
+        assert model.get_compute_precision() == "bf16"
+        assert model.get_maf_type() == "vector"
+        # residual-add (num_elems) + TWO RMSNorms (post + pre), each priced by
+        # the base RMSNorm flop table.
+        one_norm = rms_ext.RMSNorm.flops_func(M * N, N, True)
+        assert model.flops() == M * N + 2 * one_norm
+        # 2 * num_elems * (bpe_fp32 + bpe_bf16) + affine weight (N * bpe_bf16)
+        assert model.bytes() == 2 * M * N * (4 + 2) + N * 2
+        assert model.flops() / model.bytes() < 1  # memory-bound
 
 
 class TestCustomCollectivesExtensions:
@@ -379,6 +728,187 @@ class TestCustomCollectivesExtensions:
 
 
 class TestAttentionExtensions:
+    def test_sparse_gqa_caps_at_topk(self):
+        event = {
+            "annotation": (
+                "execute_32_context_0(sq0sk0sqsq0sqsk0)_generation_32"
+                "(sq32sk1048576sqsq32sqsk1048576)"
+            ),
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": [
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "int",
+                ],
+            },
+        }
+        model = aext.sparse_gqa(event)
+        assert model.param_details["selected_keys"] == 32 * 2048
+        assert model.get_compute_precision() == "bf16"
+        assert model.get_maf_type() == "matrix"
+        assert model.flops() == 4 * 32 * 16 * 256 * 2048
+        assert model.bytes() == (
+            2 * 32 * 16 * 256 * 2 + 32 * 2 * 2048 * 256 * 4 + 32 * 2048 * 4
+        )
+
+    def test_sparse_gqa_without_shapes_is_no_perf(self):
+        model = aext.sparse_gqa({"args": {}})
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+        assert model.get_maf_type() is None
+
+    def test_sparse_gqa_rejects_empty_or_non_positive_shapes(self):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            }
+        }
+        assert aext.sparse_gqa(event).flops() is None
+        event["args"]["Input Dims"][0] = [0, 16, 256]
+        event["args"]["Input Dims"][4] = [32, 2048]
+        assert aext.sparse_gqa(event).flops() is None
+
+    def test_sparse_gqa_keeps_topk_when_annotation_has_no_lengths(self):
+        event = {
+            "annotation": "not-an-annotation",
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            },
+        }
+        assert aext.sparse_gqa(event).param_details["selected_keys"] == 32 * 2048
+
+    @pytest.mark.parametrize(
+        "annotation, selected_keys",
+        [
+            # Fresh 4096-token prefill: the first 2048 queries see 1..2048 keys.
+            (
+                "step[EXTEND bs=1 toks=4096 c_sq=4096 c_sk=4096"
+                " c_sqsq=16777216 c_sqsk=16777216]",
+                2048 * 2049 // 2 + 2048 * 2048,
+            ),
+            # 1024-token chunk at 32K context: every query is capped at topk.
+            (
+                "step[EXTEND bs=1 toks=1024 c_sq=1024 c_sk=32768"
+                " c_sqsq=1048576 c_sqsk=33554432]",
+                1024 * 2048,
+            ),
+            # Verify: 4 draft tokens per request on 96 prefix keys, requests
+            # counted as generation while the tokens are in c_*.
+            (
+                "step[VERIFY bs=4 c_sq=16 c_sk=400 c_sqsq=64 c_sqsk=1600]",
+                4 * (4 * 96 + 4 * 5 // 2),
+            ),
+        ],
+    )
+    def test_sparse_gqa_counts_causal_selection(self, annotation, selected_keys):
+        event = {
+            "annotation": annotation,
+            "args": {
+                "Input Dims": [
+                    [4096, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [4096, 16, 256],
+                    [4096, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+            },
+        }
+        model = aext.sparse_gqa(event)
+        assert model.param_details["selected_keys"] == selected_keys
+        assert model.flops() == 4 * 16 * 256 * selected_keys
+
+    def test_sparse_gqa_skips_bytes_when_not_dense_or_dtype_unknown(self):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [32, 16, 256],
+                    [65536, 2, 256],
+                    [65536, 2, 256],
+                    [32, 16, 256],
+                    [32, 2048],
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["int"],
+                "Input Strides": [[1, 1, 1], [], [], [], []],
+            }
+        }
+        model = aext.sparse_gqa(event)
+        assert model.flops() is not None
+        assert model.bytes() is None
+        event["args"].pop("Input Strides")
+        event["args"]["Input type"] = ["not-a-dtype"] * 5
+        assert aext.sparse_gqa(event).bytes() is None
+
+    def test_muse_extend_fly_adds_logical_denominator(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        name = "launcher_shapes::muse_extend_attention_fly"
+        assert resolve_perf_model_class(name).__name__ == "muse_extend_fly"
+        event = {
+            "name": name,
+            "annotation": "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 c_sqsk=1849600 c_sk=1360]",
+            "args": {
+                "Input Dims": [
+                    [1360, 16, 64],
+                    [1005413, 16, 2, 64],
+                    [1005413, 16, 2, 64],
+                    [1360, 16, 64],
+                    [2],
+                    [1],
+                    [1, 10426],
+                    [1],
+                    [1],
+                    [1],
+                ],
+                "Input type": [
+                    "c10::Float8_e4m3fn",
+                    "c10::Float8_e4m3fn",
+                    "c10::Float8_e4m3fn",
+                    "c10::BFloat16",
+                    "int",
+                    "long int",
+                    "int",
+                    "float",
+                    "float",
+                    "float",
+                ],
+            },
+        }
+        m = aext.muse_extend_fly(event)
+        assert m.H_Q == 16 and m.H_KV == 2 and m.d_h_qk == 64
+        assert m.get_compute_precision() == "fp8"
+        # FlyDSL computes the softmax denominator (ones x P^T) on the matrix
+        # cores: a logical depth-1 row-sum (NO tile padding), i.e. +H_Q*I over
+        # the Gluon kernel's 64+64 depth.
+        assert m.flops() == 16 * (64 + 64 + 1) * 1849600
+        gluon = aext.muse_extend(event)
+        assert m.flops() == gluon.flops() + 16 * 1849600
+        assert m.bytes() == gluon.bytes()  # denominator adds no HBM traffic
+
     def test_gdn_attention_core(self):
         event = {
             "annotation": _GDN_ANNOTATION,
@@ -407,8 +937,239 @@ class TestAttentionExtensions:
         assert model.flops() == expected_flops
         assert model.bytes() > 0
 
+    def test_sglang_gdn_packed_decode(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        assert (
+            resolve_perf_model_class(_GDN_PACKED_DECODE_OP) is sglang_gdn_packed_decode
+        )
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        assert model.param_details["B"] == 32
+        assert model.param_details["H"] == 2
+        assert model.param_details["HV"] == 8
+        assert model.param_details["K"] == 128
+        assert model.param_details["V"] == 128
+        assert model.category == "InferenceAttention"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+        # Values quoted in the PR validation table.
+        assert model.flops() == 29483008
+        assert model.bytes() == 33719472
+
+    def test_sglang_gdn_packed_decode_bytes_breakdown(self):
+        B, H, HV, K, V = 4, 1, 2, 8, 16
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(B=B, H=H, HV=HV, K=K, V=V, slots=10)
+        )
+        expected = (
+            B * (2 * H * K + HV * V) * 2  # packed qkv, bf16
+            + B * HV * (2 + 2)  # a, b, bf16
+            + HV * (4 + 2)  # A_log fp32, dt_bias bf16
+            + B * 4  # slot indices, int32
+            + 2 * B * HV * V * K * 4  # gathered fp32 state read and write-back
+            + B * HV * V * 2  # bf16 output
+        )
+        assert model.bytes() == expected
+        assert model.flops() == B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+
+    def test_sglang_gdn_packed_decode_ignores_state_pool_size(self):
+        small = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=64))
+        large = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=100000))
+        assert small.flops() == large.flops()
+        assert small.bytes() == large.bytes()
+
+    def test_sglang_gdn_packed_decode_scales_with_batch(self):
+        b1 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=1))
+        b8 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=8))
+        assert b8.flops() == 8 * b1.flops()
+        # Per-head gate vectors (A_log, dt_bias) are read once per launch.
+        gate_vec = 8 * (4 + 2)
+        assert b8.bytes() - gate_vec == 8 * (b1.bytes() - gate_vec)
+
+    def test_sglang_gdn_packed_decode_state_dtype(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        base = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        half_state = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, bf16, bf16, "int"]
+            )
+        )
+        assert half_state.flops() == base.flops()
+        assert base.bytes() - half_state.bytes() == 2 * 32 * 8 * 128 * 128 * 2
+
+    def test_sglang_gdn_packed_decode_gqa_head_split(self):
+        # qkv_dim = 2*H*K + HV*V recovers H even when HV > H.
+        for H, HV in [(1, 1), (2, 8), (4, 8), (8, 8)]:
+            model = sglang_gdn_packed_decode(
+                _gdn_packed_decode_event(B=2, H=H, HV=HV, K=16, V=32, slots=4)
+            )
+            assert model.param_details["H"] == H
+            assert model.param_details["HV"] == HV
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            # a / b gates are not [B, HV]
+            lambda d: d.__setitem__(1, (32, 4)),
+            lambda d: d.__setitem__(2, (31, 8)),
+            # output is not [B, 1, HV, V]
+            lambda d: d.__setitem__(6, (32, 8, 128)),
+            lambda d: d.__setitem__(6, (32, 2, 8, 128)),
+            # slot indices are not [B]
+            lambda d: d.__setitem__(7, (16,)),
+            # qkv_dim minus HV*V is not a multiple of 2*K
+            lambda d: d.__setitem__(0, (32, 2 * 2 * 128 + 8 * 128 + 1)),
+            # no q/k part at all
+            lambda d: d.__setitem__(0, (32, 8 * 128)),
+            # HV is not a multiple of H (3 q/k heads, 8 value heads)
+            lambda d: d.__setitem__(0, (32, 2 * 3 * 128 + 8 * 128)),
+        ],
+        ids=[
+            "gate_a_hv",
+            "gate_b_batch",
+            "out_rank",
+            "out_seq_axis",
+            "idx_len",
+            "qk_remainder",
+            "no_qk",
+            "hv_not_multiple_of_h",
+        ],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_inconsistent_dims(self, mutate):
+        dims = list(_gdn_packed_decode_event()["args"]["Input Dims"])
+        mutate(dims)
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event(dims=dims))
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {},
+            {"Input Dims": [(32, 1536)], "Input type": ["c10::BFloat16"]},
+            {"Input Dims": None, "Input type": None},
+            {"Input Dims": [], "Input type": []},
+        ],
+        ids=["missing_keys", "too_few_inputs", "none", "empty"],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_malformed_event(self, args):
+        model = sglang_gdn_packed_decode({"args": args})
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_unknown_dtype_has_no_bytes(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, "not_a_dtype", bf16, "int"]
+            )
+        )
+        assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_backward_is_undefined(self):
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        with pytest.raises(NotImplementedError):
+            model.flops_bwd()
+        with pytest.raises(NotImplementedError):
+            model.bytes_bwd()
+
+    def test_muse_extend(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # Launcher cpu_op: head geometry and dtypes come from Input Dims /
+        # Input type, token aggregates from the step[EXTEND ...] annotation.
+        # Dims are the real ones captured from the Muse-Spark trace.
+        name = "launcher_shapes::muse_extend_attention"
+        assert resolve_perf_model_class(name).__name__ == "muse_extend"
+        event = {
+            "name": name,
+            "annotation": (
+                "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 " "c_sqsk=1849600 c_sk=1360]"
+            ),
+            "args": {
+                "Input Dims": [
+                    (1360, 16, 64),  # Q: tokens, H_Q, d_h_qk
+                    (1005413, 16, 2, 64),  # K cache: blocks, block, H_KV, d
+                    (1005413, 16, 2, 64),  # V cache
+                    (1360, 16, 64),  # output: tokens, H_Q, d_h_v
+                    (2,),
+                    (1,),
+                    (1, 10426),
+                    (1,),
+                    (1,),
+                    (1,),
+                ],
+                "Input type": (
+                    "c10::Float8_e4m3fn",
+                    "c10::Float8_e4m3fn",
+                    "c10::Float8_e4m3fn",
+                    "c10::BFloat16",
+                    "int",
+                    "long int",
+                    "int",
+                    "float",
+                    "float",
+                    "float",
+                ),
+            },
+        }
+        model = aext.muse_extend(event, arch={})
+        assert model.H_Q == 16
+        assert model.H_KV == 2  # paged cache [num_blocks, block, H_KV, head_dim]
+        assert model.d_h_qk == 64
+        assert model.d_h_v == 64
+        assert model.param_details["dtype_Q"] == "c10::Float8_e4m3fn"
+        assert model.param_details["dtype_KV"] == "c10::Float8_e4m3fn"
+        assert model.param_details["causal"] is True
+        assert model.get_compute_precision() == "fp8"
+        # H_Q * (d_h_qk + d_h_v) * (2 * c_sqsk - c_sqsq)
+        assert model.flops() == 16 * (64 + 64) * (2 * 1849600 - 1849600)
+        assert model.bytes() > 0
+
+    def test_muse_extend_no_dims_abstains(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        # The bare hipModuleLaunchKernel launch carries no Input Dims: it is not
+        # mapped, and the model abstains rather than guessing if built directly.
+        name = "hipModuleLaunchKernel->_muse_extend_kernel (Synthetic Op)"
+        assert resolve_perf_model_class(name) is None
+        event = {
+            "name": name,
+            "annotation": (
+                "step[EXTEND bs=1 c_sq=1360 c_sqsq=1849600 " "c_sqsk=1849600 c_sk=1360]"
+            ),
+            "args": {"Input Dims": None, "Input type": None},
+        }
+        model = aext.muse_extend(event, arch={})
+        assert model.param_details.get("_no_perf") is True
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
 
 class TestPerfModelExtensions:
+    def test_bf16_splitk_gemm_partials(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        name = "launcher_shapes::bf16_splitk_gemm_partials"
+        assert resolve_perf_model_class(name).__name__ == "bf16_splitk_gemm_partials"
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [[8, 8192], [4608, 8192], [8, 8, 4608]],
+                "Input type": ["c10::BFloat16", "c10::BFloat16", "float"],
+            },
+        }
+        m = pext.bf16_splitk_gemm_partials(event)
+        M, K, N, sk = 8, 8192, 4608, 8
+        assert m.flops() == 2 * M * N * K
+        assert m.bytes() == M * K * 2 + N * K * 2 + sk * M * N * 4
+        assert m.get_compute_precision() == "bf16"
+
     def test_gemm_a8w8_blockscale(self):
         event = {
             "args": {
@@ -3325,6 +4086,55 @@ class TestPerfModelExtensionsCoverage:
             is sglang_hc_combine_split
         )
 
+    def test_sglang_hc_combine(self):
+        # Non-split path: M > 32 rows, C=2560, n=4.
+        event = {
+            "args": {
+                "Input Dims": [
+                    (128, 2560),
+                    (128, 10240),
+                    (128, 10240),
+                    (4, 10240),
+                    (),
+                ],
+                "Input type": ["c10::BFloat16"] * 4 + ["Scalar"],
+                "Input Strides": [(2560, 1), (10240, 1), (10240, 1), (10240, 1), ()],
+            }
+        }
+        model = sglang_hc_combine(event)
+        assert model.flops() == 2 * 128 * 4 * 2560 * 5
+        assert model.bytes() == (128 * 2560 * 2 + 3 * 128 * 10240 * 2 + 4 * 10240 * 2)
+        assert model.get_compute_precision() == "bf16"
+        assert model.get_maf_type() == "vector"
+        assert model.category == "mHC"
+
+        fp16 = {
+            "args": {
+                "Input Dims": event["args"]["Input Dims"],
+                "Input type": ["c10::Half"] * 4 + ["Scalar"],
+                "Input Strides": event["args"]["Input Strides"],
+            }
+        }
+        assert sglang_hc_combine(fp16).bytes() == model.bytes()
+
+        gapped = {
+            "args": {
+                "Input Dims": event["args"]["Input Dims"],
+                "Input type": event["args"]["Input type"],
+                "Input Strides": [(2560, 1), (20480, 1), (10240, 1), (10240, 1), ()],
+            }
+        }
+        assert sglang_hc_combine(gapped).flops() == model.flops()
+        assert sglang_hc_combine(gapped).bytes() is None
+
+        missing = sglang_hc_combine({"args": {"Input Dims": [(128, 2560)]}})
+        assert missing.flops() is None
+        assert missing.bytes() is None
+        assert (
+            get_pseudo_op_mappings()["sglang_profiler::hc_combine_hc_combine"]
+            is sglang_hc_combine
+        )
+
     def test_misc_extension_ops(self):
         rope = aiter_rope_cached_positions_2c_fwd_impl(
             {
@@ -4148,7 +4958,9 @@ class TestSdpaExtendedCoverage:
         }
         model = perf_model.vllm_unified_attention_with_output(event)
         assert (
-            sdpa_tile.sdpa_tile_time_us(model, None, origami_helper.gemm_time_us)
+            sdpa_tile.inference_attention_time_us(
+                model, None, origami_helper.gemm_time_us
+            )
             is None
         )
 
@@ -4442,6 +5254,51 @@ class TestCustomCollectivesPerfModels:
         model = sgl_kernel_reg_all_gather_into_tensor(event)
         assert model.flops() == 0
         assert model.bytes() > 0
+
+    @staticmethod
+    def _record_param_comms_event(collective, dtype, nelems):
+        return {
+            "args": {
+                "Collective name": collective,
+                "dtype": dtype,
+                "In msg nelems": nelems,
+                "Out msg nelems": nelems,
+            },
+        }
+
+    def test_record_param_comms_all_reduce(self):
+        elems = 2048 * 2560
+        model = record_param_comms_all_reduce(
+            self._record_param_comms_event("allreduce", "BFloat16", elems)
+        )
+        assert isinstance(model, custom_ar_all_reduce)
+        assert model.flops() == 0
+        assert model.bytes() == 2 * elems * 2
+        assert (
+            get_pseudo_op_mappings()["record_param_comms"]
+            is record_param_comms_all_reduce
+        )
+
+    def test_record_param_comms_other_collective_unmodeled(self):
+        model = record_param_comms_all_reduce(
+            self._record_param_comms_event("broadcast", "Int", 32)
+        )
+        with pytest.raises(NotImplementedError):
+            model.flops()
+        with pytest.raises(NotImplementedError):
+            model.bytes()
+
+    def test_sglang_inplace_all_reduce_maps_to_vllm_all_reduce(self):
+        event = {
+            "args": {
+                "Input Dims": [(32, 2560), ()],
+                "Input type": ["c10::BFloat16", ""],
+            },
+        }
+        assert get_pseudo_op_mappings()["sglang::inplace_all_reduce"] is vllm_all_reduce
+        model = vllm_all_reduce(event)
+        assert model.flops() == 0
+        assert model.bytes() == 2 * 32 * 2560 * 2
 
 
 class TestTreePerfInitKwargs:
@@ -7222,6 +8079,40 @@ class TestPerfModelDeepCoverage2:
             }
         )
         assert ce.get_compute_precision() is not None
+
+
+@pytest.mark.parametrize(
+    "name, cls_name, category",
+    [
+        ("launcher_shapes::muse_extend_attention", "muse_extend", "InferenceAttention"),
+        (
+            "launcher_shapes::muse_extend_attention_fly",
+            "muse_extend_fly",
+            "InferenceAttention",
+        ),
+        (
+            "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton",
+            "fused_norm_residual_triton",
+            "RMSNorm",
+        ),
+        (
+            "launcher_shapes::bf16_splitk_gemm_partials",
+            "bf16_splitk_gemm_partials",
+            "GEMM",
+        ),
+        ("launcher_shapes::compact_a4_experts", "compact_a4_experts", "MoE_unfused"),
+        (
+            "pseudo_op::mfma_moe1_silu_mul",
+            "mfma_moe1_silu_mul",
+            "MoE_unfused",
+        ),
+    ],
+)
+def test_muse_spark_launcher_mappings(name, cls_name, category):
+    from TraceLens.PerfModel.torch_op_mapping import categorize_torch_op
+
+    assert get_pseudo_op_mappings()[name].__name__ == cls_name
+    assert categorize_torch_op({"name": name}) == category
 
 
 def test_moe_sorting_opus_fwd_maps_and_models():
