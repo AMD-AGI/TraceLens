@@ -55,6 +55,7 @@ def _get_moe_mappings():
         "aiter::topk_softplus": perf_model_extensions.topk_softplus,
         "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
         "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,
+        "aiter::_topk_softmax": perf_model_extensions.aiter_topk_softmax,
     }
 
 
@@ -85,6 +86,7 @@ def _get_attention_mappings():
         "sgl_kernel::fast_topk_transform_fused": attention_perf_model_extensions.sgl_kernel_fast_topk_transform_fused,
         "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
         "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
+        "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode": attention_perf_model_extensions.sglang_gdn_packed_decode,
         # DeepSeek-V4 MXFP4 indexer logits
         "aiter::_fwd_sched_raw": attention_perf_model_extensions.pa_mqa_logits_mxfp4,
         "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
@@ -159,6 +161,7 @@ def _get_norm_mappings():
         "sglang_profiler::fused_mxfp4_quant_fused_rms_mxfp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "aiter::_fuse_rmsnorm_fp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm": rmsnorm_perf_model_extensions.GroupedGemmaRMSNorm,
+        "sglang_profiler::minimax_m3_rmsnorm_gemma_fused_add_rmsnorm": rmsnorm_perf_model_extensions.sglang_gemma_fused_add_rmsnorm,
         ## Fused RMSNorm + per-group dynamic FP8 quant.
         "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
         "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
@@ -172,6 +175,7 @@ def _get_collective_mappings():
     return {
         "aiter::fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm,
         "aiter::fused_allreduce_rmsnorm_": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
+        "aiter::fused_allreduce_rmsnorm_quant_per_group": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_quant_per_group,
         "sglang_profiler::communication_op_tensor_model_parallel_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
         "vllm::rocm_aiter_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
         "_C_custom_ar::all_reduce": custom_collectives_perf_model_extensions.custom_ar_all_reduce,
