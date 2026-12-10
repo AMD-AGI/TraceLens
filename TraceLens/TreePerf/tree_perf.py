@@ -3736,6 +3736,87 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
             }
         return self._op_execution_groups
 
+    def _prepare_event_kernels(self, event, perf_model_name, op_execution_groups):
+        """Set ``event["kernel_details"]`` and decide whether ``event`` anchors a row.
+
+        Returns ``(is_row_anchor, kernel_time_us)``. When several kernels execute
+        one op, only the op's longest kernel anchors the row, and the row is timed
+        over all its kernels. ``kernel_time_us`` is None to use the event's own
+        duration.
+        """
+        event["kernel_details"] = [{"name": event["name"], "dur": event["dur"]}]
+        op_key = self._op_execution_key(event)
+        if op_key is None:
+            return True, None
+        op_kernels = op_execution_groups.get(op_key + (perf_model_name,))
+        if op_kernels is None:
+            return True, None
+        if event is not max(op_kernels, key=lambda e: e["dur"]):
+            return False, None
+        op_kernels = sorted(op_kernels, key=lambda e: e["ts"])
+        event["kernel_details"] = [
+            {"name": e["name"], "dur": e["dur"]} for e in op_kernels
+        ]
+        return True, self._busy_time_us(op_kernels)
+
+    @staticmethod
+    def _store_event_metadata(event):
+        """Add the parsed HLO metadata (e.g. 'Input Dims') to ``event["args"]``."""
+        dict_jax_metadata = JaxTreePerfAnalyzer.get_event_metadata(event)
+        if not isinstance(event.get("args"), dict):
+            event["args"] = {}
+        event["args"].update(dict_jax_metadata)
+
+    def _compute_event_perf_metrics(
+        self,
+        event,
+        perf_model_name,
+        bwd,
+        dict_name_to_perf_model,
+        kernel_time_us,
+    ):
+        """Perf metrics for ``event``, or None when it has no perf model."""
+        if perf_model_name == "rest":
+            return None
+        perf_model_class = (dict_name_to_perf_model or {}).get(event["name"])
+        try:
+            return self.compute_perf_metrics(
+                event,
+                bwd=bwd or perf_model_name.endswith("_bwd"),
+                perf_model_class=perf_model_class,
+                kernel_time_us=kernel_time_us,
+            )
+        except Exception as e:
+            logger.debug(
+                f"\nException occurred when computing perf metrics for Event: \n\n {event}"
+            )
+            raise ValueError(
+                f"\n{e} Exception occurred when computing perf metrics for Event: \n\n {event}"
+            )
+
+    def _perf_metrics_row(
+        self, event, perf_model_name, dict_perf_metrics, kernel_time_us
+    ):
+        process_metadata = self.tree.metadata.get(event["pid"], {})
+        row = {
+            "name": event["name"],
+            "UID": event["UID"],
+            "pid": event["pid"],
+            "process_name": process_metadata.get(0, {}).get("process_name", "Unknown"),
+            "process_label": process_metadata.get(0, {}).get(
+                "process_labels", "Unknown"
+            ),
+            "thread_name": process_metadata.get(event["tid"], {}).get(
+                "thread_name", "Unknown"
+            ),
+            "dur": event["dur"] if kernel_time_us is None else kernel_time_us,
+            "cat": event["cat"],
+            "op category": event["gpu_kernel_op_cat"],
+            "perf model": perf_model_name,
+        }
+        row.update(dict_perf_metrics)
+        return row
+
     def build_df_perf_metrics(
         self,
         events,
@@ -3751,92 +3832,34 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
         list_no_bwd_events = []
         op_execution_groups = self._get_op_execution_groups()
         for event in events:
-            # update event metadata, required for perf model: perf_model_name, kernel names, args['Input Dims']
-            event["kernel_details"] = [
-                {
-                    "name": event["name"],
-                    "dur": event["dur"],
-                }
-            ]
-            kernel_time_us = None  # None: use the event's own duration
             perf_model_name = JaxTreePerfAnalyzer.get_event_perf_model_name(event)
-            op_key = self._op_execution_key(event)
-            op_kernels = (
-                op_execution_groups.get(op_key + (perf_model_name,))
-                if op_key is not None
-                else None
+            is_row_anchor, kernel_time_us = self._prepare_event_kernels(
+                event, perf_model_name, op_execution_groups
             )
-            if op_kernels is not None:
-                # Several kernels execute this op: report one row for the op,
-                # anchored on its longest kernel and timed over all its kernels.
-                if event is not max(op_kernels, key=lambda e: e["dur"]):
-                    continue
-                op_kernels = sorted(op_kernels, key=lambda e: e["ts"])
-                event["kernel_details"] = [
-                    {"name": e["name"], "dur": e["dur"]} for e in op_kernels
-                ]
-                kernel_time_us = self._busy_time_us(op_kernels)
-            dict_jax_metadata = JaxTreePerfAnalyzer.get_event_metadata(event)
-            if not isinstance(event.get("args"), dict):
-                event["args"] = {}
-            for _key, _val in dict_jax_metadata.items():
-                event["args"][_key] = _val
-            dict_perf_metrics = None
-            if not perf_model_name == "rest":
-                try:
-                    bwd_flag = bwd or perf_model_name.endswith("_bwd")
-                    perf_model_class = None
-                    if (
-                        dict_name_to_perf_model
-                        and event["name"] in dict_name_to_perf_model
-                    ):
-                        perf_model_class = dict_name_to_perf_model[event["name"]]
-                    dict_perf_metrics = self.compute_perf_metrics(
-                        event,
-                        bwd=bwd_flag,
-                        perf_model_class=perf_model_class,
-                        kernel_time_us=kernel_time_us,
-                    )
-                except Exception as e:
-                    list_warn_perf_metrics_failed.append(event)
-                    logger.debug(
-                        f"\nException occurred when computing perf metrics for Event: \n\n {event}"
-                    )
-                    raise ValueError(
-                        f"\n{e} Exception occurred when computing perf metrics for Event: \n\n {event}"
-                    )
-            if dict_perf_metrics is not None:
-                metrics_event = {
-                    "name": event["name"],
-                    "UID": event["UID"],
-                    "pid": event["pid"],
-                    "process_name": self.tree.metadata.get(event["pid"], {})
-                    .get(0, {})
-                    .get("process_name", "Unknown"),
-                    "process_label": self.tree.metadata.get(event["pid"], {})
-                    .get(0, {})
-                    .get("process_labels", "Unknown"),
-                    "thread_name": self.tree.metadata.get(event["pid"], {})
-                    .get(event["tid"], {})
-                    .get("thread_name", "Unknown"),
-                    "dur": event["dur"] if kernel_time_us is None else kernel_time_us,
-                    "cat": event["cat"],
-                    "op category": event["gpu_kernel_op_cat"],
-                    "perf model": perf_model_name,
-                }
-                metrics_event.update(dict_perf_metrics)
-                if (
-                    dict_perf_metrics["GFLOPS"] > 0
-                    and dict_perf_metrics["Kernel Time (µs)"] == 0
-                ):
-                    list_warn_non_zero_flops_and_zero_time.append(event)
-                if include_args:
-                    metrics_event.update(
-                        (arg, event["args"].get(arg, None)) for arg in args_cols
-                    )
-                if include_kernel_details:
-                    metrics_event["kernel_details"] = event["kernel_details"]
-                rows.append(metrics_event)
+            if not is_row_anchor:
+                continue
+            # event metadata is required for the perf model: args['Input Dims'], ...
+            self._store_event_metadata(event)
+            dict_perf_metrics = self._compute_event_perf_metrics(
+                event, perf_model_name, bwd, dict_name_to_perf_model, kernel_time_us
+            )
+            if dict_perf_metrics is None:
+                continue
+            metrics_event = self._perf_metrics_row(
+                event, perf_model_name, dict_perf_metrics, kernel_time_us
+            )
+            if (
+                dict_perf_metrics["GFLOPS"] > 0
+                and dict_perf_metrics["Kernel Time (µs)"] == 0
+            ):
+                list_warn_non_zero_flops_and_zero_time.append(event)
+            if include_args:
+                metrics_event.update(
+                    (arg, event["args"].get(arg, None)) for arg in args_cols
+                )
+            if include_kernel_details:
+                metrics_event["kernel_details"] = event["kernel_details"]
+            rows.append(metrics_event)
 
         self._show_warnings(
             list_warn_non_zero_flops_and_zero_time,
@@ -3844,6 +3867,4 @@ class JaxTreePerfAnalyzer(TreePerfAnalyzer):
             list_warn_perf_metrics_failed,
             len(events),
         )
-        df_perf_metrics = pd.DataFrame(rows)
-
-        return df_perf_metrics
+        return pd.DataFrame(rows)
