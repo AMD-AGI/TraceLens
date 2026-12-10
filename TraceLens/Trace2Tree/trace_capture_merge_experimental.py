@@ -664,9 +664,22 @@ def build_execution_graph_root_map(graph_tree):
         e for e in graph_tree.events if "graphlaunch" in e.get("name", "").lower()
     ]
 
+    # Roots nest (scheduler.run_batch wraps step[VERIFY], draft, ...); a launch
+    # belongs only to the innermost root containing it, or it is merged twice.
+    owner = {}
+    for exec_root in execution_roots:
+        for g in find_graph_roots_under_execution(exec_root, graphlaunch_events):
+            current = owner.get(id(g))
+            if current is None or exec_root["dur"] < current["dur"]:
+                owner[id(g)] = exec_root
+
     result = []
     for exec_root in execution_roots:
-        g_roots = find_graph_roots_under_execution(exec_root, graphlaunch_events)
+        g_roots = [
+            g
+            for g in find_graph_roots_under_execution(exec_root, graphlaunch_events)
+            if owner[id(g)] is exec_root
+        ]
         print(
             "  Execution root '{}': {} graph roots".format(
                 exec_root["name"], len(g_roots)
