@@ -63,6 +63,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     aiter_gelu_tanh_and_mul,
     aiter_rope_cached_positions_2c_fwd_impl,
     aiter_silu_and_mul,
+    aiter_topk_softmax,
     batched_gemm_a16wfp4,
     batched_gemm_a8w8,
     fused_flatten_mxfp4_quant,
@@ -141,6 +142,7 @@ from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     sgl_kernel_fast_topk_transform_fused,
     sgl_kernel_deepseek_v4_topk_transform_512,
     sgl_kernel_fast_topk,
+    sglang_gdn_packed_decode,
     fused_k_norm_rope_q_flashmla,
     vllm_unified_mla_attention_with_output,
 )
@@ -185,6 +187,42 @@ MOE_FUSED_EVENT = {
 }
 
 
+_GDN_PACKED_DECODE_OP = (
+    "sglang_profiler::" "fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def _gdn_packed_decode_event(
+    B=32,
+    H=2,
+    HV=8,
+    K=128,
+    V=128,
+    slots=2523,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of the packed decode call."""
+    bf16, fp32 = "c10::BFloat16", "float"
+    return {
+        "name": _GDN_PACKED_DECODE_OP,
+        "args": {
+            "Input Dims": dims
+            or [
+                (B, 2 * H * K + HV * V),
+                (B, HV),
+                (B, HV),
+                (HV,),
+                (HV,),
+                (slots, HV, V, K),
+                (B, 1, HV, V),
+                (B,),
+            ],
+            "Input type": types or [bf16, bf16, bf16, fp32, bf16, fp32, bf16, "int"],
+        },
+    }
+
+
 class TestPseudoOpsPerfUtils:
     def test_get_pseudo_op_mappings_covers_extension_modules(self):
         mappings = get_pseudo_op_mappings()
@@ -192,6 +230,7 @@ class TestPseudoOpsPerfUtils:
         assert mappings.keys() == utils_mappings.keys()
         assert mappings["pseudo_op::moe_aiter_fused_1stage"] is moe_aiter_fused_1stage
         assert mappings["aiter::rms_norm"] is aiter_rms_norm
+        assert mappings["aiter::_topk_softmax"] is aiter_topk_softmax
         assert mappings["vllm::gdn_attention_core"] is gdn_attention_core
         assert mappings["aiter::gemm_a8w8_blockscale_ck"] is gemm_a8w8_blockscale
         assert mappings["_C_custom_ar::all_reduce"] is custom_ar_all_reduce
@@ -208,6 +247,7 @@ class TestPseudoOpsPerfUtils:
             is sgl_kernel_deepseek_v4_topk_transform_512
         )
         assert mappings["sgl_kernel::fast_topk"] is sgl_kernel_fast_topk
+        assert mappings[_GDN_PACKED_DECODE_OP] is sglang_gdn_packed_decode
         assert mappings["fused_k_norm_rope_q_flashmla"] is fused_k_norm_rope_q_flashmla
         assert (
             mappings["hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)"]
@@ -433,6 +473,154 @@ class TestMoeExtensions:
         model = MoeSortScatterGather(event)
         assert model.flops() == 128 * 8
         assert model.get_maf_type() == "vector"
+
+
+def _topk_softmax_event(
+    M=32,
+    E=512,
+    k=10,
+    S=0,
+    dtype="c10::BFloat16",
+    need_renorm="True",
+    concrete=True,
+    strides=None,
+    dims=None,
+    types=None,
+):
+    """Event with the traced layout of aiter::_topk_softmax."""
+    args = {
+        "Input Dims": dims
+        or [(M, k + S), (M, k), (M, k), (M, E + S), (0,), (), (), ()],
+        "Input type": types
+        or ["float", "int", "int", dtype, "float", "Scalar", "Scalar", ""],
+    }
+    if concrete:
+        args["Concrete Inputs"] = [
+            "",
+            "",
+            "",
+            "",
+            "",
+            need_renorm,
+            str(S),
+            "sigmoid" if S else "",
+        ]
+    if strides is not None:
+        args["Input Strides"] = strides
+    return {"name": "aiter::_topk_softmax", "args": args}
+
+
+class TestAiterTopkSoftmax:
+    # Per-element FLOPs from op_flops: sub=1, add=1, exp=8, div=4, mul=1, gt=1,
+    # sigmoid=14. Fused path at M=32, E=512, k=10: M * (k*E + k*10 + 4 + k).
+    FUSED_FLOPS = 32 * (10 * 512 + 10 * 10 + 4 + 10)
+    FUSED_BYTES = 32 * 512 * 2 + 3 * 32 * 10 * 4
+
+    def test_fused_flops_and_bytes(self):
+        model = aiter_topk_softmax(_topk_softmax_event())
+        assert model.param_details["E"] == 512
+        assert model.param_details["topk"] == 10
+        assert model.param_details["_no_perf"] is False
+        assert model.flops() == self.FUSED_FLOPS == 167488
+        assert model.bytes() == self.FUSED_BYTES == 36608
+        assert model.category == "MoE_aux"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+
+    def test_no_renorm_adds_full_softmax_sum(self):
+        renorm = aiter_topk_softmax(_topk_softmax_event(need_renorm="True"))
+        full = aiter_topk_softmax(_topk_softmax_event(need_renorm="False"))
+        # Extra per token: E * (sub + exp + add) + add = 512 * 10 + 1.
+        assert full.flops() - renorm.flops() == 32 * (512 * 10 + 1)
+        # Bytes do not depend on need_renorm.
+        assert full.bytes() == renorm.bytes()
+
+    def test_defaults_without_concrete_inputs(self):
+        model = aiter_topk_softmax(_topk_softmax_event(concrete=False))
+        assert model.param_details["need_renorm"] is True
+        assert model.param_details["num_shared"] == 0
+        assert model.flops() == self.FUSED_FLOPS
+
+    def test_shared_experts_split_gating_row(self):
+        # Gating row = E routed + S shared logits; E is recovered by subtracting S.
+        model = aiter_topk_softmax(_topk_softmax_event(M=8, E=64, k=4, S=2))
+        assert model.param_details["E"] == 64
+        assert model.param_details["num_shared"] == 2
+        # Per token: k*E + k*10 + div + k*mul + S*sigmoid = 256 + 40 + 4 + 4 + 28.
+        assert model.flops() == 8 * 332
+        # Gating read covers E+S; weights write covers k+S; indices written twice.
+        assert model.bytes() == 8 * 66 * 2 + 8 * 6 * 4 + 2 * 8 * 4 * 4
+
+    @pytest.mark.parametrize(
+        "dtype, bpe",
+        [("c10::BFloat16", 2), ("c10::Half", 2), ("c10::Float", 4)],
+    )
+    def test_gating_dtype_sets_read_bytes(self, dtype, bpe):
+        model = aiter_topk_softmax(_topk_softmax_event(dtype=dtype))
+        assert model.get_compute_precision() == "fp32"
+        assert model.bytes() == 32 * 512 * bpe + 3 * 32 * 10 * 4
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"E": 96},  # not a power of two
+            {"E": 3},  # not a power of two
+            {"E": 1024},  # power of two above the fused range
+            {"M": 0},  # empty batch
+        ],
+        ids=["e96", "e3", "e1024", "empty_batch"],
+    )
+    def test_unfused_or_empty_shapes_abstain(self, kwargs):
+        model = aiter_topk_softmax(_topk_softmax_event(**kwargs))
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            {"name": "aiter::_topk_softmax", "args": {}},
+            {"name": "aiter::_topk_softmax", "args": {"Input Dims": [(32, 10)]}},
+            {
+                "name": "aiter::_topk_softmax",
+                "args": {
+                    "Input Dims": [(32, 10), (32, 10), (32, 10), (32, 0), (0,)],
+                    "Input type": [],
+                },
+            },
+        ],
+        ids=["no_args", "too_few_inputs", "zero_experts"],
+    )
+    def test_malformed_event_abstains(self, event):
+        model = aiter_topk_softmax(event)
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_unknown_dtype_has_no_bytes(self):
+        bad_gating = aiter_topk_softmax(_topk_softmax_event(dtype="c10::Foo"))
+        assert bad_gating.flops() == self.FUSED_FLOPS
+        assert bad_gating.bytes() is None
+        bad_index = aiter_topk_softmax(
+            _topk_softmax_event(
+                types=[
+                    "float",
+                    "Foo",
+                    "int",
+                    "c10::BFloat16",
+                    "float",
+                    "Scalar",
+                    "Scalar",
+                    "",
+                ]
+            )
+        )
+        assert bad_index.bytes() is None
+
+    def test_non_dense_gating_has_no_bytes(self):
+        # Gating [M, E] is a row slice of a wider [M, 1024] buffer, so its rows
+        # are not packed and the read is not dense.
+        strides = [[10, 1], [10, 1], [10, 1], [1024, 1], [1], [], [], []]
+        model = aiter_topk_softmax(_topk_softmax_event(strides=strides))
+        assert model.bytes() is None
 
 
 class TestRmsNormExtensions:
@@ -747,6 +935,146 @@ class TestAttentionExtensions:
         expected_flops = 64 * 8 * 7 * 128 * 64
         assert model.flops() == expected_flops
         assert model.bytes() > 0
+
+    def test_sglang_gdn_packed_decode(self):
+        from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
+
+        assert (
+            resolve_perf_model_class(_GDN_PACKED_DECODE_OP) is sglang_gdn_packed_decode
+        )
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        assert model.param_details["B"] == 32
+        assert model.param_details["H"] == 2
+        assert model.param_details["HV"] == 8
+        assert model.param_details["K"] == 128
+        assert model.param_details["V"] == 128
+        assert model.category == "InferenceAttention"
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+        # Values quoted in the PR validation table.
+        assert model.flops() == 29483008
+        assert model.bytes() == 33719472
+
+    def test_sglang_gdn_packed_decode_bytes_breakdown(self):
+        B, H, HV, K, V = 4, 1, 2, 8, 16
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(B=B, H=H, HV=HV, K=K, V=V, slots=10)
+        )
+        expected = (
+            B * (2 * H * K + HV * V) * 2  # packed qkv, bf16
+            + B * HV * (2 + 2)  # a, b, bf16
+            + HV * (4 + 2)  # A_log fp32, dt_bias bf16
+            + B * 4  # slot indices, int32
+            + 2 * B * HV * V * K * 4  # gathered fp32 state read and write-back
+            + B * HV * V * 2  # bf16 output
+        )
+        assert model.bytes() == expected
+        assert model.flops() == B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+
+    def test_sglang_gdn_packed_decode_ignores_state_pool_size(self):
+        small = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=64))
+        large = sglang_gdn_packed_decode(_gdn_packed_decode_event(slots=100000))
+        assert small.flops() == large.flops()
+        assert small.bytes() == large.bytes()
+
+    def test_sglang_gdn_packed_decode_scales_with_batch(self):
+        b1 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=1))
+        b8 = sglang_gdn_packed_decode(_gdn_packed_decode_event(B=8))
+        assert b8.flops() == 8 * b1.flops()
+        # Per-head gate vectors (A_log, dt_bias) are read once per launch.
+        gate_vec = 8 * (4 + 2)
+        assert b8.bytes() - gate_vec == 8 * (b1.bytes() - gate_vec)
+
+    def test_sglang_gdn_packed_decode_state_dtype(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        base = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        half_state = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, bf16, bf16, "int"]
+            )
+        )
+        assert half_state.flops() == base.flops()
+        assert base.bytes() - half_state.bytes() == 2 * 32 * 8 * 128 * 128 * 2
+
+    def test_sglang_gdn_packed_decode_gqa_head_split(self):
+        # qkv_dim = 2*H*K + HV*V recovers H even when HV > H.
+        for H, HV in [(1, 1), (2, 8), (4, 8), (8, 8)]:
+            model = sglang_gdn_packed_decode(
+                _gdn_packed_decode_event(B=2, H=H, HV=HV, K=16, V=32, slots=4)
+            )
+            assert model.param_details["H"] == H
+            assert model.param_details["HV"] == HV
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            # a / b gates are not [B, HV]
+            lambda d: d.__setitem__(1, (32, 4)),
+            lambda d: d.__setitem__(2, (31, 8)),
+            # output is not [B, 1, HV, V]
+            lambda d: d.__setitem__(6, (32, 8, 128)),
+            lambda d: d.__setitem__(6, (32, 2, 8, 128)),
+            # slot indices are not [B]
+            lambda d: d.__setitem__(7, (16,)),
+            # qkv_dim minus HV*V is not a multiple of 2*K
+            lambda d: d.__setitem__(0, (32, 2 * 2 * 128 + 8 * 128 + 1)),
+            # no q/k part at all
+            lambda d: d.__setitem__(0, (32, 8 * 128)),
+            # HV is not a multiple of H (3 q/k heads, 8 value heads)
+            lambda d: d.__setitem__(0, (32, 2 * 3 * 128 + 8 * 128)),
+        ],
+        ids=[
+            "gate_a_hv",
+            "gate_b_batch",
+            "out_rank",
+            "out_seq_axis",
+            "idx_len",
+            "qk_remainder",
+            "no_qk",
+            "hv_not_multiple_of_h",
+        ],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_inconsistent_dims(self, mutate):
+        dims = list(_gdn_packed_decode_event()["args"]["Input Dims"])
+        mutate(dims)
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event(dims=dims))
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {},
+            {"Input Dims": [(32, 1536)], "Input type": ["c10::BFloat16"]},
+            {"Input Dims": None, "Input type": None},
+            {"Input Dims": [], "Input type": []},
+        ],
+        ids=["missing_keys", "too_few_inputs", "none", "empty"],
+    )
+    def test_sglang_gdn_packed_decode_abstains_on_malformed_event(self, args):
+        model = sglang_gdn_packed_decode({"args": args})
+        assert model.param_details == {"_no_perf": True}
+        assert model.flops() is None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_unknown_dtype_has_no_bytes(self):
+        bf16, fp32 = "c10::BFloat16", "float"
+        model = sglang_gdn_packed_decode(
+            _gdn_packed_decode_event(
+                types=[bf16, bf16, bf16, fp32, bf16, "not_a_dtype", bf16, "int"]
+            )
+        )
+        assert model.flops() is not None
+        assert model.bytes() is None
+
+    def test_sglang_gdn_packed_decode_backward_is_undefined(self):
+        model = sglang_gdn_packed_decode(_gdn_packed_decode_event())
+        with pytest.raises(NotImplementedError):
+            model.flops_bwd()
+        with pytest.raises(NotImplementedError):
+            model.bytes_bwd()
 
     def test_muse_extend(self):
         from TraceLens.PerfModel.torch_op_mapping import resolve_perf_model_class
