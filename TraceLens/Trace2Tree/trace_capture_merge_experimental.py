@@ -623,9 +623,8 @@ def build_execution_graph_root_map(graph_tree):
     owner = {}
     for exec_root in execution_roots:
         for g in find_graph_roots_under_execution(exec_root, graphlaunch_events):
-            if id(g) not in owner or exec_root.get("dur", 0) < owner[id(g)].get(
-                "dur", 0
-            ):
+            current = owner.get(id(g))
+            if current is None or exec_root["dur"] < current["dur"]:
                 owner[id(g)] = exec_root
 
     result = []
