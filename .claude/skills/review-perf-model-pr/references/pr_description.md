@@ -6,47 +6,21 @@ See LICENSE for license information.
 
 # PR description contract for perf-model PRs
 
-Rule P13 checks the PR description against this contract. Each section must be present and agree with
-the diff at head.
+Rule P13 checks the PR description against this contract. Fill every section of the
+[template](#template) and write "none" rather than deleting one. Beyond the template:
 
-1. **Target.** The PR opens with:
-   - the model or models, for example "DeepSeek-V4-Flash";
-   - the workload: its type (LLM inference, training, world model, diffusion, ...), the phase or
-     step where it applies (prefill / decode, forward / backward / optimizer, denoising step), and
-     the sizes that set the shapes (batch, sequence or frame lengths, resolution, parallelism);
-   - the environment: container image and tag, or the framework, PyTorch and ROCm/CUDA versions
-     with commits; and the GPU arch.
-
-   A model built to be generic says so and names the models it was checked on.
-2. **Mapping table.** One row per op key in the diff:
-   - the tree event name, as in the trace;
-   - the implementation the event calls: the path, in the framework or vendor library at the
-     stated version, of the function behind the op, for example the aiter Python file that
-     registers the custom op, and the kernel source it launches;
-   - the class;
-   - whether the key is a real op, a pseudo op, a synthetic op or category-only;
-   - the `Input Dims` slots the model reads;
-   - the `Concrete Inputs` the model reads;
-   - the shapes used in tests and validation.
-
-   The rows match `models.txt` exactly: no missing keys and no extra ones.
-3. **Per operation:**
-   - **Pseudo op:** when the key is a pseudo op, say why the profiler event is the wrong unit to
-     model and why a direct mapping, a category-only mapping or shape-profiler instrumentation does
-     not work. Also name the report rows or analysis that read it, and include the result of the
-     authoring skill's stability and cost check.
-   - **Shape assumptions:** any value the model does not read from the event's `Input Dims`,
-     `Input type` or `Concrete Inputs`. That covers a default, a constant, model geometry, a count
-     derived from the annotation, or a value taken from a kernel name. For each, say why it is
-     needed and what the model does when it does not hold.
-   - **Hardware correlation:** one row per validated shape with the FLOPs ratio and the bytes
-     ratio from hardware counters (measured over predicted), the validator's `match_status`, and
-     the cause of each deviation. A missing validation is a gap the reviewer reports, not a
-     section to skip.
-4. **No absolute performance numbers.** No runtimes, time shares, TB/s or TFLOP/s anywhere in the
-   description. Ratios and predicted or measured FLOPs and bytes are allowed.
-5. **Current at head.** The description describes the head commit. Sections about code a revision
-   removed, numbers from an earlier revision, and files the diff does not contain are removed.
+- **Target** covers any workload type (inference, training, world model, diffusion, ...), its phase
+  or step, and the sizes that set the shapes. A model built to be generic says so and names the
+  models it was checked on.
+- **Mapping** has one row per op key in the diff, matching `models.txt` exactly. Implementation is
+  the path, at the stated version, of the function behind the op (for example the aiter Python
+  file that registers the custom op) and the kernel source it launches.
+- **Hardware validation** covers every variant rule P11 requires. A missing validation is a gap the
+  reviewer reports, not a section to skip.
+- **No absolute performance numbers:** no runtimes, time shares, TB/s or TFLOP/s. Ratios and
+  predicted or measured FLOPs and bytes are allowed.
+- **Current at head:** no sections about removed code, numbers from earlier revisions, or files the
+  diff does not contain.
 
 Example of one operation's entry:
 
@@ -65,8 +39,6 @@ Hardware correlation:
 ```
 
 ## Template
-
-Copy this into the PR and fill every section. Write "none" rather than deleting a section.
 
 ````markdown
 ## Target

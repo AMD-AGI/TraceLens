@@ -16,14 +16,16 @@ the rule only says how the review checks it. When an owner section and a rule di
 and the disagreement goes on the card as a note for the skill maintainers, not as a finding against
 the PR.
 
-Every rule cites the PR it was learned from. Each rule also says when it must stay silent.
+Each rule states a general failure, says when it stays silent, and cites the PRs it was learned from.
+A Source line is evidence, not a pattern: fire a rule because its condition holds in this diff, never
+because the diff resembles a Source case.
 
 ## Index
 
 | The diff... | Read |
 |---|---|
 | adds or changes a mapping key, matcher or category pattern | P1 P2 P9 P14 P22 |
-| maps a `(Synthetic Op)`, kernel-name or `kernel_shapes::` key to a class | P1 P22 P23 |
+| maps a `(Synthetic Op)`, kernel-name or shape-profiler key to a class | P22 P23 |
 | adds or changes `flops()`, `bytes()`, `get_param_details` or a precision method | P3 P5 P6 P7 P8 P15 P16 P18 P19 |
 | adds a backward model or a `*_bwd` category | P17 |
 | adds class-level state (a cache, a registry, a counter) | P20 |
@@ -37,30 +39,17 @@ Every rule cites the PR it was learned from. Each rule also says when it must st
 
 ### P1 -- The key is a CPU op name
 **Owner:** perf-model-generate reference.md, Register ("Key the mapping on the CPU op name").
-The key appears as a `cpu_op` `name` in a trace, or is a registered pseudo op with an injector. It is
-not a kernel name, not a `hip*Launch*->` or `hipGraphLaunch->` name, and not a `(Synthetic Op)` name
-mapped to a class.
-- A `<launcher>-><kernel> (Synthetic Op)` row copies the args of its parent (`_create_synthetic_op`
-  in `tree_perf.py`). A `hipModuleLaunchKernel->` prefix means no CPU op encloses the launch, so the
-  row has no `Input Dims` and the model never fires. Check for a Trace2Tree extension that copies
-  shapes onto the launcher (for example `mla_v4_stage2_shapes.py`). If there is none, the fix is the
-  generic shape profiler's `kernel_shapes::<kernel>` or `launcher_shapes::<launcher>` CPU op. Check
-  its operand order with a profiler probe, not the PR's assumed layout.
-- A shape-profiler CPU op is a real op. A class or docstring that calls it "synthetic" or
-  "backfilled" is a P4 finding.
-- A substring or `.*name` matcher must not match unrelated names. Test it with a made-up name that
+The key appears as a `cpu_op` `name` in a trace, or is a pseudo op with an injector. It is not a
+kernel name or a `hip*Launch*->` name; a `(Synthetic Op)` key mapped to a class goes to P23.
+- A shape-profiler op (`kernel_shapes::`, `launcher_shapes::`) is a real op. Calling it "synthetic"
+  in a class name or docstring is a P4 finding.
+- A substring or regex matcher must not match unrelated names. Test it with a made-up name that
   contains the substring.
 
-**Silent when:** `class_of_key` in `models.txt` is `real` or `pseudo` and the name is greppable in a
-trace or in the injector that creates it. A `(Synthetic Op)` key mapped to a category string is
-allowed. A `(Synthetic Op)` key mapped to a class is allowed when a shape-copy extension gives it
-`Input Dims`, and the docstring names that extension.
-**Source:** #1143 ("Are these kernel names or CPU op names?"), #1207 (`hipModuleLaunchKernel->`
-prefixes), #1292 ("`hipModuleLaunchKernel->*` (Synthetic Op) do not get any shapes"; use the
-generic shape profiler), #1228 (shape-profiler ops named `*_synthetic`; `.*_dense_partial` matches
-any name containing it), #1284 (stage-2 synthetic op is shaped by `mla_v4_stage2_shapes`).
-**Report:** `P1 <file>:<line> -- key <key> is a <kernel/launch/synthetic> name, not a CPU op` or
-`P1 <file>:<line> -- synthetic key <key> has no Input Dims; use <kernel_shapes::...>`
+**Silent when:** `class_of_key` is `real` or `pseudo` and the name is greppable in a trace or in its
+injector.
+**Source:** #1143, #1207, #1228 (`.*_dense_partial` matches any name containing it).
+**Report:** `P1 <file>:<line> -- key <key> is a <kernel/launch> name, not a CPU op`
 
 ### P2 -- The model holds for every caller
 **Owner:** perf-model-generate reference.md, EP3 (shared kernels) and Register (generic keys).
@@ -101,9 +90,8 @@ signature with the framework's schema and `TORCH_CHECK`s, not with the PR's own 
   two).
 
 **Silent when:** the class uses the template's minimal variant and inherits the roofline unchanged.
-**Source:** #1147, #1176 (×4), #1203 (×2), #1262 (no docstring), #1286 (`attn_bwd_split` slot order;
-split described as a mask), #1143 (docstring not updated for the new layout), #1228 (stale
-docstrings; one-norm docstring on a two-norm `flops()`).
+**Source:** #1147, #1176, #1203, #1262 (no docstring), #1286 (wrong slot order), #1143 and #1228
+(stale docstrings).
 **Report:** `P4 <file>:<line> -- docstring missing/incorrect <section>`
 
 ### P5 -- Values come from the event
@@ -115,31 +103,22 @@ is checked against the kernel source for every variant the callers launch. Kerne
 always list everything the kernel does.
 **Silent when:** the value is stamped on the event at injection time, shown in `param_details`, and
 documented as an assumption in the docstring and the PR description.
-**Source:** #1145 (`q_out` written at the bf16 width while it is fp8), #1176 (topk taken from the op
-name; `_FLASH_DEFAULTS`; `TL_MODEL`), #1207 (head count hardcoded instead of re-profiling with the
-shape profiler), #1228 (`NUM_EXPERTS = 32`, `INTER_DIM = 4096`, `E = num_experts * 8` marked
-"TEMPORARY HARDCODE"), #621 ("kernel names may not always fully represent the actual fused ops"),
-#1262 (group size from the kernel template).
+**Source:** #1145 (dtype of the wrong argument), #1176 (topk from the op name; env var), #1207 and
+#1228 (hardcoded geometry), #621 and #1262 (values from kernel names).
 **Report:** `P5 <file>:<line> -- <value> taken from <name/constant/env/other arg>; read it from <arg>`
 
 ### P6 -- Guarded annotation use
 **Owner:** perf-model-generate reference.md, "Annotation use for other inference ops".
-An annotation-derived count is used only when its guards hold: rows match (Σ sq equals the op's
-rows), it is capped at the buffer dimension, and compressed inputs are scaled by the compression
-ratio or return no-perf.
-- A per-query count is derived per query, not from a batch average. For causal attention, query i
-  of a request with prefix P sees `min(topk, P + i + 1)` keys. `ceil(sk / sq)` is right for decode
-  only.
-- Context (`c_*`) and generation (`g_*`) groups are handled separately, with request counts from
-  `context_requests` and `generation_requests`. VERIFY steps put draft tokens in `c_*` but count the
-  requests as generation.
-- Equal-length requests are the only case where group aggregates are exact. The docstring states
-  the error for varied lengths.
+An annotation-derived count is used only under the owner's guards (rows match, capped at the buffer
+dimension, compressed inputs scaled or no-perf).
+- A per-query count (selected keys, causal pairs, visible keys under a mask) is derived per query
+  from the kernel's own bound, not from a batch average.
+- Annotation groups are handled as the owner section defines them. Where aggregates are exact only
+  for equal lengths, the docstring states the error for varied lengths.
 
-**Silent when:** the op is `InferenceAttention` whose base class already consumes the annotation, and
-its inputs are raw-token sized.
-**Source:** #1176 (`topk_transform_512` decode bytes 3.4× over the measurement with 4× compression),
-#1292 (`min(topk, ceil(sk/sq))` under-counts prefill FLOPs 128× to 3080×).
+**Silent when:** the base class already consumes the annotation and the inputs are raw-token sized.
+**Source:** #1176 (compressed inputs counted raw), #1292 (a decode-only per-query formula applied to
+prefill).
 **Report:** `P6 <file>:<line> -- annotation <field> used without <guard>`
 
 ### P7 -- Symmetric no-perf handling
@@ -159,30 +138,18 @@ is and where its value comes from, in the docstring or next to it.
 ### P9 -- Mapping placement and overlap
 **Owner:** perf-model-generate reference.md, "Output modes" (do not edit `torch_op_mapping.py` for
 perf-model authoring).
-Inference perf models are mapped in `pseudo_ops_perf_utils.py`, not `torch_op_mapping.py`. A key is
-mapped once: check `main` and every PR in `openprs.txt` that touches the same mapping file. Stale or
-commented-out mapping lines are findings.
-- Inference category mappings also go in the extensions, not `OP_CATEGORY_PATTERNS`.
-- A mapping is a dict entry (`"<key>": <module>.<class>`). A new `register_perf_model_matcher`
-  function per op, or model-specific code in `torch_op_mapping.py`, is a finding.
-- Classes go in the extension file for their family (`rmsnorm_perf_model_extensions.py`,
-  `attention_perf_model_extensions.py`, ...), not in core `perf_model.py`. New classes in a core
-  module are listed in `__all__`, and imports stay at the top of the file.
-- Core helpers the PR adds are used (an unused `_CXX_DTYPE_TO_TORCH` is a finding).
-- An extension mapping does not silently override a core mapping for the same key, and a key is
-  not both mapped to a class and listed as category-only.
-- Perf-model-specific logic (which kernels a model claims, name-prefix checks) stays in the perf
-  model or its mapping, not in `tree_perf.py`.
+Classes and mappings go where the owner section puts them, next to the rest of their op family.
+- A key is mapped once: check `main` and every PR in `openprs.txt` that touches the same mapping
+  file. An extension mapping does not silently override a core one, and a key is not both mapped to
+  a class and category-only.
+- A mapping is a dict entry (`"<key>": <module>.<class>`), not a per-op matcher function.
+- Perf-model logic (which kernels a model claims, name-prefix checks) stays in the model or its
+  mapping, not in `tree_perf.py`.
 
-**Silent when:** the key is new in the whole tree and in every open PR, and every new line is in an
-extension file.
-**Source:** #1207 (mapping in `torch_op_mapping.py`), #1147 vs #1203 and #1147 vs #1206 (same op
-mapped in two PRs), #1206 (stale comment), #1228 (six per-op matcher functions and inference
-category patterns in `torch_op_mapping.py`; unused `_CXX_DTYPE_TO_TORCH`), #1262 (SGLang class in
-`perf_model.py`, mapping in `torch_op_mapping.py`), #1240 (op in `perf_model.py` while the rest of
-the family is in an extension; mid-file imports), #1288 (classes appended after `__all__`), #651
-(extension mapping overrode the core `aiter::fmha_v3_varlen_fwd` mapping), #630 (model code left
-for a category-only op), #621 (Triton prefix checks in `tree_perf.py`).
+**Silent when:** the key is new in the tree and in every open PR, and its class and mapping sit with
+their family.
+**Source:** #1147 vs #1203 and #1206 (one op mapped in two PRs), #1207 and #1262 (placement), #1228
+(per-op matchers), #651 (override of a core mapping), #621 (prefix checks in `tree_perf.py`).
 **Report:** `P9 <file>:<line> -- <key> also mapped in <main/#PR> / placed in <file>`
 
 ### P10 -- PR scope
@@ -194,39 +161,30 @@ downstream analysis, the other variants of the op, and the kernel tuner interfac
   `review-pr`, and also check that it is safe on the formats the PR does not target.
 
 **Silent when:** the PR adds models for one op family and no injector, or links the scoping issue.
-**Source:** #1176 ("move all pseudo ops to a different PR"), #1205 (MegaMoE converted to draft for
-scoping), #1228 (`_propagate_annotation_to_synthetic_ops`, O(events × annotations), duplicates the
-annotation pass), #1286 and #1288 (an unrelated `gemm_fp4_impl` `has_bias` edit raises IndexError
-on 7-slot events).
+**Source:** #1176 ("move all pseudo ops to a different PR"), #1205 (fused op without scoping),
+#1228 (a second annotation pass in core), #1286 and #1288 (an unrelated model edit).
 **Report:** `P10 -- PR mixes <families / pseudo ops with real ops> / large fused op with no scoping issue`
 
 ### P11 -- Hardware evidence
 **Owner:** validate-perf-model SKILL.md (Outputs, Rules) and reference.md ("What to validate",
 "Investigating a deviation").
-Every modeled op is validated by the review's own validator run (SKILL.md Step 6). Findings:
+Every modeled op has validator ratios, from the description or from the review's run (SKILL.md
+Step 6). Findings:
 - a row whose `match_status` is `over-predicted`, `no prediction` or `deviation-suspect` after the
-  investigation;
-- a required variant from "What to validate" that was not run;
+  owner's investigation;
+- a required variant not run. Required: the owner's "What to validate", both sides of every launch
+  config switch the callers reach (batch, dtype, head dim, template value), and for annotation-driven
+  ops several requests of varied lengths in one step;
 - the harness ran a different kernel than the trace.
 
-Before calling a deviation explained or unexplained:
-- For VALU-only ops (norms, elementwise), `TOTAL_32_OPS` is `(2·FMA + INT32 + ADD + MUL +
-  TRANS)·64`. It counts all 64 lanes of a partly filled wave and includes integer instructions, so
-  the ratio moves with block size. Collect the raw `SQ_INSTS_VALU_*` and `SQ_WAVES`, and divide by
-  the wave fill before comparing.
-- When the kernel's launch config depends on batch size, validate on both sides of the switch. A
-  ratio that changes only with the config is a kernel effect, not a model error.
-- For annotation-driven ops, validate one request and at least 8, with equal and varied lengths,
-  and a prefill+decode mix.
-- A ratio the PR computes with its own counter formula does not count. Only the validator's ratio
-  does.
-- A ratio that matches only because two effects cancel is not a `match`.
+A ratio from the PR's own counter formula does not count, and a ratio that matches only because two
+effects cancel is not a `match`. A deviation is explained only by a measurement (a raw counter, a
+second shape), not by argument.
 
 **Silent when:** every row is `match` or `deviation-explained`, and the variants are covered.
-**Source:** #1145 (~2× over the measurement), #1176 (3.4× over the measurement), #1239 (bytes ratio
-explained by per-XCD L2 re-reads), #1262 (FLOPs 1.62 / 1.03 / 0.87 across group sizes from partial
-waves and INT32; PR's 64 × `SQ_INSTS_VALU_FLOPS_FP32` gave 1.43), #1292 (decode 4.5× under the
-8-warp config only; batches of 8 found the uniform-request error).
+**Source:** #1145, #1176 (over-predicted), #1239 and #1324 (bytes from per-XCD re-reads), #1262 and
+#1317 (VALU ratios moved by INT32 and partial waves), #1292 (error only under one launch config and
+only with varied request lengths).
 **Report:** `P11 <op> -- <shape>: <ratio> <match_status>; <cause or "unexplained">`
 
 ### P12 -- A pseudo op is necessary
@@ -252,20 +210,15 @@ modeled `aten::mm` rows; every call gets 1 token).
 
 ### P13 -- PR description contract
 **Owner:** [`references/pr_description.md`](references/pr_description.md).
-The description opens with the model, the workload and the environment (container image, or the
-framework and toolkit versions). It has a mapping table: tree event, the path of the implementation it calls
-(for example the aiter Python file and the kernel source), class, Input Dims and Concrete Inputs
-read, and the shapes tested. The workload is any type (inference, training, world model, ...). For each op it gives the pseudo-op or synthetic-op reason, the
-shape assumptions, and the FLOPs and bytes ratios from hardware counters with every deviation
-explained. It carries no absolute runtimes. Where the review ran the same shape, the reported ratios must reproduce within the
-validator's band.
-On a re-review, check the description again against the new head. A section about code the
-revision removed, or a number from an earlier revision, is a finding. So is a description that
-lists files or harnesses the diff does not contain.
-**Silent when:** every section is present and the ratios reproduce.
-**Source:** #1176, #1205, #1207, #1240 (description kept the removed wrappers and the old bytes
-formula), #1288 (606 MiB quoted where the model gives 459 MiB), #1228 (harness files listed but
-absent), #1256 and #1262 (runtimes and time shares instead of ratios).
+Check the description against the contract and the diff at head. Beyond a missing section, a
+finding is: a mapping table that differs from `models.txt`; a claim the diff or the named
+environment does not bear out (a file, a harness, an argument "newer releases pass"); a ratio that
+does not reproduce within the validator's band where the review ran the same shape and environment;
+or an absolute runtime.
+**Silent when:** every section is present, matches the diff, and the ratios reproduce.
+**Source:** #1240 and #1288 (stale sections and numbers), #1228 (harness listed but absent), #1256
+and #1262 (runtimes), #1316–#1318 (no environment, so ratios could not be tied to a version),
+#1324 (an argument no release passes).
 **Report:** `P13 -- description <missing section / no workload or environment / mapping table incomplete / no hardware validation / has runtimes / ratio <x> does not reproduce (measured <y>)>`
 
 ### P14 -- Model the leaf CPU op, not a wrapper
@@ -283,10 +236,8 @@ that already have models.
   clone model only renames the copy row, and the time is listed twice in the category sheets.
 
 **Silent when:** no descendant CPU op of the key has a model or `Input Dims`.
-**Source:** #1288 (`FP4GemmMXFunction`, `FP4GroupedMLPMXFunc` and
-`LinearWithGradAccumulationAndAsyncCommunication` over modeled `gemm_fp4_impl` / `aten::mm`), #1240
-(pseudo ops that only renamed modeled `gemm_fp4_impl` rows), #1224 (`aten::clone` over
-`aten::copy_`).
+**Source:** #1288 (autograd Functions over modeled GEMMs), #1240 (pseudo ops renaming modeled
+rows), #1224 (`aten::clone` over `aten::copy_`).
 **Report:** `P14 <file>:<line> -- <key> wraps modeled <child ops>; map the leaf ops instead`
 
 ### P15 -- Bytes per tensor from the stored shape
@@ -297,10 +248,8 @@ docstring's bytes equation is summed: scales, LSEs, partials and second weights 
 test whose expected value encodes the same mistake does not clear the finding: recompute the
 expectation from the stored shapes.
 **Silent when:** every term in `bytes()` maps to one docstring term and one `Input Dims` slot.
-**Source:** #1240 (`gemm_fp4_impl` drops the A scales; `a6w4_mm_qa_prequant_w` counts the packed
-weight at `N * K * 1`, with tests expecting both), #1228 (`fused_norm_residual_triton` counts one
-weight; the kernel reads two), #1224 (`Float4_e2m1fn_x2` set to 0.5 bytes would halve every packed
-FP4 tensor read at its stored shape).
+**Source:** #1240 (scales dropped; packed weight at the logical shape, with tests expecting both),
+#1228 (one of two weights counted), #1224 (a packed-type width change).
 **Report:** `P15 <file>:<line> -- <tensor> bytes <missing / at logical shape>; expected <value> at <shape>`
 
 ### P16 -- The base-class contract holds
@@ -382,9 +331,9 @@ a synthetic op last (P23).
 For each finding, state what a kernel-name change, a new template value or a new model would break.
 **Silent when:** the key is a framework op or `launcher_shapes::` name and no descendant op is
 modeled.
-**Source:** #1143 ("Are these kernel names or CPU op names?"), #1207 (per-kernel MQA logits keys with
-the head count in the name), #1228 (six per-kernel `*_synthetic` matchers), #1256 (`triton_tem_*`
-autotune variants), #1292 (kernel-name keys "change much more frequently").
+**Source:** #1143, #1207 (head count in the key), #1228 (per-kernel matchers), #1256 (autotune
+variants), #1292 (kernel names "change much more frequently"), #1303 (a shape-profiler name with an
+arity suffix that depends on what else the trace holds).
 **Report:** `P22 <key> -- <too fine: kernel/template/variant name | too coarse: wraps <ops>>; model at <name>`
 
 ### P23 -- A synthetic-op model is justified
@@ -396,8 +345,9 @@ Trace2Tree shape-copy extension in the tree that gives the row its shapes (for e
 description shows:
 - **Why:** no framework op or shape-profiler op carries the shapes. Verified by the review with a
   shape-profiler probe (SKILL.md Step 5).
-- **Shapes:** where the row's `Input Dims` come from (a parent CPU op, or a Trace2Tree shape-copy
-  extension named in the docstring). A `hipModuleLaunchKernel->` row with no copier has none (P1).
+- **Shapes:** where the row's `Input Dims` come from. A synthetic row copies its parent's args
+  (`_create_synthetic_op` in `tree_perf.py`); under a bare `hip*Launch*` parent it has none unless an
+  extension named in the docstring copies them.
 - **Stability:** the kernel name is stable across the framework versions and configs the callers
   use. Name every template or autotune part that can change.
 - **No double count:** the parent CPU op has no model of its own that already covers this kernel,
@@ -406,7 +356,6 @@ description shows:
   op.
 
 **Silent when:** the synthetic key is mapped to a category string only.
-**Source:** #1207 ("Are the synthetic op models required even with shape profiler? We need to be
-careful while adding those mappings."), #1292 (no shapes; use the generic shape profiler), #1284
-(`mla_v4_stage2_shapes` copies the shapes), #1228 (shape-profiler ops named synthetic).
+**Source:** #1207 ("Are the synthetic op models required even with shape profiler?"), #1292 (no
+shapes; use the shape profiler), #1284 (a shape-copy extension).
 **Report:** `P23 <key> -- synthetic-op model <without a shape-copy extension | missing why/shapes/stability/double-count/exit plan>`

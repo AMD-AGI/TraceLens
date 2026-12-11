@@ -1,12 +1,10 @@
 ---
 name: review-perf-model-pr
 description: >-
-  Review a TraceLens pull request that adds or changes perf models (FLOPs, bytes, compute precision),
-  op mappings or pseudo-op injectors. Invoke with a PR number when asked to review, re-review or
-  validate a perf-model PR. Reads the perf-model-generate and validate-perf-model skills on every run
-  and checks the PR against them, gates pseudo ops, checks each op's docstring and the PR description,
-  runs the validate-perf-model skill on every modeled op the description does not validate, and writes a card with the blocking issues
-  and the validation ratios.
+  Review a TraceLens pull request that adds or changes perf models, op mappings or pseudo-op
+  injectors. Invoke with a PR number to review, re-review or validate a perf-model PR. Checks the PR
+  against the perf-model-generate and validate-perf-model skills and rules.md, validates on hardware
+  every op the description does not, and writes a card with the blocking issues and the ratios.
 license: MIT
 ---
 
@@ -114,7 +112,7 @@ python3 .claude/skills/review-perf-model-pr/scripts/list_perf_model_changes.py "
 This writes `models.txt`: added classes, mapping keys with `class_of_key` (`real`, `pseudo`,
 `category-only`, `synthetic`, `kernel-launch`, `unknown`), injectors and injected names.
 - Resolve every `unknown` by reading the injector or a trace.
-- Compare the list with the description's "Operations added" section (P13).
+- Compare the list with the description's mapping table (P13).
 - Run the PR's changed tests from `$WORK/tree` and record the result in `tests.txt`. A changed test
   that fails at head is blocking. A passing test does not clear a FLOPs or bytes finding: recompute
   its expected value from the source.
@@ -126,24 +124,15 @@ This writes `models.txt`: added classes, mapping keys with `class_of_key` (`real
 
 ## Step 4 -- Pseudo-op gate
 
-Each `synthetic` or kernel-name key mapped to a class goes through this gate too, against P23
-instead of P12.
-
-For each `pseudo` key and each injector, write `$WORK/pseudo/<name>.md`. It holds the motivation and
-the application from the description, the owner's stability and cost table, and the tree checks from
-P12.
-
-With a trace:
-- build the report from `base_tree` and from `tree`, with the report's default flags;
-- record which rows changed, whether any row that was modeled before is no longer modeled, how many
-  kernels are attached, and each call's geometry.
-
-Without a trace, write `SKIPPED` for the tree checks. A pseudo op that fails P12 stops here: its
-model is not reviewed or validated, and the card says so.
+For each `pseudo` key and injector (against P12), and each `synthetic` or kernel-name key mapped to
+a class (against P23), write `$WORK/pseudo/<name>.md` with the rule's evidence. With a trace, build
+the report from `base_tree` and `tree` with default flags and record the changed rows, rows no
+longer modeled, kernels attached and each call's geometry; without one, write `SKIPPED` for the tree
+checks. A key that fails stops here, and the card says so.
 
 ## Step 5 -- Per-op review
 
-For every `real` key and every pseudo op that passed Step 4, write `$WORK/ops/<key>.md`:
+For every `real` key and every key that passed Step 4, write `$WORK/ops/<key>.md`:
 
 1. **Source:** the framework binding and the kernel that runs, read in the validation environment,
    with paths.
@@ -170,24 +159,21 @@ For every `real` key and every pseudo op that passed Step 4, write `$WORK/ops/<k
 
 ## Step 6 -- Hardware validation
 
-An op is covered when the description gives FLOPs and bytes ratios from hardware counters for every
-variant in the validation skill's "What to validate", with each deviation explained (P13). If every
-op is covered, write `COVERED BY PR` in `$WORK/validation/summary.md` and go to Step 7.
+An op is covered when the description gives FLOPs and bytes ratios for every variant P11 requires,
+with each deviation explained. If every op is covered, write `COVERED BY PR` in
+`$WORK/validation/summary.md` and go to Step 7.
 
-Otherwise run the validate-perf-model skill on each uncovered op and variant, in the environment and
-on the GPU from Inputs, from `$WORK/tree`, with `--output-dir $WORK/validation`. Its harness, cases,
-kernel-check and deviation procedures apply as written. On top of them, the review adds the
-following:
+Otherwise run the validate-perf-model skill on each uncovered variant, in the environment and on the
+GPU from Inputs, from `$WORK/tree`, with `--output-dir $WORK/validation`. Its procedures apply as
+written. The review adds:
 
 - **Old base:** if `$WORK/tree` predates `validate_perf_model`, copy the local checkout's
   `TraceLens/Agent/PerfModel` into it.
 - **Harness:** use the PR's harness. Otherwise add a reviewer harness in `$WORK/tree` only, and say
   on the card that the PR's ratios cannot be reproduced from the PR.
-- **Extra variants:** cover both sides of a batch-dependent launch config, every template value the
-  callers use, and, for annotation-driven ops, at least 8 requests and a prefill+decode mix (P11).
 - **Wrong model:** validate the corrected equation with a reviewer copy of the class, so the card
   can quote the ratios the fix gives.
-- **Compare:** where your run and the description share a shape, the ratios agree (P13).
+- **Compare:** where your run and the description share a shape, check the ratios agree (P13).
 
 Write the per-shape table to `$WORK/validation/summary.md`, or `SKIPPED` with the unvalidated ops.
 
@@ -207,8 +193,9 @@ A `FIRE` cites a line this PR changes, or a validation row. `CLEAR` names what y
 
 Use the same format as `review-pr` Step 7, in `$WORK/refutations.txt`: one block per `FIRE`, with an
 `ATTEMPT` that names a file, symbol or command, and `SURVIVES` or `DROPPED`. Check whether the line
-is pre-existing (against `base_tree`), whether the trigger is reachable in a real configuration, and
-whether `comments.txt` already raised it. A measured ratio can only be refuted by another
+is pre-existing (against `base_tree`), whether the trigger is reachable in a real configuration,
+whether the finding rests on this diff's code rather than on its likeness to a rule's Source case,
+and whether `comments.txt` already raised it. A measured ratio can only be refuted by another
 measurement.
 
 ## Step 9 -- Card
@@ -244,6 +231,10 @@ Checked: <files and symbols read> | Ran: <commands> | Base: <sha> | Head: <sha> 
 ## Adding a rule
 
 When a human reviewer catches something this skill missed:
-- add it to `rules.md` with the PR it came from and a "Silent when" line;
 - if the authoring or validation skill should own it, change that skill instead, and point the rule
-  at the section that owns it.
+  at the section that owns it;
+- otherwise extend an existing rule before adding one, and state the failure class, not the PR's
+  symbol, kernel or number. Those go on the Source line;
+- before adding, check the rule against two merged perf-model PRs from other op families: it stays
+  silent on correct code and fires only where the condition holds. A rule only one PR can trigger
+  is a Source example of a broader rule, not a rule.
