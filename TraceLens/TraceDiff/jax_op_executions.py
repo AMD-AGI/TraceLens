@@ -20,7 +20,8 @@ from typing import Dict, List, Optional, Tuple
 
 from ..TreePerf.tree_perf import JaxTreePerfAnalyzer
 from ..util import TraceEventUtils
-from .jax_command_buffers import EXACT, INFERRED, resolve_command_buffers
+from .jax_collectives import resolve_collectives, trace_scope
+from .jax_command_buffers import AMBIGUOUS, resolve_command_buffers
 from .jax_hlo_schedule import read_hlo_schedule
 from .jax_hlo_scopes import find_hlo_proto, read_hlo_op_scopes
 
@@ -99,8 +100,9 @@ class JaxOpExecution:
     shapes: Optional[Tuple[tuple, Tuple[str, ...]]] = None
     collective: Optional[str] = None
     kernel_names: List[str] = field(default_factory=list)
-    # How the HLO op was found: None (the trace's own metadata) or, for kernels
-    # recovered from a command buffer, "exact" or "inferred" (see jax_command_buffers).
+    # How the HLO op was found: None (the trace's own metadata), "exact" or "inferred"
+    # (see jax_command_buffers and jax_collectives), "shape" when only the shape of
+    # the op is known, or "scope" when only its JAX scope is known.
     resolution: Optional[str] = None
 
     @property
@@ -270,40 +272,73 @@ def _load_scopes(analyzer, module: str, kernels: list):
     )
 
 
-def _resolve_kernels(tree, schedule, pid: int, module: str) -> Dict[int, tuple]:
-    """``UID -> (instruction, kind, scope)`` for command-buffer kernels recovered exactly.
+SHAPE_ONLY = "shape"
+SCOPE_ONLY = "scope"
 
-    Uses every step of the module on the device, since a command buffer's
-    replays in different steps identify each other's candidates.
+
+def _resolved_op(res, event: dict, schedule, ops: dict):
+    """``(hlo_op, kind, scope, metadata)`` a resolution gives a kernel, or None.
+
+    An instruction pinned by the resolution gives its op, metadata and scope. For an
+    ambiguous collective the candidates are not told apart, but the scope the trace
+    records is still right: if they share one shape, that shape is kept too (with the
+    trace's tag, which identifies the op); otherwise only the scope is.
+    """
+    name = res.instruction
+    if name is not None:
+        if ("%" + name) not in ops:
+            return None
+        ins = schedule.instructions[name]
+        scope = ins.scope or ins.body_scope or trace_scope(event)
+        return name, res.kind, scope, ops["%" + name]
+    if res.kind != AMBIGUOUS or not res.candidates:
+        return None
+    metas = [ops.get("%" + c) for c in res.candidates]
+    if (
+        all(m is not None for m in metas)
+        and len({str(shapes_of(m)) for m in metas}) == 1
+    ):
+        return None, SHAPE_ONLY, trace_scope(event), metas[0]
+    return None, SCOPE_ONLY, trace_scope(event), None
+
+
+def _resolve_kernels(tree, schedule, pid: int, module: str) -> Dict[int, tuple]:
+    """``UID -> (hlo_op or None, kind, scope, metadata)`` for recovered kernels.
+
+    Command-buffer kernels and unattributed collectives, over every step of the
+    module on the device: replays and collective launches in one step identify those
+    of the other steps.
     """
     if schedule is None:
         return {}
-    hlo_ops = getattr(tree, "hlo_ops", None) or {}
+    ops = (getattr(tree, "hlo_ops", None) or {}).get(module, {})
     events = [
         e
         for e in _kernels(tree)
         if e["pid"] == pid and e["args"]["hlo_module"] == module
     ]
-    ops = hlo_ops.get(module, {})
+    by_uid = {e.get("UID"): e for e in events}
+    resolutions = dict(resolve_command_buffers(events, schedule, pid, module))
+    resolutions.update(resolve_collectives(events, schedule, pid, module))
     resolved = {}
-    for uid, res in resolve_command_buffers(events, schedule, pid, module).items():
-        name = res.instruction
-        if name is not None and ("%" + name) in ops and res.kind in (EXACT, INFERRED):
-            ins = schedule.instructions[name]
-            resolved[uid] = (name, res.kind, ins.scope or ins.body_scope)
+    for uid, res in resolutions.items():
+        hit = _resolved_op(res, by_uid[uid], schedule, ops)
+        if hit is not None:
+            resolved[uid] = hit
     return resolved
 
 
-def _with_resolution(event: dict, resolved: Dict[int, tuple], ops: dict) -> dict:
-    """The event, with its HLO op and metadata set from the resolved instruction."""
+def _with_resolution(event: dict, resolved: Dict[int, tuple]) -> dict:
+    """The event, with the recovered HLO op (when there is one) and metadata."""
     hit = resolved.get(event.get("UID"))
     if hit is None:
         return event
-    name, kind, scope = hit
+    name, kind, scope, metadata = hit
+    args = dict(event["args"], hlo_op=name) if name is not None else event["args"]
     return dict(
         event,
-        args=dict(event["args"], hlo_op=name),
-        metadata=ops["%" + name],
+        args=args,
+        metadata=metadata,
         resolution=kind,
         resolved_scope=scope,
     )
@@ -332,8 +367,7 @@ def collect_op_executions(
     program_id, scopes, schedule = _load_scopes(analyzer, module, kernels)
     resolved = _resolve_kernels(tree, schedule, pid, module)
     if resolved:
-        ops = tree.hlo_ops.get(module, {})
-        kernels = [_with_resolution(e, resolved, ops) for e in kernels]
+        kernels = [_with_resolution(e, resolved) for e in kernels]
 
     groups = collections.defaultdict(list)
     for event in kernels:

@@ -271,10 +271,14 @@ helper kernels launched with the main kernel are included.
   trace. The tool recovers the instruction behind a kernel from the scheduled HLO,
   using the kernel's name and the kernel's position between ordinary kernels of the
   same stream. A kernel is recovered when its name matches an instruction, or when
-  only one instruction fits its position. A kernel that could be several instructions stays unattributed
-  and is matched by class and order only. Collective kernels on the communication
-  stream are not recovered yet. Check `coverage.json` for how much of the GPU time
-  is still unattributed.
+  only one instruction fits its position. A kernel that could be several instructions
+  stays unattributed and is matched by class and order only.
+- Collective kernels on the communication stream carry a runtime tag rather than an
+  HLO name. The tool matches each one to a collective start in the scheduled HLO by
+  its JAX scope, its collective type, and the main-stream kernels around it. When
+  several starts fit, the kernel keeps its scope and, if the starts share one shape,
+  that shape too. Check `coverage.json` for how much of the GPU time is still
+  unattributed.
 - Scope paths are coarse. Several ops can share one scope, so a `scope` tier match
   with different shapes is weaker evidence than `scope+shape`.
 

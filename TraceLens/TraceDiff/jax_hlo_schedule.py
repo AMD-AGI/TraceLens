@@ -95,6 +95,8 @@ class HloSchedule:
     order: Dict[str, List[str]] = field(default_factory=dict)
     # computations that are bodies of fusions (their ops run inside one kernel)
     fusion_bodies: set = field(default_factory=set)
+    # the entry computation, which runs once per execution of the program
+    entry: Optional[str] = None
 
     def __post_init__(self):
         self._by_kernel_name: Dict[str, List[str]] = {}
@@ -135,6 +137,8 @@ def parse_schedule(hlo_text: str) -> HloSchedule:
             computation = header.group("name") if header else None
             if computation is not None:
                 schedule.order.setdefault(computation, [])
+                if line.startswith("ENTRY"):
+                    schedule.entry = computation
             continue
         if computation is None:
             continue

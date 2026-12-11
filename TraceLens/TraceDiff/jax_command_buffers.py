@@ -45,6 +45,7 @@ from .jax_hlo_schedule import HloInstruction, HloSchedule
 
 COMMAND_BUFFER_PREFIX = "command_buffer"
 EXACT, INFERRED, AMBIGUOUS, UNRESOLVED = "exact", "inferred", "ambiguous", "unresolved"
+USABLE_KINDS = (EXACT, INFERRED)
 
 _COLLECTIVE_OPCODES = (
     "all-gather",
@@ -68,7 +69,7 @@ class KernelResolution:
     @property
     def instruction(self) -> Optional[str]:
         """The HLO instruction, when the kernel's instruction is known."""
-        if self.kind in (EXACT, INFERRED) and len(self.candidates) == 1:
+        if self.kind in USABLE_KINDS and len(self.candidates) == 1:
             return self.candidates[0]
         return None
 
