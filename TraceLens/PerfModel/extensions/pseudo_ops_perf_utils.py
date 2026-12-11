@@ -279,6 +279,8 @@ def get_pseudo_op_category_only_mappings():
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
         "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::get_mla_metadata_v1": "InferenceAttention",
+        # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
+        "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
         # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
         "aiter::indexer_score_topk": "InferenceAttention",
         # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
