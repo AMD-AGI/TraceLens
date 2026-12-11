@@ -530,9 +530,10 @@ def test_category_batch_reports_each_op_and_marks_failures(
         "add_rmsnorm": "OK",
         "rmsnorm_dynamicquant": "OK",
         "fused_qk_rmsnorm": "FAIL",
+        "sglang_hc_combine_norm": "FAIL",
     }
     assert "perf-model-only" in (out / "rms_norm" / "validation_report.txt").read_text()
-    assert "3 passed, 1 model-only, 1 failed out of 5 ops" in capsys.readouterr().out
+    assert "3 passed, 1 model-only, 2 failed out of 6 ops" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
