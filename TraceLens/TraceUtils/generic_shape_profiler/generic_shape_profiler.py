@@ -1001,7 +1001,13 @@ def _wrap_launch(
     fallback_name: str,
     hook_id: str,
     named: bool = True,
+    pointer_args: bool = False,
 ) -> bool:
+    """Wrap ``cls.method`` so each launch is annotated.
+
+    A launch with no tensor argument is skipped, unless ``pointer_args``: then
+    it is a raw-pointer launch, recorded from the calling launcher's arguments.
+    """
     original = getattr(cls, method, None)
     if original is None:
         return False
@@ -1025,7 +1031,7 @@ def _wrap_launch(
                 record = _positional_record(args, kwargs)
             else:
                 record = _bind_record(layout, args, kwargs)
-            if record is None:
+            if record is None and not pointer_args:
                 return original(self, *args, **kwargs)
             name = name_of(self) or fallback_name
         except Exception:  # pragma: no cover - never break the workload  # noqa: BLE001
@@ -1095,7 +1101,14 @@ def install_flydsl_hooks() -> bool:
     cls = getattr(mod, "JitFunction", None)
     if not isinstance(cls, type):
         return False
-    return _wrap_launch(cls, "__call__", _name_of, "flydsl_kernel", "flydsl.jit")
+    return _wrap_launch(
+        cls,
+        "__call__",
+        _name_of,
+        "flydsl_kernel",
+        "flydsl.jit",
+        pointer_args=True,  # contains pointer args
+    )
 
 
 class _TracedForeignCall:
