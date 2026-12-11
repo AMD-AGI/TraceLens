@@ -29,6 +29,9 @@ PERF_MODEL_EXT = "TraceLens.PerfModel.extensions.perf_model_extensions"
 MOE_EXT = "TraceLens.PerfModel.extensions.moe_perf_model_extensions"
 RMSNORM_EXT = "TraceLens.PerfModel.extensions.rmsnorm_perf_model_extensions"
 ATTN_EXT = "TraceLens.PerfModel.extensions.attention_perf_model_extensions"
+COLLECTIVES_EXT = (
+    "TraceLens.PerfModel.extensions.custom_collectives_perf_model_extensions"
+)
 PERF_MODEL = "TraceLens.PerfModel.perf_model"
 CORE_OP_MAP = "TraceLens.PerfModel.torch_op_mapping"
 
@@ -1830,6 +1833,37 @@ def _atom_flydsl_gdr_decode_event(args):
         H_K=max(1, args.num_heads_kv // 2),
         annotation=f"attn_0_0_{args.seq_len}_0_0_0_0",
     )
+
+
+# ---------------------------------------------------------------------------
+# Collectives
+# ---------------------------------------------------------------------------
+
+
+@register(
+    "sglang_outplace_all_reduce",
+    category="collective",
+    description="SGLang out-of-place TP all-reduce (multi-GPU)",
+    model=(COLLECTIVES_EXT, "sglang_outplace_all_reduce"),
+    defaults={"M": 32, "N": 2048, "world_size": 8},
+    trace_names=("sglang::outplace_all_reduce",),
+)
+def _sglang_outplace_all_reduce_event(args):
+    """Event for ``sglang::outplace_all_reduce`` on an ``(M, N)`` tensor.
+
+    The backend kernels (e.g. aiter's Lamport all-reduce) need IPC-mapped peer
+    buffers from every rank, so the harness runs one process per GPU at
+    ``world_size`` (8 by default, the TP width of the traced run).
+    """
+    dtype = _dtype_from_args(args, "in_dtype", _BF16)
+    return {
+        "name": "sglang::outplace_all_reduce",
+        "args": {
+            "Input Dims": [[args.M, args.N], [], []],
+            "Input type": [dtype, "", ""],
+            "Input Strides": [[args.N, 1], [], []],
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
