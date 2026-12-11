@@ -410,7 +410,8 @@ class TestMoeExtensions:
                 "Input type": ["c10::BFloat16", "float", "int", "c10::BFloat16"],
             },
         }
-        m = moe_ext.mfma_moe1_silu_mul(event)
+        muse_spark = TraceConstants({"moe_intermediate_size": 4096})
+        m = moe_ext.mfma_moe1_silu_mul(event, trace_constants=muse_spark)
         assert isinstance(m, moe_ext.MoEStage1)
         pd = m.param_details
         assert pd["num_tokens"] == 1362 * 8  # routed rows
@@ -429,6 +430,9 @@ class TestMoeExtensions:
         assert m.get_maf_type() == "matrix"
         with pytest.raises(NotImplementedError):
             m.flops_bwd()
+        # The intermediate size comes from the model config; without it, no perf.
+        no_config = moe_ext.mfma_moe1_silu_mul(event)
+        assert no_config.flops() is None and no_config.bytes() is None
 
     def test_mfma_moe1_silu_mul_no_dims_abstains(self):
         m = moe_ext.mfma_moe1_silu_mul({"args": {"Input Dims": None}})
