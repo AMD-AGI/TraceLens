@@ -6,7 +6,7 @@
 
 """Unit tests for TraceLens.util helpers."""
 
-import contextlib, glob, gzip, json, os, struct, sys, types, pytest, pandas as pd
+import contextlib, glob, gzip, json, os, shutil, struct, sys, types, pytest, pandas as pd
 from unittest.mock import patch
 from TraceLens.util import (
     DataLoader,
@@ -812,6 +812,49 @@ def test_process_protobuf_file_program_id_falls_back_to_module_name(
 
     assert graph_requests == ["jit_m"]
     assert "%jit_m_op" in hlo_ops
+
+
+@patch("TraceLens.util.suppress_native_hlo_logs")
+def test_dump_hlo_protos_in_isolation_tolerates_copy_problems(
+    mock_suppress, tmp_path, caplog
+):
+    """No symlinks, an existing proto and a failing copy must not lose the rest."""
+    mock_suppress.side_effect = lambda *a, **k: contextlib.nullcontext()
+    xplane = tmp_path / "run.xplane.pb"
+    xplane.write_bytes(b"x")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "jit_a(1).hlo_proto.pb").write_bytes(b"keep")
+    seen = {}
+
+    class FakeConvert:
+        @staticmethod
+        def xspace_to_tool_names(paths):
+            scratch_dir = os.path.dirname(paths[0])
+            seen["scratch_is_copy"] = not os.path.islink(paths[0])
+            for name in ("jit_a(1)", "jit_b(2)", "jit_c(3)"):
+                with open(os.path.join(scratch_dir, name + ".hlo_proto.pb"), "wb") as f:
+                    f.write(b"new")
+
+    real_copy = shutil.copy
+
+    def flaky_copy(src, dst, *args, **kwargs):
+        if "jit_c(3)" in dst:
+            raise OSError("disk full")
+        return real_copy(src, dst, *args, **kwargs)
+
+    with patch("TraceLens.util.os.symlink", side_effect=OSError("no symlinks")):
+        with patch("TraceLens.util.shutil.copy", side_effect=flaky_copy):
+            with caplog.at_level("WARNING"):
+                JaxProfileProcessor._dump_hlo_protos_in_isolation(
+                    FakeConvert, str(xplane), str(out_dir) + "/"
+                )
+
+    assert seen["scratch_is_copy"]
+    assert (out_dir / "jit_a(1).hlo_proto.pb").read_bytes() == b"keep"
+    assert (out_dir / "jit_b(2).hlo_proto.pb").read_bytes() == b"new"
+    assert not (out_dir / "jit_c(3).hlo_proto.pb").exists()
+    assert "Could not save HLO proto" in caplog.text
 
 
 def test_dataloader_load_json(tmp_path):
