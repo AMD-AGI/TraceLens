@@ -66,6 +66,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.replay.attention import (
     compute_varlen_annotation_stats,
     make_varlen_seqlens,
 )
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 
 # Constants
 
@@ -935,7 +936,7 @@ def run_single_op_validation(op_name, args, output_dir):
         output_dir,
         title=f'{op_name} ({reg["description"]})',
         dims_str=", ".join(parts),
-        predict=lambda: reg["model_fn"](effective),
+        predict=lambda: reg["model_fn"](effective, args.trace_constants),
         build_argv=lambda: _build_runner_argv(op_name, effective),
         extra_fields={},
     )
@@ -981,6 +982,7 @@ def run_csv_op_validation(entry, args, output_dir):
             entry["input_strides"],
             entry["concrete_inputs"],
             entry.get("perf_params") or entry["attn_params"],
+            trace_constants=args.trace_constants,
         ),
         build_argv=lambda: _build_runner_argv_from_csv_entry(
             registry_key,
@@ -1405,7 +1407,15 @@ def main():
         help="Comma-separated registry keys or trace names; with --cases, "
         "restrict the run to those ops (useful for targeted re-runs).",
     )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Hugging Face model id, local checkpoint directory or config.json of the "
+        "validated model. Used to populate model architecture constants in "
+        "performance models; without it, ops that need them predict no perf.",
+    )
     args = parser.parse_args()
+    args.trace_constants = TraceConstants.from_model(args.model)
     if os.sep in args.rocprofv3_path:
         args.rocprofv3_path = os.path.abspath(args.rocprofv3_path)
 

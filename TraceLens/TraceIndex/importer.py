@@ -158,6 +158,7 @@ def append_trace(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
     report_root: Optional[Path] = None,
 ) -> int:
     """Append one trace to the catalog.
@@ -174,6 +175,7 @@ def append_trace(
         root=root,
         force=force,
         enable_pseudo_ops=enable_pseudo_ops,
+        model=model,
     )
 
 
@@ -184,6 +186,7 @@ def build_traces(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate reports and append a batch of traces. Continues after failures."""
     imported: List[Dict[str, Any]] = []
@@ -198,6 +201,7 @@ def build_traces(
                 root=root,
                 force=force,
                 enable_pseudo_ops=enable_pseudo_ops,
+                model=model,
             )
             imported.append(
                 {
@@ -223,6 +227,7 @@ def generate_report_and_import(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
 ) -> int:
     if report_dir is None:
         report_dir = report_dir_for_trace(trace_path)
@@ -241,5 +246,6 @@ def generate_report_and_import(
             kernel_summary=True,
             include_first_occurrence_time=True,
             enable_pseudo_ops=enable_pseudo_ops,
+            model=model,
         )
     return import_report_dir(store, report_dir, trace_path=trace_path, root=root)

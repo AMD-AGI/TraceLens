@@ -450,6 +450,15 @@ next to the trace by default; use `--output_xlsx_path` or `--output_csvs_dir` to
 change the destination. A `trace_checks.json` file is also written to the output
 directory (see [trace quality checks](../reference/trace-quality.md)).
 
+Some performance models need the model's architecture constants, which the trace doesn't record. Pass the traced model with `--model` (a Hugging Face model id, local checkpoint directory, or `config.json`). Without it those operations lack roofline information. See [TraceLens model constants for performance models](../reference/trace-constants.md)
+
+```bash
+TraceLens_generate_perf_report_pytorch_inference \
+    --profile_json_path trace.json.gz \
+    --enable_pseudo_ops \
+    --model <hf-model-id>
+```
+
 ## Merge capture traces
 
 In graph mode, the replay trace records kernel launches but loses the CPU

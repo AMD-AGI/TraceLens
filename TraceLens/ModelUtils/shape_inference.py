@@ -23,7 +23,7 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 
-from TraceLens.ModelUtils.config_resolve import declared_config_aliases
+from TraceLens.ModelUtils.config_resolve import TraceConstants, declared_config_aliases
 from TraceLens.ModelUtils.extract import (
     architecture_section_trees,
     find_vision_tower,
@@ -1962,7 +1962,9 @@ class ShapeInferencer:
         # resolve concretely instead of collapsing to a language ``(B, S, H)``.
         self._vision_patch_embed_class: str | None = self._detect_patch_embed_class()
         self._vision_hidden: int | None = (
-            _int_dim(self._vision_config.get("hidden_size"))
+            _int_dim(
+                TraceConstants(self._vision_config).read(TraceConstants.HIDDEN_SIZE)
+            )
             if self._vision_config
             else None
         )
@@ -8431,7 +8433,7 @@ def _config_dtype(config: dict[str, Any]) -> str:
         if isinstance(nested, dict):
             scopes.append(nested)
     for scope in scopes:
-        for field_name in ("torch_dtype", "dtype"):
+        for field_name in TraceConstants.keys(TraceConstants.TORCH_DTYPE):
             raw = scope.get(field_name)
             if isinstance(raw, str) and raw:
                 return _clean_dtype(raw)

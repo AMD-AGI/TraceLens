@@ -47,6 +47,10 @@ The caller, such as the model-bringup skill, supplies:
   perf-model-generate skill's Outputs), or an op key with dimensions. Build the
   cases JSON from the directory as "How a run works" in reference.md describes,
   and pass it with `--cases` and `--only-ops`.
+- The `--model` the perf report was generated with (Hugging Face id, checkpoint
+  directory or `config.json`), if any. Pass the same value to the validator:
+  perf models that read model architecture constants predict no perf without
+  it, and the report check compares against the report's numbers.
 - A GPU on the target machine, its `--arch` (required), and an output directory.
 - Where to run it: a Python environment (conda env or virtual environment), a
   Docker image, or the name of a running container, usually as a command prefix.

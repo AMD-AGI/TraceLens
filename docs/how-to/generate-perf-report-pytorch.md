@@ -424,6 +424,7 @@ The following table describes all optional arguments.
 | `--short_kernel_threshold_us X` | `10` | Threshold (µs) to classify a kernel as "short". |
 | `--short_kernel_histogram_bins B` | `100` | Number of bins for the short-kernel histogram. |
 | `--enable_pseudo_ops` | `False` | Augment the tree with pseudo-ops to isolate kernels (for example, `FusedMoE`). |
+| `--model MODEL` | `None` | Hugging Face model id, local checkpoint directory, or `config.json` of the traced model. Used to populate model architecture constants (head dim, sliding window, index top-k, ...) in performance models; without it, ops that need them report no perf and `trace_checks.json` lists them. See [TraceLens model constants for performance models](../reference/trace-constants.md). |
 | `--include_overlap_info` | `False` | Add kernel-overlap sheets. |
 | `--include_unlinked_kernels` | `False` | Include kernels not linked to a host call stack in the GPU timeline. |
 | `--micro_idle_thresh_us X` | `None` | Split idle gaps shorter than this into a separate micro-idle category. Also the noise threshold for `--enable_idle_analysis` (`5` µs when unset). |

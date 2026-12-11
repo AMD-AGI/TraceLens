@@ -103,6 +103,7 @@ from dataclasses import dataclass, field, replace
 from math import prod
 from typing import Any, NamedTuple
 
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.ModelUtils.extract import ArchitectureSpec
 from TraceLens.ModelUtils.loader import build_roofline_basic_ops
 from TraceLens.ModelUtils.shape_inference import ShapeContext, Symbol
@@ -1914,6 +1915,7 @@ def _populate_introspection(spec):
     _RT.reset()
     cfg = getattr(spec, "raw_config", None) or {}
     tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    constants = TraceConstants(tcfg)
     quant = cfg.get("quantization_config")
     _RT.weight_bpe = _introspect_weight_bpe(quant)
     _RT.act_bpe = _activation_bpe(spec)[0]
@@ -1943,30 +1945,30 @@ def _populate_introspection(spec):
     # Relative-attention dims (models that add a learned per-position "r" stream
     # on top of SDPA, e.g. a d_rel-wide r-projection + a relative bias over a
     # bounded extent). Read generically from config; absent -> no rel term.
-    d_rel = tcfg.get("d_rel")
+    d_rel = constants.read(TraceConstants.D_REL)
     _RT.d_rel = d_rel if isinstance(d_rel, int) and d_rel > 0 else None
-    rel_extent = tcfg.get("rel_extent")
+    rel_extent = constants.read(TraceConstants.REL_EXTENT)
     _RT.rel_extent = (
         rel_extent if isinstance(rel_extent, int) and rel_extent > 0 else None
     )
-    sw = tcfg.get("sliding_window_size") or tcfg.get("sliding_window")
+    sw = constants.read(TraceConstants.SLIDING_WINDOW)
     _RT.sliding_window = sw if isinstance(sw, int) and sw > 0 else None
-    lli = tcfg.get("local_layer_ids")
+    lli = constants.read(TraceConstants.LOCAL_LAYER_IDS)
     _RT.n_local_layers = len(lli) if isinstance(lli, list) else None
     _RT.n_layers = spec.num_hidden_layers
-    _RT.qk_norm = bool(tcfg.get("qk_norm") or tcfg.get("use_qk_norm"))
+    _RT.qk_norm = bool(constants.read(TraceConstants.QK_NORM))
     _RT.uses_rope = getattr(spec, "positional_encoding", None) == "RoPE"
-    _RT.kv_lora_rank = _config_int(tcfg, "kv_lora_rank")
-    _RT.q_lora_rank = _config_int(tcfg, "q_lora_rank")
-    _RT.index_topk = _config_int(tcfg, "index_topk")
-    _RT.qk_nope_head_dim = _config_int(tcfg, "qk_nope_head_dim")
-    _RT.qk_rope_head_dim = _config_int(tcfg, "qk_rope_head_dim")
-    _RT.v_head_dim = _config_int(tcfg, "v_head_dim")
-    _RT.index_n_heads = _config_int(tcfg, "index_n_heads", "index_head_number")
-    _RT.index_head_dim = _config_int(tcfg, "index_head_dim")
-    _RT.attention_bias = tcfg.get("attention_bias") is True
-    _RT.mlp_bias = tcfg.get("mlp_bias") is True
-    _RT.head_bias = tcfg.get("lm_head_bias", tcfg.get("head_bias")) is True
+    _RT.kv_lora_rank = _config_int(tcfg, TraceConstants.KV_LORA_RANK)
+    _RT.q_lora_rank = _config_int(tcfg, TraceConstants.Q_LORA_RANK)
+    _RT.index_topk = _config_int(tcfg, TraceConstants.INDEX_TOPK)
+    _RT.qk_nope_head_dim = _config_int(tcfg, TraceConstants.QK_NOPE_HEAD_DIM)
+    _RT.qk_rope_head_dim = _config_int(tcfg, TraceConstants.QK_ROPE_HEAD_DIM)
+    _RT.v_head_dim = _config_int(tcfg, TraceConstants.V_HEAD_DIM)
+    _RT.index_n_heads = _config_int(tcfg, TraceConstants.INDEX_N_HEADS)
+    _RT.index_head_dim = _config_int(tcfg, TraceConstants.INDEX_HEAD_DIM)
+    _RT.attention_bias = constants.read(TraceConstants.ATTENTION_BIAS) is True
+    _RT.mlp_bias = constants.read(TraceConstants.MLP_BIAS) is True
+    _RT.head_bias = constants.read(TraceConstants.LM_HEAD_BIAS) is True
     # Kept from the checkpoint. A hybrid model resolves a different head count
     # in the linear-attention class, and that single constructor value must not
     # become the softmax attention's width.
@@ -1980,7 +1982,7 @@ def _populate_introspection(spec):
     # Decoder-only checkpoints are causal by construction.  An explicit
     # ``is_causal``/``causal`` config value wins, while encoder and
     # encoder-decoder configs are non-causal unless they say otherwise.
-    causal = tcfg.get("is_causal", tcfg.get("causal"))
+    causal = constants.read(TraceConstants.IS_CAUSAL)
     if isinstance(causal, bool):
         _RT.causal_attention = causal
     else:
@@ -2002,26 +2004,24 @@ def _populate_introspection(spec):
     _RT.ep = ep if isinstance(ep, int) and ep > 0 else 1
     _RT.sconv_kernel = _config_int(
         tcfg,
-        "sconv_kernel_size",
-        "conv_kernel_size",
-        "short_conv_kernel_size",
-        "linear_conv_kernel_dim",
+        TraceConstants.SHORT_CONV_KERNEL_SIZE,
     )
     # The dense MLP's width, when the checkpoint distinguishes it from the
     # routed experts' width. Absent, the model's intermediate size is the
     # dense one (a non-MoE model has nothing else).
-    _RT.dense_intermediate = _config_int(tcfg, "dense_intermediate_size") or (
-        spec.intermediate_size
+    _RT.dense_intermediate = (
+        _config_int(tcfg, TraceConstants.DENSE_INTERMEDIATE_SIZE)
+        or spec.intermediate_size
     )
     mtp_cfg = tcfg.get("mtp_config") if isinstance(tcfg.get("mtp_config"), dict) else {}
-    _RT.mtp_layers = _config_int(
-        mtp_cfg, "num_nextn_predict_layers", "num_mtp_layers"
-    ) or _config_int(tcfg, "num_mtp_layers", "num_nextn_predict_layers")
+    _RT.mtp_layers = _config_int(mtp_cfg, TraceConstants.NUM_MTP_LAYERS) or _config_int(
+        tcfg, TraceConstants.NUM_MTP_LAYERS
+    )
 
 
-def _config_int(config: dict[str, Any], *keys: str) -> int | None:
-    """The first positive int among *keys* in *config*, else ``None``."""
-    for key in keys:
+def _config_int(config: dict[str, Any], constant: str | tuple[str, ...]) -> int | None:
+    """The first positive int among ``constant``'s keys in *config*, else ``None``."""
+    for key in TraceConstants.keys(constant):
         value = config.get(key)
         if isinstance(value, bool):
             continue
@@ -2055,7 +2055,7 @@ _SOURCE_SCALAR_FIELDS = {
 
 def _local_layer_indices(config: dict[str, Any], n_layers: int) -> set[int]:
     """Layer indices the checkpoint marks as windowed, when it lists them."""
-    raw = config.get("local_layer_ids")
+    raw = TraceConstants(config).read(TraceConstants.LOCAL_LAYER_IDS)
     if not isinstance(raw, list):
         return set()
     return {index for index in raw if isinstance(index, int) and 0 <= index < n_layers}
@@ -2070,7 +2070,7 @@ def _variant_windows(
     the full context. One window for the whole stack returns nothing, because
     ``sliding_window`` already describes that case.
     """
-    types = config.get("layer_types")
+    types = TraceConstants(config).read(TraceConstants.LAYER_TYPES)
     if not isinstance(types, list) or not types or not sliding:
         return ()
     local = _local_layer_indices(config, len(types))
@@ -2296,7 +2296,9 @@ def _activation_bpe(spec: ArchitectureSpec) -> tuple[float | None, str | None]:
     """``(bytes per element, dtype name)`` from the checkpoint's torch dtype."""
     cfg = getattr(spec, "raw_config", None) or {}
     text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
-    raw = text.get("torch_dtype") or cfg.get("torch_dtype")
+    raw = TraceConstants(text).read(TraceConstants.TORCH_DTYPE) or TraceConstants(
+        cfg
+    ).read(TraceConstants.TORCH_DTYPE)
     if not isinstance(raw, str):
         return 2.0, "bfloat16"
     mapped = torch_dtype_map(raw)

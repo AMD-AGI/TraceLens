@@ -9,7 +9,9 @@
 Each op is declared once with :func:`register`. The decorated builder turns
 CLI dimensions (an ``argparse.Namespace``) into a synthetic TraceLens event,
 and the registry pairs it with the perf-model class that scores that event.
-``OP_REGISTRY[key]["model_fn"](args)`` returns ``(flops, bytes, precision)``.
+``OP_REGISTRY[key]["model_fn"](args, trace_constants)`` returns
+``(flops, bytes, precision)``; ``trace_constants`` (``--model``) supplies the
+model constants perf models read from the model config.
 
 To add an op, see ``validate-perf-model/reference.md``, section "Adding an op:
 where things go".
@@ -22,7 +24,9 @@ import os
 from pathlib import Path
 
 from TraceLens.PerfModel.torch_op_mapping import op_to_perf_model_class_map
+from TraceLens.ModelUtils.config_resolve import NO_TRACE_CONSTANTS
 from TraceLens.TraceUtils.utils.annotation_utils import IterationAnnotation
+from TraceLens.TreePerf.tree_perf import _perf_model_init_kwargs
 
 # Constants
 PERF_MODEL_EXT = "TraceLens.PerfModel.extensions.perf_model_extensions"
@@ -248,11 +252,13 @@ def run_perf_model_from_event(
     input_strides,
     concrete_inputs,
     attn_params=None,
+    trace_constants=NO_TRACE_CONSTANTS,
 ):
     """Evaluate the perf model for a ``unified_perf_summary.csv`` row.
 
     Builds the event from the row's columns and resolves the class from
-    TraceLens's ``op_to_perf_model_class_map``.
+    TraceLens's ``op_to_perf_model_class_map``. ``trace_constants`` reaches
+    the models that declare it, as in the perf report.
     """
     event = {
         "name": trace_name,
@@ -272,11 +278,15 @@ def run_perf_model_from_event(
     model_cls = op_to_perf_model_class_map.get(trace_name)
     if model_cls is None:
         raise ValueError(f"No perf model class found for trace name '{trace_name}'")
-    model = model_cls(event)
+    model = model_cls(
+        **_perf_model_init_kwargs(
+            model_cls, event, None, trace_constants=trace_constants
+        )
+    )
     return (model.flops(), model.bytes(), model.get_compute_precision())
 
 
-def _evaluate(key, args):
+def _evaluate(key, args, trace_constants=NO_TRACE_CONSTANTS):
     """Build op ``key``'s event from ``args`` and score it with its perf model."""
     entry = OP_REGISTRY[key]
     if entry["model"] is None:
@@ -285,7 +295,10 @@ def _evaluate(key, args):
             "prediction from the traced event rather than from CLI dimensions."
         )
     cls = resolve_model_class(*entry["model"])
-    model = cls(entry["build_event"](args))
+    event = entry["build_event"](args)
+    model = cls(
+        **_perf_model_init_kwargs(cls, event, None, trace_constants=trace_constants)
+    )
     return (model.flops(), model.bytes(), model.get_compute_precision())
 
 

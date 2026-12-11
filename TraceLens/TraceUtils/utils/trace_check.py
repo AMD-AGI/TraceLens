@@ -29,7 +29,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from ...util import (
+from TraceLens.util import (
     GPU_KERNEL_CATEGORIES,
     GRAPH_LAUNCH_NAMES,
     TIMESTAMP_TOLERANCE_US,
@@ -55,6 +55,8 @@ class TraceCheck:
     message: str
     check_name: str = ""
     metrics: Dict[str, Any] = field(default_factory=dict)
+    # Written to trace_checks.json (empty when unset), not in the logged warning.
+    details: str = ""
 
 
 @dataclass
@@ -85,13 +87,14 @@ class TraceCheckReport:
             failed[f.check_name] = {
                 "status": f.status.value.upper(),
                 "message": f.message,
+                "details": f.details,
             }
         result = {}
         for name in self.ran_checks:
             if name in failed:
                 result[name] = failed[name]
             else:
-                result[name] = {"status": "PASS", "message": ""}
+                result[name] = {"status": "PASS", "message": "", "details": ""}
         return result
 
     def write_json(self, output_dir: str) -> None:
@@ -438,6 +441,36 @@ def _check_kernels_dropped_correlation(ctx) -> List[TraceCheck]:
     ]
 
 
+def _check_trace_constants_available(ctx) -> List[TraceCheck]:
+    """Warn when ops use perf models whose model constants the run does not have.
+
+    ``missing_trace_constants`` maps each such op to the config keys it lacks;
+    ``model_config_source`` is the ``--model`` config it was checked against.
+    """
+    missing_by_op = ctx["missing_trace_constants"]
+    if not missing_by_op:
+        return []
+    if ctx["model_config_source"]:
+        message = (
+            "Performance models need model constants missing from "
+            f"{ctx['model_config_source']}."
+        )
+    else:
+        message = (
+            "Performance models need model constants. Pass --model with the "
+            "model's HF id, checkpoint directory, or config.json"
+        )
+    return [
+        TraceCheck(
+            Status.WARN,
+            message,
+            details="Affected performance models and their model constants: "
+            f"{missing_by_op}",
+            metrics={"missing_by_op": missing_by_op},
+        )
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Post-report checks (run on generated perf report DataFrames)
 # ---------------------------------------------------------------------------
@@ -757,6 +790,7 @@ CHECK_REGISTRY = [
     (_check_jax_metadata_richness, True, True, "jax"),
     # Post-report, basic
     (_check_kernels_dropped_correlation, False, False, None),
+    (_check_trace_constants_available, False, False, "pytorch"),
     (_check_kernel_time_coverage, False, False, None),
     (_check_kernel_count_alignment, False, False, None),
     # Post-report, detailed
@@ -775,6 +809,8 @@ def run_trace_checks(
     tree=None,
     dfs: Optional[Dict] = None,
     attn_cfg: Optional[AttnCountConfig] = None,
+    missing_trace_constants: Optional[Dict[str, List[str]]] = None,
+    model_config_source: str = "",
 ) -> TraceCheckReport:
     """Run trace checks.
 
@@ -783,6 +819,9 @@ def run_trace_checks(
             checks (including post-tree checks that need the built tree).
         tree: A built TraceToTree (for post-report correlation-ID kernel drop check).
         dfs: Report DataFrames (required for post-report DataFrame checks).
+        missing_trace_constants: Op name -> model-config keys its perf model needs
+            and the run lacks (``tree_perf.missing_trace_constants``).
+        model_config_source: The ``--model`` config those keys were looked up in.
 
     Basic checks always run. Detailed checks run when
     ``TRACELENS_DETAILED_QUALITY_CHECKS=1`` is set. Checks are filtered
@@ -802,6 +841,8 @@ def run_trace_checks(
         "dfs": dfs,
         "sheets": sheets,
         "attn_cfg": attn_cfg or AttnCountConfig(),
+        "missing_trace_constants": missing_trace_constants,
+        "model_config_source": model_config_source,
     }
 
     for fn, is_pre_report, is_detailed, check_fw in CHECK_REGISTRY:

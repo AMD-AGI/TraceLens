@@ -1433,14 +1433,11 @@ def _bounded_mx_quant_config(event):
     dims = args.get("Input Dims") or []
     if len(dims) < 4 or not dims[3]:
         return None
-    ints = []
-    for item in args.get("Concrete Inputs") or []:
-        if item in ("", None):
-            continue
-        try:
-            ints.append(int(item))
-        except (TypeError, ValueError):
-            continue
+    ints = [
+        n
+        for n in (optional_int(v) for v in args.get("Concrete Inputs") or [])
+        if n is not None
+    ]
     if len(ints) < 5:
         return None
     token_num, block_m, row_bound, num_experts, group_size = ints[:5]

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import TraceLens.ModelUtils.extract as extract
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.ModelUtils.ast_analyze import ClassStructure, analyze_sources
 from TraceLens.ModelUtils.basic_ops import BasicOpFilter
 from TraceLens.ModelUtils.blocks import BlockComponent, CodeAnalysis
@@ -148,7 +149,7 @@ def test_total_params_hint_from_config():
 
 def test_estimate_kv_cache_missing_heads_returns():
     spec = ArchitectureSpec(name="x", model_type="x", num_hidden_layers=2)
-    _estimate_kv_cache(spec, {})
+    _estimate_kv_cache(spec, TraceConstants())
     assert spec.kv_cache_per_token_bf16 is None
 
 
@@ -196,7 +197,10 @@ def test_resolve_attention_from_config_lists_edges():
     # No class_registry -> None (394)
     assert (
         _resolve_attention_from_config_lists(
-            0, {"layer_types": ["full"]}, class_registry=None, decoder_class="Decoder"
+            0,
+            TraceConstants({"layer_types": ["full"]}),
+            class_registry=None,
+            decoder_class="Decoder",
         )
         is None
     )
@@ -204,7 +208,7 @@ def test_resolve_attention_from_config_lists_edges():
     assert (
         _resolve_attention_from_config_lists(
             0,
-            {"layer_types": ["full"]},
+            TraceConstants({"layer_types": ["full"]}),
             class_registry={"Decoder": object()},
             decoder_class="Decoder",
         )
@@ -215,7 +219,7 @@ def test_resolve_attention_from_config_lists_edges():
     assert (
         _resolve_attention_from_config_lists(
             0,
-            {"layer_types": ["full"]},
+            TraceConstants({"layer_types": ["full"]}),
             class_registry={"Empty": empty},
             decoder_class="Empty",
         )
@@ -225,7 +229,7 @@ def test_resolve_attention_from_config_lists_edges():
     assert (
         _resolve_attention_from_config_lists(
             0,
-            {"layer_types": ["sliding"]},
+            TraceConstants({"layer_types": ["sliding"]}),
             class_registry=registry,
             decoder_class="Decoder",
         )
@@ -407,14 +411,15 @@ def test_resolve_attention_from_sparse_frequency_single_option_returns_none():
 
 def test_infer_layer_variants_no_layers_returns():
     spec = ArchitectureSpec(name="x", model_type="x", num_hidden_layers=None)
-    _infer_layer_variants({}, spec)
+    _infer_layer_variants({}, TraceConstants(), spec)
     assert spec.layer_variants == []
 
 
 def test_infer_layer_variants_config_layer_lists_only_returns():
     spec = ArchitectureSpec(name="x", model_type="x", num_hidden_layers=4)
     # layer_types present, but no ffn variation / conditionals / per-layer typing (589)
-    _infer_layer_variants({"layer_types": ["full", "full", "full", "full"]}, spec)
+    config = {"layer_types": ["full", "full", "full", "full"]}
+    _infer_layer_variants(config, TraceConstants(config), spec)
     assert spec.layer_variants == []
 
 
@@ -585,7 +590,7 @@ def _analysis(all_tensor_ops: bool = False) -> CodeAnalysis:
 def test_merge_code_analysis_populates_spec():
     analysis = _analysis()
     spec = ArchitectureSpec(name="x", model_type="custom", num_hidden_layers=4)
-    _merge_code_analysis(spec, analysis)
+    _merge_code_analysis(spec, analysis, TraceConstants())
 
     assert spec.decoder_class == "DecoderLayer"
     assert spec.block_components  # populated from AST
