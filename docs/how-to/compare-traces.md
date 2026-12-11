@@ -267,9 +267,14 @@ helper kernels launched with the main kernel are included.
 ### Limits
 
 - One device and one step are compared at a time.
-- Kernels that run inside an opaque CUDA command buffer have no HLO metadata. They
-  are matched by class and order only, so check `coverage.json` for how much of
-  the GPU time that affects.
+- Kernels that run inside an opaque CUDA command buffer have no HLO metadata in the
+  trace. The tool recovers the instruction behind a kernel from the scheduled HLO,
+  using the kernel's name and the kernel's position between ordinary kernels of the
+  same stream. A kernel is recovered when its name matches an instruction, or when
+  only one instruction fits its position. A kernel that could be several instructions stays unattributed
+  and is matched by class and order only. Collective kernels on the communication
+  stream are not recovered yet. Check `coverage.json` for how much of the GPU time
+  is still unattributed.
 - Scope paths are coarse. Several ops can share one scope, so a `scope` tier match
   with different shapes is weaker evidence than `scope+shape`.
 

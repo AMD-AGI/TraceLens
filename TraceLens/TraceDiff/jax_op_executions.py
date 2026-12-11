@@ -20,6 +20,8 @@ from typing import Dict, List, Optional, Tuple
 
 from ..TreePerf.tree_perf import JaxTreePerfAnalyzer
 from ..util import TraceEventUtils
+from .jax_command_buffers import EXACT, INFERRED, resolve_command_buffers
+from .jax_hlo_schedule import read_hlo_schedule
 from .jax_hlo_scopes import find_hlo_proto, read_hlo_op_scopes
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,9 @@ class JaxOpExecution:
     shapes: Optional[Tuple[tuple, Tuple[str, ...]]] = None
     collective: Optional[str] = None
     kernel_names: List[str] = field(default_factory=list)
+    # How the HLO op was found: None (the trace's own metadata) or, for kernels
+    # recovered from a command buffer, "exact" or "inferred" (see jax_command_buffers).
+    resolution: Optional[str] = None
 
     @property
     def attributed(self) -> bool:
@@ -128,6 +133,8 @@ class TraceSelection:
     kernel_time_us: float = 0.0
     attributed_time_us: float = 0.0
     scoped_time_us: float = 0.0
+    # Time of executions whose op was recovered from a command buffer.
+    resolved_time_us: float = 0.0
 
 
 def _kernels(tree) -> list:
@@ -235,16 +242,16 @@ def _build_execution(
         time_us=JaxTreePerfAnalyzer._busy_time_us(kernels),
         start_us=min(e["ts"] for e in kernels),
         hlo_op=hlo_op,
-        scope=scopes.get(hlo_op) if hlo_op else None,
+        scope=main.get("resolved_scope") or (scopes.get(hlo_op) if hlo_op else None),
         shapes=shapes,
         collective=collective,
         kernel_names=[e["name"] for e in sorted(kernels, key=lambda e: e["ts"])],
+        resolution=main.get("resolution"),
     )
 
 
-def _load_scopes(
-    analyzer, module: str, kernels: list
-) -> Tuple[Optional[str], Dict[str, str]]:
+def _load_scopes(analyzer, module: str, kernels: list):
+    """``(program_id, scopes, schedule)``; scopes and schedule need the HLO proto."""
     program_ids = collections.Counter(
         (e.get("args") or {}).get("program_id") for e in kernels
     )
@@ -255,8 +262,51 @@ def _load_scopes(
         logger.warning(
             "No HLO proto found for '%s'; matching by signature only.", module
         )
-        return program_id, {}
-    return (None if program_id is None else str(program_id)), read_hlo_op_scopes(proto)
+        return program_id, {}, None
+    return (
+        (None if program_id is None else str(program_id)),
+        read_hlo_op_scopes(proto),
+        read_hlo_schedule(proto),
+    )
+
+
+def _resolve_kernels(tree, schedule, pid: int, module: str) -> Dict[int, tuple]:
+    """``UID -> (instruction, kind, scope)`` for command-buffer kernels recovered exactly.
+
+    Uses every step of the module on the device, since a command buffer's
+    replays in different steps identify each other's candidates.
+    """
+    if schedule is None:
+        return {}
+    hlo_ops = getattr(tree, "hlo_ops", None) or {}
+    events = [
+        e
+        for e in _kernels(tree)
+        if e["pid"] == pid and e["args"]["hlo_module"] == module
+    ]
+    ops = hlo_ops.get(module, {})
+    resolved = {}
+    for uid, res in resolve_command_buffers(events, schedule, pid, module).items():
+        name = res.instruction
+        if name is not None and ("%" + name) in ops and res.kind in (EXACT, INFERRED):
+            ins = schedule.instructions[name]
+            resolved[uid] = (name, res.kind, ins.scope or ins.body_scope)
+    return resolved
+
+
+def _with_resolution(event: dict, resolved: Dict[int, tuple], ops: dict) -> dict:
+    """The event, with its HLO op and metadata set from the resolved instruction."""
+    hit = resolved.get(event.get("UID"))
+    if hit is None:
+        return event
+    name, kind, scope = hit
+    return dict(
+        event,
+        args=dict(event["args"], hlo_op=name),
+        metadata=ops["%" + name],
+        resolution=kind,
+        resolved_scope=scope,
+    )
 
 
 def collect_op_executions(
@@ -279,7 +329,11 @@ def collect_op_executions(
         and e["args"]["hlo_module"] == module
         and _in_window(e, window)
     ]
-    program_id, scopes = _load_scopes(analyzer, module, kernels)
+    program_id, scopes, schedule = _load_scopes(analyzer, module, kernels)
+    resolved = _resolve_kernels(tree, schedule, pid, module)
+    if resolved:
+        ops = tree.hlo_ops.get(module, {})
+        kernels = [_with_resolution(e, resolved, ops) for e in kernels]
 
     groups = collections.defaultdict(list)
     for event in kernels:
@@ -300,5 +354,6 @@ def collect_op_executions(
         kernel_time_us=sum(x.time_us for x in executions),
         attributed_time_us=sum(x.time_us for x in executions if x.attributed),
         scoped_time_us=sum(x.time_us for x in executions if x.scope),
+        resolved_time_us=sum(x.time_us for x in executions if x.resolution),
     )
     return executions, selection
