@@ -238,6 +238,15 @@ def test_multi_trace_scope_derived_from_aggregation(root):
     assert result.variables["focus_job"] == "prefill_0"
 
 
+def test_model_is_kept_and_reported_as_a_variable(root):
+    config = _load(CASES["standalone_named"][1], root)
+    assert "model" not in check_config(config).variables
+    config["model"] = "deepseek-ai/DeepSeek-V4-Flash"
+    result = check_config(config)
+    assert result.run_config["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+    assert result.variables["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+
+
 def test_multi_trace_repeated_node_rejected(root):
     config = _load(CASES["multi_trace"][1], root)
     config["jobs"][1]["phase"] = "prefill"

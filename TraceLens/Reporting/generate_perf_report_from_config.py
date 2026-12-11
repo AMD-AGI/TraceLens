@@ -66,6 +66,7 @@ _JOB_KEYS = frozenset(
         "trace_path",
         "platform",
         "gpu_arch_json_path",
+        "model",
         "capture_folder",
         "compare_to",
         "precomputed_diff_stats",
@@ -119,6 +120,7 @@ class PlannedJob:
     compare_trace_path: Optional[str]
     compare_capture_folder: Optional[str]
     precomputed_diff_stats: Optional[str]
+    model: Optional[str]
     output_xlsx_path: str
     output_csvs_dir: str
     kwargs: Dict[str, Any] = field(default_factory=dict)
@@ -180,6 +182,14 @@ def plan_reports(config: Mapping[str, Any]) -> List[PlannedJob]:
         if policy == POLICY_BY_NODE:
             node_id = f"{parsed['phase']}_{parsed['node']}"
             parsed["name"] = parsed["name"] or node_id
+        # ``model`` is either top-level, for every job, or set per job when the
+        # jobs' traces come from different models -- never both.
+        if parsed["model"] is not None and "model" in kwargs:
+            raise ConfigError(
+                f"model is set both at the top level and on jobs[{index}]; set it at "
+                "the top level when every job runs the same model, or on each job "
+                "when they differ."
+            )
         name = parsed["name"]
         if name is not None:
             if name in names:
@@ -239,6 +249,8 @@ def run_config(
             call["gpu_arch_platform"] = plan.platform
         else:
             call["gpu_arch_json_path"] = plan.gpu_arch_json_path
+        if plan.model is not None:
+            call["model"] = plan.model
         if plan.capture_folder is not None:
             call["augmented_tree"] = merge(plan.capture_folder, plan.trace_path)
         if plan.compare_trace_path is not None:
@@ -293,6 +305,8 @@ def _resolved_from_plans(plans: List[PlannedJob], policy: Optional[str]) -> dict
             job["platform"] = plan.platform
         else:
             job["gpu_arch_json_path"] = plan.gpu_arch_json_path
+        if plan.model is not None:
+            job["model"] = plan.model
         if plan.capture_folder is not None:
             job["capture_folder"] = plan.capture_folder
         if plan.compare_trace_path is not None:
@@ -506,6 +520,15 @@ def _validate_job(
             )
         diff_stats = _existing_file(diff_stats, f"{where}.precomputed_diff_stats")
 
+    # The model the trace ran, for the perf models' model constants, when the
+    # jobs' traces come from different models (else ``model`` is top-level).
+    model = job.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ConfigError(
+            f"{where}.model must be a Hugging Face model id, checkpoint directory "
+            "or config.json path."
+        )
+
     return {
         "name": name,
         "phase": phase,
@@ -517,6 +540,7 @@ def _validate_job(
         "compare_trace_path": compare_trace,
         "compare_capture_folder": compare_capture,
         "precomputed_diff_stats": diff_stats,
+        "model": model,
     }
 
 

@@ -35,6 +35,7 @@ The following tools accept the model:
 | `TraceLens_generate_perf_report_pytorch_inference` | `--model` |
 | `TraceLens_generate_perf_report_from_config` | Top-level `model` key in the run YAML. |
 | `TraceLens_trace_index` | `--model` on `append` and `build`, for the reports it generates. |
+| TraceLens analysis agent | Asked for in its setup step; a run YAML sets the top-level `model` key. With a model given, the agent's model identification uses it as the model name. |
 | Performance model validator (`validate_perf_model/validator.py`) | `--model`. Pass the same value the report used, since `--cases` runs compare against the report's numbers. |
 
 ## Available constants

@@ -25,7 +25,7 @@ When invoked by the orchestrator, you will receive the following context:
 - `prefix`: Command prefix from `<output_dir>/cache/cmd_prefix.txt` — contains a template with `{CMD}` placeholder; substitute `{CMD}` with the actual command
 
 **Optional context:**
-- `model`: The model the user gave for this run (the run config's `model`): a Hugging Face model id, a checkpoint directory or a `config.json` path. When it is given, it is the **model** field; do not infer the model from the trace.
+- `model`: The model the user gave for this run (the primary trace job's `model`, or the top-level `model`): a Hugging Face model id, a checkpoint directory or a `config.json` path. When it is given, it is the **model** field; do not infer the model from the trace.
 
 **Input (produced by script in Step 1):**
 - `<output_dir>/cache/condensed_op_info.csv` — CSV with columns **name**, **Input type**, and **Input Dims** (extracted from the perf report by the script)

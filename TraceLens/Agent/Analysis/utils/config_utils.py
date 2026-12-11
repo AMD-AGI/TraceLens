@@ -213,6 +213,10 @@ def check_config(config: dict, scope: str | None = None) -> AnalysisConfig:
     }
     if focus.capture_folder is not None:
         variables["capture_folder"] = focus.capture_folder
+    # A job's model, else the top-level one every job runs.
+    model = focus.model or focus.kwargs.get("model")
+    if model is not None:
+        variables["model"] = model
     if scope == SCOPE_MULTI_TRACE:
         variables["focus_job"] = focus.node_id
     elif scope in _PAIR_SCOPES:
@@ -221,6 +225,9 @@ def check_config(config: dict, scope: str | None = None) -> AnalysisConfig:
             trace2_path=plans[1].trace_path,
             platform2=platform2,
         )
+        model2 = plans[1].model or plans[1].kwargs.get("model")
+        if model2 is not None:
+            variables["model2"] = model2
     return AnalysisConfig(completed, changes, variables)
 
 
