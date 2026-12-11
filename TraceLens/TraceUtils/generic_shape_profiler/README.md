@@ -38,7 +38,7 @@ in the trace.
 |-------------|-----------|-----------------|
 | Triton | `JITFunction.run`, `Autotuner.run`, `Heuristics.run` | aiter / SGLang / vLLM Triton GEMMs, `_sparse_mla_split_k_kernel` |
 | Triton, compiled-kernel relaunch | `CompiledKernel.__getitem__` | ATOM's packed H2D scatter, which keeps the `CompiledKernel` and relaunches it with `compiled[grid](*args)` |
-| FlyDSL | `JitFunction.__call__` | FlyDSL kernels launched through `@flyc.jit` |
+| FlyDSL | `JitFunction.__call__` | FlyDSL kernels launched through `@flyc.jit`, including SGLang's DSv4.1 mono kernels (`dsv41_mono_k1_*`, `_k2_*`, `_ffn_*`), which take only `Int64` pointers |
 | aiter FlyDSL dispatch | `aiter.ops.flydsl.kernels.tensor_shim._run_compiled` | aiter's FlyDSL kernels, launched from a cached executable with raw pointers |
 | TileLang | `JITKernel.__call__` (named via `JITImpl.compile`) | SGLang's TileLang DSA prefill / decode kernels |
 | tvm-ffi (SGLang `load_jit`) | `tvm_ffi.Module.__getattr__` | `clamp_position` |
@@ -49,7 +49,12 @@ Every other aiter `compile_ops` op is registered as a `torch.ops.aiter.*`
 dispatcher op, so those kernels are already shaped natively and are left
 alone. A `cpp_itfs` entry point or an aiter FlyDSL executable is called with
 raw pointers, so its operands are read from the calling Python wrapper's
-arguments instead.
+arguments instead. So is a `@flyc.jit` launch that receives no tensor (every
+argument a `tensor.data_ptr()`, as in SGLang's DSv4.1 mono kernels); it keeps
+the `@flyc.jit` function's name, and its kernel time lands on the caller's
+`launcher_shapes::` op (`DSV41MonoRunner_k1`). The wrapper's locals
+are read when the kernel launches, so a parameter it reassigned before the
+launch records its new value; `launcher_shapes::` binds the call's arguments.
 
 TileLang needs its own hook even though it is built on TVM: it compiles TIR to a
 HIP/CUDA library and calls it through its own runtime adapter, never through a
