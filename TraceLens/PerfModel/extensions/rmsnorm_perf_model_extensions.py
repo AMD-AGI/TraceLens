@@ -811,3 +811,86 @@ class fused_norm_residual_triton(RMSNorm):
         data = 2 * self.num_elems * (bpe0 + bpe1)
         weight = self.num_channels * self.bpe_out  # bf16 affine weight
         return data + weight
+
+
+class sglang_gemma_fused_add_rmsnorm(RMSNorm):
+    """
+    Performance model for sglang_profiler::minimax_m3_rmsnorm_gemma_fused_add_rmsnorm.
+
+    Reference implementation:
+        sglang/python/sglang/kernels/ops/layernorm/minimax_m3_rmsnorm.py
+
+    Fused residual add then Gemma RMSNorm, one Triton program per row in fp32:
+        s = x + residual;  out = s * rsqrt(mean(s^2) + eps) * (1 + weight)
+    Returns the normalized output and the pre-norm sum s as new tensors.
+
+    Signature:
+        def gemma_fused_add_rmsnorm(
+            x: torch.Tensor,         # [0] input, bf16/fp16/fp32 [..., N], any strides
+            residual: torch.Tensor,  # [1] input, same dtype as x [..., N], any strides
+            weight: torch.Tensor,    # [2] input, [N] (applied as 1 + weight)
+            eps: float,              # not recorded in the trace
+        ) -> Tuple[torch.Tensor, torch.Tensor]  # out, residual_out: x.dtype [..., N]
+
+    Options:
+        Shape variants: any leading dims, flattened to M rows of N; strided
+            x / residual rows are read in place. One kernel path; all covered.
+        Dtypes: x and residual bf16, fp16 or fp32; weight any float dtype;
+            both outputs take x.dtype.
+
+    Expected Input Dims from trace:
+        [x_shape, residual_shape, weight_shape]
+        e.g. [(32, 4096), (32, 4096), (4096,)]
+
+    Expected Input type from trace:
+        [dtype_x, dtype_residual, dtype_weight]
+        e.g. ['c10::BFloat16', 'c10::BFloat16', 'c10::BFloat16']
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        M * N (residual add) + RMSNorm(M, N, affine) + M * N (1 + weight)
+        Counts: residual add, square, mean, normalize, rsqrt per row, the
+        (1 + weight) add and the weight multiply. Leaves out: dtype casts.
+
+    Roofline -- bytes moved:
+        bytes_read_x      = M * N * bpe_x
+        bytes_read_res    = M * N * bpe_x
+        bytes_read_weight = N * bpe_w
+        bytes_write_out   = M * N * bpe_x
+        bytes_write_res   = M * N * bpe_x
+        Total             = sum of the above
+
+    Notes:
+        bpe_out == bpe_x (outputs are allocated with x.dtype); bpe_w comes
+        from Input type[2] and may differ from bpe_x. Compute precision is
+        fp32: the kernel upcasts every load to fp32 before the math.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        input_dims = event["args"]["Input Dims"]
+        input_types = event["args"]["Input type"]
+        op_shape = tuple(input_dims[0])  # x: [..., N]
+        return {
+            "op_shape": op_shape,
+            "dtype_in_out": (input_types[0], None),
+            "stride_input": tuple(event["args"]["Input Strides"][0]),
+            "stride_output": None,
+            "num_channels": int(input_dims[2][0]),  # weight.shape[0] = N
+            "dtype_weight": input_types[2],
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+        }
+
+    def flops(self):
+        # residual add and (1 + weight) add, one per element each
+        return super().flops() + 2 * self.num_elems
+
+    def bytes(self):
+        bpe_w = name2bpe(self.param_details["dtype_weight"])
+        return 4 * self.num_elems * self.bpe_in + self.num_channels * bpe_w
+
+    def get_compute_precision(self):
+        return "fp32"

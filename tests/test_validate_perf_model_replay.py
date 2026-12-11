@@ -49,6 +49,8 @@ _GDN_OPS = {
     "atom_flydsl_gdr_decode": "aiter::linear_attention_with_output_base",
 }
 
+_TOPK_SOFTMAX_TRACE_NAME = "aiter::_topk_softmax"
+
 
 def _write(path, header, rows):
     with open(path, "w", newline="") as f:
@@ -848,3 +850,66 @@ def test_harness_passes_model_constants_to_perf_models(monkeypatch):
     args = argparse.Namespace(**entry["defaults"])
     assert entry["model_fn"](args) == (None, None, None)
     assert entry["model_fn"](args, qwen3_next)[0] == flops
+
+
+def test_aiter_topk_softmax_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _TOPK_SOFTMAX_TRACE_NAME,
+        input_dims=[
+            (32, 10),
+            (32, 10),
+            (32, 10),
+            (32, 512),
+            (0,),
+            (),
+            (),
+            (),
+        ],
+        input_types=[
+            "float",
+            "int",
+            "int",
+            "c10::BFloat16",
+            "float",
+            "Scalar",
+            "Scalar",
+            "",
+        ],
+        input_strides=None,
+        concrete_inputs=["", "", "", "", "", "True", "0", ""],
+    )
+    assert (flops, nbytes, precision) == (167488, 36608, "fp32")
+
+
+_GDN_PACKED_DECODE_TRACE_NAME = (
+    "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode"
+)
+
+
+def test_gdn_packed_decode_scores_from_report_columns():
+    flops, nbytes, precision = run_perf_model_from_event(
+        _GDN_PACKED_DECODE_TRACE_NAME,
+        input_dims=[
+            (32, 1536),
+            (32, 8),
+            (32, 8),
+            (8,),
+            (8,),
+            (2523, 8, 128, 128),
+            (32, 1, 8, 128),
+            (32,),
+        ],
+        input_types=[
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "float",
+            "c10::BFloat16",
+            "int",
+        ],
+        input_strides=None,
+        concrete_inputs=None,
+    )
+    assert (flops, nbytes, precision) == (29483008, 33719472, "fp32")

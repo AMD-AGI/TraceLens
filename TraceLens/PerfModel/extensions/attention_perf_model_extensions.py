@@ -107,12 +107,38 @@ class InferenceAttention:
         return IterationAnnotation(annotation).chunk_stats()
 
     @staticmethod
-    def _causal_kv_pairs(stats):
-        """(query, key) pairs a causal scorer visits, from the sq/sk aggregates."""
-        return sum(
-            stats[f"{p}_sqsk"] - (stats[f"{p}_sqsq"] - stats[f"{p}_sq"]) // 2
-            for p in ("c", "g")
-        )
+    def _row_fraction(rows, stats):
+        """Share of ``c_sq + g_sq`` covered by a launch that handles one row chunk."""
+        total = stats["c_sq"] + stats["g_sq"]
+        if not rows or not total:
+            return 1.0
+        return min(rows / total, 1.0)
+
+    @staticmethod
+    def _causal_kv_pairs(stats, topk=None):
+        """(query, key) pairs a causal scorer visits, from the sq/sk aggregates.
+
+        Accepts ``topk`` for sparse attention: each row then counts at most topk
+        keys.
+        """
+        if topk is None:
+            return sum(
+                stats[f"{p}_sqsk"] - (stats[f"{p}_sqsq"] - stats[f"{p}_sq"]) // 2
+                for p in ("c", "g")
+            )
+        total = 0.0
+        for p in ("c", "g"):
+            sq, sqsq, sqsk = stats[f"{p}_sq"], stats[f"{p}_sqsq"], stats[f"{p}_sqsk"]
+            if not sq:
+                continue
+            n = max(1, round(sq * sq / sqsq))  # requests, uniform
+            q, k = sq / n, sqsk / sq  # rows and context keys per request
+            first = k - q + 1  # keys the first row sees
+            uncapped = max(min(k, topk - 1) - first + 1, 0)  # rows below topk
+            total += n * (
+                uncapped * first + uncapped * (uncapped - 1) / 2 + (q - uncapped) * topk
+            )
+        return round(total)
 
     @staticmethod
     def get_param_details(event):
@@ -272,13 +298,17 @@ class InferenceAttention:
             return min(value, self.param_details["g_sq"] * w)
         return value
 
-    def flops(self):
-        if self.param_details.get("_no_perf"):
-            return None
+    def _require_annotation_stats(self):
+        """Raise when the step annotation has no query tokens (c_sq == g_sq == 0)."""
         if self.param_details["c_sq"] == 0 and self.param_details["g_sq"] == 0:
             raise NotImplementedError(
                 "Attention perf model for decode phase requires custom annotations"
             )
+
+    def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        self._require_annotation_stats()
         return self.flops_func(
             self.H_Q,
             self.d_h_qk,
@@ -573,7 +603,74 @@ class vllm_sparse_attn_decode(_V4PagedDecodeBase):
         return q_bytes + kv_bytes + partial_bytes
 
 
-class pa_sparse_prefill_opus_fwd(InferenceAttention):
+class SparseMLAAttention(InferenceAttention):
+    """
+    Base perf model for top-k sparse MLA attention.
+
+    Each query attends an explicit set of KV slots; every slot is one latent row
+    shared by all query heads (no KV heads). Subclasses set
+    ``param_details["pairs"]`` (attended (query, slot) pairs), ``d_h_qk`` (latent
+    row width, K incl. rope), ``d_h_v``, and ``dtype_Q``, ``dtype_KV`` and
+    ``dtype_out`` (an unrecognized dtype gives no bytes), ``kv_rows`` (latent
+    rows read: ``pairs`` for one gather per pair, fewer when queries share rows)
+    and ``index_bytes`` (slot-index reads; None gives no bytes).
+
+    Roofline -- FLOPs:
+        pairs * H_Q * 2 * (d_h_qk + d_h_v)    # QK^T + P.V per pair and head
+
+    Roofline -- bytes moved:
+        bytes_read_q   = N_Q * H_Q * d_h_qk * bpe_q
+        bytes_read_kv  = kv_rows * d_h_qk * bpe_kv
+        bytes_read_idx = index_bytes
+        bytes_write    = N_Q * H_Q * d_h_v * bpe_out
+
+    Compute precision: the Q dtype.
+    """
+
+    def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return self.param_details["pairs"] * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
+
+    def _sparse_bpe(self, bytes_per_element, kv_bytes_per_element):
+        """(bpe_q, bpe_kv, bpe_out). An explicit ``bytes_per_element`` sets every
+        tensor's width and ``kv_bytes_per_element`` overrides only the KV width
+        (the ``SDPA`` rule); unset, each width comes from its traced dtype."""
+        p = self.param_details
+        if bytes_per_element is not None:
+            bpe_q = bpe_out = bpe_kv = bytes_per_element
+        else:
+            bpe_q = name2bpe(p.get("dtype_Q"))
+            bpe_kv = name2bpe(p.get("dtype_KV"))
+            bpe_out = name2bpe(p.get("dtype_out"))
+        if kv_bytes_per_element is not None:
+            bpe_kv = kv_bytes_per_element
+        return bpe_q, bpe_kv, bpe_out
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe_q, bpe_kv, bpe_out = self._sparse_bpe(
+            bytes_per_element, kv_bytes_per_element
+        )
+        if None in (bpe_q, bpe_kv, bpe_out, p["index_bytes"]):
+            return None
+        return (
+            self.N_Q * self.H_Q * self.d_h_qk * bpe_q
+            + p["kv_rows"] * self.d_h_qk * bpe_kv
+            + p["index_bytes"]
+            + self.N_Q * self.H_Q * self.d_h_v * bpe_out
+        )
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        dtype = self.param_details.get("dtype_Q")
+        return torch_dtype_map(dtype) if dtype else None
+
+
+class pa_sparse_prefill_opus_fwd(SparseMLAAttention):
     """Perf model for ``aiter::pa_sparse_prefill_opus_fwd`` (DeepSeek-V4 sparse
     prefill main attention).
 
@@ -584,6 +681,17 @@ class pa_sparse_prefill_opus_fwd(InferenceAttention):
     ``pairs = P_prefix + P_extend`` is the exact number of (query-token, KV-slot)
     pairs the kernel attends
 
+    Roofline -- FLOPs:
+        inherited from SparseMLAAttention:
+        pairs * H * 2 * (d_h_qk + d_h_v), with d_h_qk = d_h_v = d_h.
+        Counts QK^T and P.V. Leaves out: softmax.
+
+    Roofline -- bytes moved (SparseMLAAttention.bytes, with dtype_out = dtype_Q,
+    kv_rows = pairs and index_bytes = 0; the kv_indices reads are not counted):
+        bytes_read_q       = N_Q * H * d_h * bpe_q
+        bytes_read_kv      = pairs * d_h * bpe_kv      # one gather per pair
+        bytes_write_out    = N_Q * H * d_h * bpe_q
+        Total              = sum of the above
     """
 
     @staticmethod
@@ -609,32 +717,15 @@ class pa_sparse_prefill_opus_fwd(InferenceAttention):
                 "dropout": 0.0,
                 "causal": False,
                 "flash_impl": True,
-                "prefill_pairs": pairs,
+                "pairs": pairs,
+                "kv_rows": pairs,  # one KV gather per pair
+                "index_bytes": 0,  # kv_indices reads not counted
                 "dtype_Q": dtype_Q,
                 "dtype_KV": dtype_KV,
+                "dtype_out": dtype_Q,
             }
         except (ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
-
-    def flops(self):
-        if self.param_details.get("_no_perf"):
-            return None
-        pairs = self.param_details["prefill_pairs"]
-        # per pair, per head: QK (2*d_h_qk) + PV (2*d_h_v)
-        return pairs * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
-
-    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
-        if self.param_details.get("_no_perf"):
-            return None
-        bpe, bpe_kv = self._resolve_bytes_per_element(
-            bytes_per_element, kv_bytes_per_element
-        )
-        if bpe_kv is None:
-            bpe_kv = bpe
-        pairs = self.param_details["prefill_pairs"]
-        qo_bytes = 2 * self.N_Q * self.H_Q * self.d_h_qk * bpe
-        kv_bytes = pairs * self.d_h_v * bpe_kv
-        return qo_bytes + kv_bytes
 
     def get_compute_precision(self):
         """Compute precision: BF16 (bf16 MFMA), taken from the Q dtype.
@@ -647,6 +738,134 @@ class pa_sparse_prefill_opus_fwd(InferenceAttention):
             return None
         dtype = self.param_details.get("dtype_Q")
         return torch_dtype_map(dtype) if dtype else torch_dtype_map("c10::bfloat16")
+
+
+class sglang_triton_sparse_mla_fwd(SparseMLAAttention):
+    """
+    Performance model for launcher_shapes::_triton_sparse_mla_fwd_splitk and
+    launcher_shapes::triton_sparse_mla_decode_splitk.
+
+    Reference implementation:
+        python/sglang/srt/layers/attention/dsa/triton_sparse_mla.py
+        python/sglang/srt/layers/attention/dsa/triton_sparse_mla_decode.py
+
+    triton_sparse_mla_decode_splitk (EAGLE draft decode) takes the same first
+    four inputs and always runs split-K + reduce; its trailing args (kv_splits
+    and the optional split-K workspaces) are not read.
+
+    DSA sparse MLA attention: every query row attends only the KV slots its top-k
+    index list selects. Each selected slot is one shared MLA latent row (no KV
+    heads), read once per query row and shared by all query heads: QK^T over the
+    full latent width (nope + rope), softmax, then P.V over the nope width.
+
+    Signature:
+        def _triton_sparse_mla_fwd_splitk(
+            q_nope: torch.Tensor,   # [0] input, fp8 e4m3 [rows, H, d_nope]
+            q_rope: torch.Tensor,   # [1] input, fp8 e4m3 [rows, H, d_rope]
+            kv: torch.Tensor,       # [2] input, fp8 e4m3 paged latent cache [slots, 1, d_nope + d_rope]
+            indices: torch.Tensor,  # [3] input, int32 [rows, 1, topk] selected slots, -1 padded
+            ...                     # scalars (softmax scale, kv_splits, ...)
+        ) -> torch.Tensor           # bf16 [rows, H, d_nope]
+
+    Options:
+        Shape variants: prefill (rows fill the GPU: one fused kernel) and decode
+            (few rows: split-K kernel + reduce kernel). The split-K partials are a
+            kernel artifact and are left out; both variants use the same formula.
+        Allowed values: d_nope + d_rope == latent width of kv.
+        Dtypes (the kernel picks the dot type from the KV cache):
+            fp8 KV, raw (d_nope + d_rope)-wide rows: FP8 dots; bf16 q is cast
+                to fp8 (the MI300X FNUZ path).
+            fp8 KV, scaled fp8_ds_mla rows (656 B: fp8 NoPE, fp32 scales,
+                bf16 RoPE tail): dequantized, BF16 dots.
+            bf16 KV: BF16 dots.
+            Output bf16.
+
+    Expected Input Dims from trace:
+        [(rows, H, d_nope), (rows, H, d_rope), (slots, 1, d_nope + d_rope), (rows, 1, topk), ...]
+        e.g. [(1362, 16, 512), (1362, 16, 64), (2931584, 1, 576), (1362, 1, 2048)]
+
+    Expected Input type from trace:
+        [Float8_e4m3fn, Float8_e4m3fn, Float8_e4m3fn, int]
+
+    Annotation: required. Each query row attends min(topk, keys it can see)
+        slots (_causal_kv_pairs with topk). Without a step annotation, or with one
+        that has no query tokens, the model reports no perf.
+
+    Roofline -- FLOPs:
+        inherited from SparseMLAAttention:
+        pairs * H * 2 * (d_h_qk + d_h_v), with d_h_qk = d_nope + d_rope
+        and d_h_v = d_nope. Counts QK^T and P.V. Leaves out: softmax, split-K reduction.
+
+    Roofline -- bytes moved (SparseMLAAttention.bytes, with kv_rows, index_bytes
+    and dtype_out set here):
+        bytes_read_q       = rows * H * (d_nope + d_rope) * bpe_q
+        bytes_read_indices = rows * topk * 4
+        bytes_read_kv      = kv_rows * kv_row_width * bpe_kv   # 576 raw, 656 scaled
+        bytes_write_out    = rows * H * d_nope * bpe_out     # bf16, output_bpe = 2
+        Total              = sum of the above
+
+    Notes:
+        pairs = attended (query, slot) pairs. kv_rows = min(pairs, KV tokens of
+        the step): rows of one request select from a shared pool, so each KV row
+        is read at most once.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            dims = event["args"]["Input Dims"]
+            types = event["args"]["Input type"]
+            rows, heads, d_nope = dims[0]
+            topk = dims[3][-1]
+            # Dot type as the kernel picks it (use_fp8_dot): FP8 only for an fp8 KV
+            # cache with raw rows; bf16 KV and scaled (fp8_ds_mla) rows run BF16.
+            kv_row_width = dims[2][-1]
+            kv_bf16 = name2bpe(types[2]) == 2
+            kv_scaled = not kv_bf16 and kv_row_width != d_nope + dims[1][2]
+            fp8_dot = not kv_bf16 and not kv_scaled
+            stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
+            if stats["c_sq"] == 0 and stats["g_sq"] == 0:
+                raise ValueError("annotation has no query tokens")
+            pairs = min(rows * topk, InferenceAttention._causal_kv_pairs(stats, topk))
+            kv_rows = min(pairs, stats["c_sk"] + stats["g_sk"])
+            return {
+                "B": 1,
+                "N_Q": rows,
+                "H_Q": heads,
+                "N_KV": dims[2][0],
+                "H_KV": 1,
+                "d_h_qk": d_nope + dims[1][2],
+                "d_h_v": d_nope,
+                "topk": topk,
+                "pairs": pairs,
+                "kv_rows": kv_rows,
+                "index_bytes": (
+                    rows * topk * name2bpe(types[3]) if name2bpe(types[3]) else None
+                ),
+                "dtype_Q": types[0],
+                "dtype_KV": types[2],
+                "dtype_out": "c10::BFloat16",
+                "kv_row_width": kv_row_width,
+                "dtype_compute": "c10::Float8_e4m3fn" if fp8_dot else "c10::BFloat16",
+                **stats,
+            }
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return InferenceAttention.no_perf_param_details()
+
+    def bytes(self, bytes_per_element=None, kv_bytes_per_element=None):
+        total = super().bytes(bytes_per_element, kv_bytes_per_element)
+        if total is None:
+            return None
+        # The base reads d_h_qk elements per KV row; a scaled row is wider.
+        p = self.param_details
+        extra = p["kv_row_width"] - self.d_h_qk
+        _, bpe_kv, _ = self._sparse_bpe(bytes_per_element, kv_bytes_per_element)
+        return total + p["kv_rows"] * extra * bpe_kv
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return torch_dtype_map(self.param_details["dtype_compute"])
 
 
 class vllm_unified_attention_with_output(InferenceAttention):
@@ -1067,6 +1286,169 @@ class gdn_attention_core(InferenceAttention):
         return "matrix"
 
 
+class sglang_gdn_packed_decode:
+    """
+    Performance model for sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode.
+
+    Reference implementation:
+        sglang/python/sglang/kernels/ops/attention/fla/fused_recurrent.py
+        (fused_recurrent_gated_delta_rule_packed_decode and its Triton
+        fused_recurrent_gated_delta_rule_packed_decode_kernel), called from
+        sglang/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+        (TritonGDNKernel.packed_decode)
+
+    One decode token per sequence of the gated delta rule (GDN). For each
+    sequence and value head the kernel gathers the V x K fp32 state from the
+    state pool, L2-normalises q and k, computes g = -exp(A_log) *
+    softplus(a + dt_bias) and beta = sigmoid(b), then decays the state, applies
+    the delta-rule update and reads the output:
+        S *= exp(g);  v' = beta * (v - S k);  S += v' k^T;  o = S (scale * q)
+    The updated state is written back to the same slot.
+
+    Signature:
+        def fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv: torch.Tensor,      # [0] input, bf16 [B, 2*H*K + HV*V] (q | k | v)
+            a: torch.Tensor,              # [1] input, bf16 [B, HV] decay gate input
+            b: torch.Tensor,              # [2] input, bf16 [B, HV] beta gate input
+            A_log: torch.Tensor,          # [3] input, fp32 [HV]
+            dt_bias: torch.Tensor,        # [4] input, bf16 [HV]
+            scale: float,                 # not recorded, K ** -0.5
+            initial_state: torch.Tensor,  # [5] in place, fp32 [num_slots, HV, V, K] state pool
+            out: torch.Tensor,            # [6] output, bf16 [B, 1, HV, V]
+            ssm_state_indices: torch.Tensor,  # [7] input, int32 [B] state slot per sequence
+            use_qk_l2norm_in_kernel: bool = False,  # not recorded, True from packed_decode
+        ) -> tuple[torch.Tensor, torch.Tensor]
+
+    Options:
+        Shape variants: T = 1 decode only (the binding has no sequence axis);
+            requires NK = 1 (K a power of two that fits one block). The BV tile
+            choice does not change the work.
+        Allowed values: HV a multiple of H; qkv_dim = 2*H*K + HV*V.
+        Dtypes: mixed_qkv, a, b, dt_bias and out in bf16, fp16 or fp32; the
+            state pool in fp32, bf16 or fp16; arithmetic always in fp32.
+
+    Expected Input Dims from trace:
+        [(B, 2*H*K + HV*V), (B, HV), (B, HV), (HV,), (HV,),
+         (num_slots, HV, V, K), (B, 1, HV, V), (B,)]
+
+    Expected Input type from trace:
+        [c10::BFloat16, c10::BFloat16, c10::BFloat16, float, c10::BFloat16,
+         float, c10::BFloat16, int]
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+        Counts: decay (V*K), S k (2*V*K), rank-1 update (2*V*K), S q (2*V*K),
+        v correction and beta scaling (2*V), q/k L2 norm and q scaling (7*K
+        per q/k head). Leaves out: the scalar gate math and the kernel's
+        recomputation of the q/k norms in every value-head and V-tile program.
+
+    Roofline -- bytes moved:
+        bytes_read_qkv   = B * (2*H*K + HV*V) * bpe_qkv
+        bytes_read_gates = B * HV * (bpe_a + bpe_b) + HV * (bpe_A_log + bpe_dt_bias)
+        bytes_read_idx   = B * bpe_idx
+        bytes_read_state = B * HV * V * K * bpe_state
+        bytes_write_state= B * HV * V * K * bpe_state
+        bytes_write_out  = B * HV * V * bpe_out
+        Total            = sum of the above
+
+    Notes:
+        Only the B gathered state slots are counted, not the whole pool.
+        Every slot index is assumed valid; a negative index makes the kernel
+        write zeros for that sequence and skip its state, which this model
+        does not see. Compute precision is fp32 vector math (no MFMA).
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.python_path = python_path
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            dims = event["args"]["Input Dims"]
+            types = event["args"]["Input type"]
+            B, qkv_dim = dims[0]
+            _, HV, V, K = dims[5]
+            if (
+                tuple(dims[1]) != (B, HV)
+                or tuple(dims[2]) != (B, HV)
+                or tuple(dims[6]) != (B, 1, HV, V)
+                or tuple(dims[7]) != (B,)
+            ):
+                return {"_no_perf": True}
+            qk_dim = qkv_dim - HV * V
+            if qk_dim <= 0 or qk_dim % (2 * K):
+                return {"_no_perf": True}
+            H = qk_dim // (2 * K)
+            if HV % H:
+                return {"_no_perf": True}
+            return {
+                "B": B,
+                "H": H,
+                "HV": HV,
+                "K": K,
+                "V": V,
+                "dtype_qkv": types[0],
+                "dtype_a": types[1],
+                "dtype_b": types[2],
+                "dtype_A_log": types[3],
+                "dtype_dt_bias": types[4],
+                "dtype_state": types[5],
+                "dtype_out": types[6],
+                "dtype_idx": types[7],
+            }
+        except (ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        B, H, HV, K, V = p["B"], p["H"], p["HV"], p["K"], p["V"]
+        return B * HV * (7 * V * K + 2 * V) + B * H * 7 * K
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe = {
+            k: name2bpe(p[f"dtype_{k}"])
+            for k in ("qkv", "a", "b", "A_log", "dt_bias", "state", "out", "idx")
+        }
+        if None in bpe.values():
+            return None
+        B, H, HV, K, V = p["B"], p["H"], p["HV"], p["K"], p["V"]
+        read_qkv = B * (2 * H * K + HV * V) * bpe["qkv"]
+        read_gates = B * HV * (bpe["a"] + bpe["b"]) + HV * (
+            bpe["A_log"] + bpe["dt_bias"]
+        )
+        read_idx = B * bpe["idx"]
+        state = B * HV * V * K * bpe["state"]
+        write_out = B * HV * V * bpe["out"]
+        return read_qkv + read_gates + read_idx + 2 * state + write_out
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for GDN decode is not defined.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward pass for GDN decode is not defined.")
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "fp32"
+
+    def get_maf_type(self):
+        return "vector"
+
+
 class mla_decode_v4_asm(InferenceAttention):
     """HBM bytes of the gathered KV pages, not the page pool; a multi-split launch leaves the BF16 output to stage 2.
 
@@ -1274,6 +1656,155 @@ class mla_decode_v4_asm(InferenceAttention):
         return super().get_maf_type()
 
 
+class sparse_gqa:
+    """
+    Performance model for SGLang's sparse grouped-query attention.
+
+    The kernel is named _sparse_gqa_chunk_prefill and runs for both extend
+    and decode.
+
+    One query token and one KV head group attend the selected keys. The
+    GROUP_SIZE query heads each do a QK and a PV dot against that shared K
+    and V. A causal query attends min(topk, visible) keys, where topk is the
+    index-row width and visible counts the keys up to the query's position.
+
+        _sparse_gqa_chunk_prefill(q, k, v, out, indices, ...)
+
+    Ksel is the total number of (query, selected key) pairs. Per annotation
+    group (context c_*, generation g_*) with R requests, L = sq / R new
+    tokens and P = sk / R - L prefix keys per request:
+        n    = min(max(topk - P, 0), L)
+        Ksel = R * (n * P + n * (n + 1) / 2 + (L - n) * topk)
+    The first n queries see fewer than topk keys; the rest are capped at
+    topk. Decode (L = 1) reduces to min(topk, context) per query. This is
+    exact for equal-length requests and over-counts when lengths vary. With
+    no annotation every query is counted at topk.
+
+    Roofline calculation -- FLOPs:
+        FLOPs = 4 * H * D * Ksel
+
+    Roofline calculation -- Bytes:
+        bytes_Q   = Q * H * D * bpe(Q)
+        bytes_KV  = Hkv * Ksel * D * (bpe(K) + bpe(V))
+        bytes_idx = Ksel * index_heads * 4
+        bytes_out = Q * H * D * bpe(out)
+        Total     = bytes_Q + bytes_KV + bytes_idx + bytes_out
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+
+    def __init__(self, event, arch=None):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            args = event.get("args") or {}
+            dims = args.get("Input Dims") or []
+            types = args.get("Input type") or []
+            q, k, v, out, indices = dims[:5]
+            if len(q) != 3 or len(k) != 3 or len(v) != 3 or not indices:
+                raise ValueError
+            q_tokens, heads, dim = (int(q[0]), int(q[1]), int(q[2]))
+            kv_heads = int(k[1])
+            topk = int(indices[-1])
+            index_heads = int(indices[1]) if len(indices) == 3 else 1
+            if min(q_tokens, heads, dim, kv_heads, topk) <= 0:
+                raise ValueError
+            selected_keys = q_tokens * topk
+            annotation = event.get("annotation")
+            if annotation:
+                try:
+                    queries, keys = sparse_gqa._annotated_selection(
+                        str(annotation), topk
+                    )
+                except (NotImplementedError, ValueError):
+                    queries = 0
+                if queries > 0:
+                    q_tokens = min(q_tokens, queries)
+                    selected_keys = keys
+            return {
+                "q_tokens": q_tokens,
+                "heads": heads,
+                "kv_heads": kv_heads,
+                "dim": dim,
+                "topk": topk,
+                "selected_keys": selected_keys,
+                "index_heads": index_heads,
+                "dtype_q": types[0] if types else None,
+                "dtype_k": types[1] if len(types) > 1 else None,
+                "dtype_v": types[2] if len(types) > 2 else None,
+                "dtype_out": (
+                    types[3] if len(types) > 3 else (types[0] if types else None)
+                ),
+            }
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    @staticmethod
+    def _annotated_selection(annotation, topk):
+        """(queries, Ksel) from the annotation's per-group request and sq/sk counts."""
+        ann = IterationAnnotation(annotation)
+        stats = ann.chunk_stats()
+        queries = selected_keys = 0
+        for group, group_requests in (
+            ("c", ann.context_requests),
+            ("g", ann.generation_requests),
+        ):
+            sq, sk = stats[f"{group}_sq"], stats[f"{group}_sk"]
+            if sq == 0:
+                continue
+            # VERIFY counts its requests as generation but emits draft tokens as c_*.
+            requests = group_requests or ann.num_requests
+            if requests <= 0:
+                raise ValueError(f"no requests for annotated {group}_sq={sq}")
+            new_tokens = sq / requests
+            prefix = sk / requests - new_tokens
+            n = min(max(topk - prefix, 0), new_tokens)
+            queries += sq
+            selected_keys += requests * (
+                n * prefix + n * (n + 1) / 2 + (new_tokens - n) * topk
+            )
+        return queries, selected_keys
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        return 4 * p["heads"] * p["dim"] * p["selected_keys"]
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        if not dense_counted_tensor(self.event, (0, 1, 2, 3, 4)):
+            return None
+        bpe_q = name2bpe(str(p["dtype_q"]).lower())
+        bpe_k = name2bpe(str(p["dtype_k"]).lower())
+        bpe_v = name2bpe(str(p["dtype_v"]).lower())
+        bpe_out = name2bpe(str(p["dtype_out"]).lower())
+        if None in (bpe_q, bpe_k, bpe_v, bpe_out):
+            return None
+        q_elems = p["q_tokens"] * p["heads"] * p["dim"]
+        kv_elems = p["kv_heads"] * p["selected_keys"] * p["dim"]
+        return (
+            q_elems * bpe_q
+            + kv_elems * (bpe_k + bpe_v)
+            + p["selected_keys"] * p["index_heads"] * 4
+            + q_elems * bpe_out
+        )
+
+    def get_compute_precision(self):
+        dtype = self.param_details.get("dtype_q")
+        return None if self.param_details.get("_no_perf") else torch_dtype_map(dtype)
+
+    def get_maf_type(self):
+        return None if self.param_details.get("_no_perf") else "matrix"
+
+
 class mla_decode_v4_stage2_asm:
     """
     Performance model for AITER's _fwd_kernel_stage2_asm.
@@ -1427,7 +1958,9 @@ class sgl_kernel_fast_topk_transform_fused:
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return {"_no_perf": True}
         params.update(stats)
-        params["valid_scores"] = InferenceAttention._causal_kv_pairs(stats)
+        params["valid_scores"] = InferenceAttention._causal_kv_pairs(
+            stats
+        ) * InferenceAttention._row_fraction(params["rows"], stats)
         return params
 
     def flops(self):
@@ -1463,7 +1996,74 @@ class sgl_kernel_fast_topk_transform_fused:
         return "vector"
 
 
-class pa_mqa_logits_mxfp4:
+class LightningIndexerScores(InferenceAttention):
+    """
+    Base perf model for DSA lightning-indexer scoring.
+
+    Each query row scores its keys, ``logit[r, j] = sum_h w[r, h] * relu(q[r, h] . k[j])``;
+    one key per token is shared by all index heads (MQA). Subclasses set
+    ``param_details["scored_pairs"]`` (scored (query, key) pairs), ``H_Q``,
+    ``d_h_qk`` (the index head dim D), ``dtype_Q``, ``weight_bytes_per_head`` and
+    ``key_rows`` / ``key_row_bytes`` (keys read). Optional keys: ``q_bytes_per_head``
+    (default D * bpe of ``dtype_Q``) and ``logits_bytes``, ``topk_bytes`` and
+    ``extra_bytes`` (default 0: the model has no such term). A None term gives no bytes.
+
+    Roofline -- FLOPs:
+        scored_pairs * H * 2 * D          # q.k per pair and head
+        Leaves out: relu and the head-weighted sum.
+
+    Roofline -- bytes moved:
+        bytes_read_q_w  = N_Q * H * (q_bytes_per_head + weight_bytes_per_head)
+        bytes_read_keys = key_rows * key_row_bytes
+        Total           = bytes_read_q_w + bytes_read_keys
+                          + logits_bytes + topk_bytes + extra_bytes
+
+    Compute precision: the Q dtype.
+    """
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        self._require_annotation_stats()
+        return p["scored_pairs"] * self.H_Q * 2 * self.d_h_qk
+
+    def bytes(self, bytes_per_element=None):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        q_head = p.get("q_bytes_per_head")
+        if q_head is None:
+            bpe_q = name2bpe(p.get("dtype_Q"))
+            q_head = self.d_h_qk * bpe_q if bpe_q else None
+        w_head = p["weight_bytes_per_head"]
+        key_row = p["key_row_bytes"]
+        tail = [p.get(k, 0) for k in ("logits_bytes", "topk_bytes", "extra_bytes")]
+        if None in (q_head, w_head, key_row, *tail):
+            return None
+        return (
+            self.N_Q * self.H_Q * (q_head + w_head)
+            + p["key_rows"] * key_row
+            + sum(tail)
+        )
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for the indexer is not defined.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward pass for the indexer is not defined.")
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        dtype = self.param_details.get("dtype_Q")
+        return torch_dtype_map(dtype) if dtype else None
+
+    def get_maf_type(self):
+        return None if self.param_details.get("_no_perf") else "matrix"
+
+
+class pa_mqa_logits_mxfp4(LightningIndexerScores):
     """HBM bytes of the MXFP4 query, its e8m0 scales and per-head BF16 weights, and per scored key its MXFP4 row, scale, page id share and FP32 logit.
 
     Each row scores ``out[r, k] = sum_h relu(q[r, h] . K[k]) * w[r, h]`` over its
@@ -1484,11 +2084,6 @@ class pa_mqa_logits_mxfp4:
     _PAGE_ID_BYTES = 4
     _LOGIT_BYTES = 4
 
-    def __init__(self, event, arch=None):
-        self.event = event
-        self.arch = arch
-        self.param_details = self.get_param_details(event)
-
     @staticmethod
     def get_param_details(event):
         try:
@@ -1496,37 +2091,34 @@ class pa_mqa_logits_mxfp4:
             dims = event["args"]["Input Dims"]
             rows, heads, q_row = dims[1]
             params = {
-                "rows": min(stats["c_sq"] + stats["g_sq"], rows),
-                "heads": heads,
-                "head_dim": 2 * q_row,
-                "q_row_bytes": q_row + dims[2][2],
+                "B": 1,
+                "N_Q": min(stats["c_sq"] + stats["g_sq"], rows),
+                "H_Q": heads,
+                "H_KV": 1,
+                "d_h_qk": 2 * q_row,
+                "d_h_v": 2 * q_row,
+                "q_bytes_per_head": q_row + dims[2][2],
                 "kv_row_bytes": dims[3][2] + dims[4][2],
                 "page_size": dims[3][1],
-                "weight_bytes": name2bpe(event["args"]["Input type"][6]),
+                "weight_bytes_per_head": name2bpe(event["args"]["Input type"][6]),
                 "q_per_block": max(int(event["args"]["Concrete Inputs"][16]), 1),
+                **stats,
             }
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
-            return {"_no_perf": True}
-        params["keys"] = (
+            return InferenceAttention.no_perf_param_details()
+        params["scored_pairs"] = (
             InferenceAttention._causal_kv_pairs(stats)
             // _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
         )
+        params["N_KV"] = params["key_rows"] = params["scored_pairs"]
+        params["key_row_bytes"] = (
+            params["kv_row_bytes"]
+            + pa_mqa_logits_mxfp4._PAGE_ID_BYTES / params["page_size"]
+        ) / params["q_per_block"]
+        params["logits_bytes"] = (
+            params["scored_pairs"] * pa_mqa_logits_mxfp4._LOGIT_BYTES
+        )
         return params
-
-    def flops(self):
-        p = self.param_details
-        if p.get("_no_perf"):
-            return None
-        # Per head: a head_dim dot product, then the ReLU-weighted head sum.
-        return p["keys"] * p["heads"] * (2 * p["head_dim"] + 2)
-
-    def bytes(self):
-        p = self.param_details
-        if p.get("_no_perf") or p["weight_bytes"] is None:
-            return None
-        query = p["rows"] * p["heads"] * (p["q_row_bytes"] + p["weight_bytes"])
-        kv_per_key = p["kv_row_bytes"] + self._PAGE_ID_BYTES / p["page_size"]
-        return query + p["keys"] * (kv_per_key / p["q_per_block"] + self._LOGIT_BYTES)
 
     def flops_bwd(self):
         raise NotImplementedError("Backward pass for MQA logits is not defined.")
@@ -1541,7 +2133,7 @@ class pa_mqa_logits_mxfp4:
         return None if self.param_details.get("_no_perf") else "matrix"
 
 
-class rocm_aiter_sparse_attn_indexer(InferenceAttention):
+class rocm_aiter_sparse_attn_indexer(LightningIndexerScores):
     """
     Performance model for vllm::rocm_aiter_sparse_attn_indexer (DeepSeek sparse
     attention "lightning indexer": fp8 MQA index-score + top-k selection).
@@ -1594,43 +2186,22 @@ class rocm_aiter_sparse_attn_indexer(InferenceAttention):
                 "dtype_KV": types[2] if len(types) > 2 else "unsigned char",
                 "dtype_Kcur": types[4] if len(types) > 4 else "c10::BFloat16",
             }
+            total_sk = stats["c_sk"] + stats["g_sk"]
+            avg_ctx = total_sk / N_Q if N_Q else 0
+            topk = min(index_topk, avg_ctx) if index_topk else avg_ctx
+            bpe_kcur = name2bpe(params["dtype_Kcur"])
             params.update(stats)
+            params.update(
+                scored_pairs=InferenceAttention._causal_kv_pairs(stats),
+                weight_bytes_per_head=4,  # fp32 per-head weights
+                key_rows=max(total_sk - N_Q, 0),  # cached keys, read once
+                key_row_bytes=cache_row,  # fp8 key + scales, 1 B/elem
+                extra_bytes=N_Q * head_dim * bpe_kcur if bpe_kcur else None,
+                topk_bytes=N_Q * topk * 4,  # int32 top-k list; logits are streamed
+            )
             return params
         except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
             return InferenceAttention.no_perf_param_details()
-
-    def flops(self):
-        p = self.param_details
-        if p.get("_no_perf") or p.get("_no_flops"):
-            return None
-        if p["c_sq"] == 0 and p["g_sq"] == 0:
-            raise NotImplementedError(
-                "sparse_attn_indexer perf model requires sq/sk annotations"
-            )
-        H, d = self.H_Q, self.d_h_qk
-        ctx_qk = H * (2 * p["c_sqsk"] - p["c_sqsq"]) * d  # prefill (causal)
-        gen_qk = H * (2 * p["g_sqsk"]) * d  # decode
-        return ctx_qk + gen_qk
-
-    def bytes(self, bytes_per_element=None):
-        p = self.param_details
-        if p.get("_no_perf"):
-            return None
-        bpe_q = name2bpe(p.get("dtype_Q")) or 1
-        bpe_kcur = name2bpe(p.get("dtype_Kcur")) or 2
-        N_Q, H, d = self.N_Q, self.H_Q, self.d_h_qk
-        total_sk = p["c_sk"] + p["g_sk"]
-        cached_sk = max(total_sk - N_Q, 0)
-        # MQA: keys read once (shared across the H index heads), not per head.
-        read_q = N_Q * H * d * bpe_q
-        read_k_cached = cached_sk * p["cache_row"]  # fp8 key + scales, 1 B/elem
-        read_k_current = N_Q * d * bpe_kcur
-        read_weights = N_Q * H * 4  # fp32 per-head weights
-        # Sole HBM output is the top-k index list (int32); logits are streamed.
-        avg_ctx = total_sk / N_Q if N_Q else 0
-        topk = min(p["index_topk"], avg_ctx) if p["index_topk"] else avg_ctx
-        write_topk = N_Q * topk * 4
-        return read_q + read_k_cached + read_k_current + read_weights + write_topk
 
     def get_compute_precision(self):
         if self.param_details.get("_no_perf"):
@@ -1640,6 +2211,252 @@ class rocm_aiter_sparse_attn_indexer(InferenceAttention):
 
     def get_maf_type(self):
         return "matrix"
+
+
+class sglang_fp8_mqa_logits(LightningIndexerScores):
+    """
+    Performance model for launcher_shapes::fp8_mqa_logits.
+
+    Reference implementation:
+        aiter/ops/triton/attention/fp8_mqa_logits.py
+
+    DSA lightning-indexer scores on the ragged prefill path:
+    logits[r, j] = sum_h weights[r, h] * relu(q[r, h] . kv[j]) * kv_scale[j] for
+    j in row r's causal range [ks[r], ke[r]). One shared key per KV token (MQA).
+
+    Signature:
+        def fp8_mqa_logits(
+            q: torch.Tensor,           # [0] input, fp8 e4m3 [rows, H, D]
+            kv: torch.Tensor,          # [1] input, fp8 e4m3 [kv_tokens, D]
+            kv_scales: torch.Tensor,   # [2] input, fp32 [kv_tokens]
+            weights: torch.Tensor,     # [3] input, fp32 [rows, H]
+            cu_seqlen_ks: torch.Tensor,  # [4] input, int32 [rows] range start
+            cu_seqlen_ke: torch.Tensor,  # [5] input, int32 [rows] range end
+        ) -> torch.Tensor              # fp32 [rows, kv_tokens] logits
+
+    Options:
+        Shape variants: Gluon (gfx950) vs Triton kernel, BLOCK_M 1/2, KV split
+            0/1 are tiling choices with the same math; all covered.
+        Dtypes: fp8 e4m3 q/kv, fp32 scales/weights/logits.
+
+    Expected Input Dims from trace:
+        [(rows, H, D), (kv_tokens, D), (kv_tokens,), (rows, H), (rows,), (rows,)]
+        e.g. [(1362, 32, 128), (166546, 128), (166546,), (1362, 32), (1362,), (1362,)]
+
+    Expected Input type from trace:
+        [Float8_e4m3fn, Float8_e4m3fn, float, float, int, int]
+
+    Annotation: required. The ks/ke ranges are runtime values; the step sq/sk
+        sums give the scored (query, key) pairs: causal pairs of the step,
+        capped at rows * kv_tokens. Without an annotation, no-perf.
+
+    Roofline -- FLOPs:
+        inherited from LightningIndexerScores: scored_pairs * H * 2 * D.
+        Counts: the q.k dot products. Leaves out: relu, head-weighted sum.
+
+    Roofline -- bytes moved (LightningIndexerScores.bytes, with key_rows,
+    key_row_bytes, extra_bytes and logits_bytes set here):
+        bytes_read_q       = rows * H * D * bpe_q
+        bytes_read_weights = rows * H * 4
+        bytes_read_ranges  = rows * 2 * 4
+        bytes_read_kv      = kv_tokens * (D * bpe_kv + 4)     # keys read once + fp32 scale
+        bytes_write_logits = scored_pairs * 4                         # fp32, valid range only
+        Total              = sum of the above
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            dims = event["args"]["Input Dims"]
+            types = event["args"]["Input type"]
+            rows, heads, head_dim = dims[0]
+            kv_tokens = dims[1][0]
+            stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
+            scored = min(
+                InferenceAttention._causal_kv_pairs(stats)
+                * InferenceAttention._row_fraction(rows, stats),
+                rows * kv_tokens,
+            )
+            bpe_kv, bpe_scale, bpe_ks, bpe_ke = (
+                name2bpe(t) for t in types[1:3] + types[4:6]
+            )
+            return {
+                "B": 1,
+                "N_Q": rows,
+                "H_Q": heads,
+                "H_KV": 1,
+                "N_KV": kv_tokens,
+                "d_h_qk": head_dim,
+                "d_h_v": head_dim,
+                "scored_pairs": scored,
+                "weight_bytes_per_head": name2bpe(types[3]),
+                "key_rows": kv_tokens,
+                "key_row_bytes": (
+                    head_dim * bpe_kv + bpe_scale if bpe_kv and bpe_scale else None
+                ),
+                "extra_bytes": rows * (bpe_ks + bpe_ke) if bpe_ks and bpe_ke else None,
+                "logits_bytes": scored * 4,  # fp32 output (not an input)
+                "dtype_Q": types[0],
+                "dtype_KV": types[1],
+                **stats,
+            }
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return InferenceAttention.no_perf_param_details()
+
+
+class sglang_gfx950_fused_indexer(LightningIndexerScores):
+    """
+    Performance model for launcher_shapes::Gfx950FusedIndexer_run.
+
+    Reference implementation:
+        python/sglang/srt/layers/attention/dsa/gfx950_fused_indexer.py
+
+    DSA decode lightning indexer, four kernels per call:
+    dual_gemv (oq = q_lora @ wq_b^T, ok = x @ [wk; weights_proj]^T),
+    qk_rope_hadamard_quant (rope, Hadamard, fp8 quant of q, quant-and-cache of k),
+    logits_hist (paged fp8 MQA logits over each row's context, histogram),
+    k_scatter (top-k selection, page-table transform).
+
+    Signature:
+        def run(
+            x: torch.Tensor,            # [0] input, bf16 [rows, hidden]
+            q_lora: torch.Tensor,       # [1] input, bf16 [rows, q_lora_rank]
+            positions: torch.Tensor,    # [2] input, int64 [rows]
+            out_cache_loc: torch.Tensor,  # [3] input, int64 [rows]
+            kv_cache: torch.Tensor,     # [4] in place, fp8 [pages, page_size, D + 4]
+            kv_cache_read: torch.Tensor,  # [5] input, fp8 view [pages, page_size * (D + 4)]
+            seqlens: torch.Tensor,      # [6] input, int32 [rows]
+            ...: torch.Tensor,          # [7] input, int32 [rows]
+            page_table: torch.Tensor,   # [8] input, int32 [rows, max_pages]
+        ) -> torch.Tensor               # int32 [rows, topk] selected KV slots
+
+    Options:
+        Shape variants: the fused path only runs for decode / target-verify with
+            n_heads == 32, head_dim == 128, index_topk == 2048 (gfx950 shape gate);
+            this model covers bf16 indexer weights (dual_gemv). Block-FP8 weights
+            run separate GEMM ops instead of dual_gemv and are not covered.
+        Dtypes: bf16 x/q_lora/weights, fp8 e4m3 cache (+ fp32 per-token scale).
+
+    Expected Input Dims from trace:
+        [(rows, hidden), (rows, q_lora_rank), (rows,), (rows,),
+         (pages, page_size, D + 4), (pages, page_size * (D + 4)), (rows,), (rows,),
+         (rows, max_pages)]
+        e.g. [(12, 6144), (12, 2048), (12,), (12,), (45806, 64, 132),
+              (45806, 8448), (12,), (12,), (12, 16386)]
+
+    Expected Input type from trace:
+        [BFloat16, BFloat16, long, long, Float8_e4m3fn, Float8_e4m3fn, int, int, int]
+
+    Annotation: required. Each row scores its whole context, a runtime length
+        (seqlens) not in Input Dims; the step sq/sk sums supply it. Decode
+        steps replayed from a
+        CUDA graph usually carry no annotation, so those calls are no-perf.
+
+    Model constants (fixed by the fused path's shape gate, not in Input Dims):
+        H = 32 index heads, topk = 2048. D = cache row width - 4 (fp32 scale).
+
+    Roofline -- FLOPs:
+        2 * rows * (q_lora_rank * H * D + hidden * (D + H))     # dual_gemv
+      + scored_pairs * H * 2 * D                              # LightningIndexerScores
+        Counts: projections and q.k scores. Leaves out: rope, Hadamard, quant,
+        histogram, top-k.
+
+    Roofline -- bytes moved:
+        LightningIndexerScores.bytes (scoring, nodes 3-4):
+        bytes_read_q_gate  = rows * H * (D * bpe_kv + 4)    # fp8 q, fp32 head gate
+        bytes_read_kv      = cached_keys * (D + 4) * bpe_kv  # cached_keys = total_sk - rows
+        bytes_logits       = scored_pairs * 4 * 2            # fp32 logits written, then read by top-k
+        bytes_write_topk   = rows * topk * 4                 # int32 KV slot ids
+      + this op (nodes 1-2):
+        bytes_read_weights = (H * D * q_lora_rank + (D + H) * hidden) * 2
+        bytes_read_act     = rows * (hidden + q_lora_rank) * 2
+        bytes_gemv_out     = rows * (H * D + D + H) * 2 * 2  # q_proj, kw written then read
+        bytes_write_q_gate = rows * H * (D * bpe_kv + 4)     # fp8 q, head gate written by node 2
+        bytes_write_kcache = rows * (D + 4) * bpe_kv
+        bytes_read_pages   = total_sk / page_size * bpe_page
+    """
+
+    _HEADS = 32
+    _TOPK = 2048
+    _SCALE_BYTES = 4
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            args = event["args"]
+            dims, types = args["Input Dims"], args["Input type"]
+            rows, hidden = dims[0]
+            q_lora_rank = dims[1][1]
+            _, page_size, cache_row = dims[4]
+            dtype_kv, dtype_act, dtype_page_table = types[4], types[0], types[8]
+            stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return InferenceAttention.no_perf_param_details()
+        cls = sglang_gfx950_fused_indexer
+        head_dim = cache_row - cls._SCALE_BYTES
+        params = {
+            "B": 1,
+            "N_Q": rows,
+            "H_Q": cls._HEADS,
+            "H_KV": 1,
+            "N_KV": stats["c_sk"] + stats["g_sk"],
+            "d_h_qk": head_dim,
+            "d_h_v": head_dim,
+            "hidden": hidden,
+            "q_lora_rank": q_lora_rank,
+            "page_size": page_size,
+            "cache_row": cache_row,
+            "index_topk": cls._TOPK,
+            "scored_pairs": InferenceAttention._causal_kv_pairs(stats),
+            "weight_bytes_per_head": 4,  # fp32 head gate (workspace)
+            "key_rows": max(stats["c_sk"] + stats["g_sk"] - rows, 0),
+            "key_row_bytes": (
+                cache_row * name2bpe(dtype_kv) if name2bpe(dtype_kv) else None
+            ),
+            "logits_bytes": InferenceAttention._causal_kv_pairs(stats) * 4 * 2,
+            "topk_bytes": rows * cls._TOPK * 4,  # int32 KV slot ids
+            "dtype_Q": dtype_kv,
+            "dtype_KV": dtype_kv,
+            "dtype_act": dtype_act,
+            "dtype_page_table": dtype_page_table,
+        }
+        params.update(stats)
+        return params
+
+    def _gemv_flops(self):
+        p = self.param_details
+        heads, d = self.H_Q, self.d_h_qk
+        return 2 * self.N_Q * (p["q_lora_rank"] * heads * d + p["hidden"] * (d + heads))
+
+    def flops(self):
+        scores = super().flops()
+        if scores is None:
+            return None
+        return scores + self._gemv_flops()
+
+    def _prep_bytes(self):
+        """Nodes 1-2: projections and the q/k preparation feeding the scoring kernels."""
+        p = self.param_details
+        bpe_act = name2bpe(p["dtype_act"])
+        bpe_kv = name2bpe(p["dtype_KV"])
+        bpe_page = name2bpe(p["dtype_page_table"])
+        if None in (bpe_act, bpe_kv, bpe_page):
+            return None
+        rows, heads, d = self.N_Q, self.H_Q, self.d_h_qk
+        weights = (heads * d * p["q_lora_rank"] + (d + heads) * p["hidden"]) * bpe_act
+        acts = rows * (p["hidden"] + p["q_lora_rank"]) * bpe_act
+        gemv_out = rows * (heads * d + d + heads) * bpe_act * 2
+        q_gate_write = rows * heads * (d * bpe_kv + p["weight_bytes_per_head"])
+        kcache_write = rows * p["cache_row"] * bpe_kv
+        pages = (p["c_sk"] + p["g_sk"]) / p["page_size"] * bpe_page
+        return weights + acts + gemv_out + q_gate_write + kcache_write + pages
+
+    def bytes(self, bytes_per_element=None):
+        scoring = super().bytes()
+        if scoring is None:
+            return None
+        prep = self._prep_bytes()
+        return None if prep is None else scoring + prep
 
 
 def _compressed_indexer_valid_scores(stats, stride=None):

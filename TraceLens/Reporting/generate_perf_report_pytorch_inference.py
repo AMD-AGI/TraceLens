@@ -17,7 +17,6 @@ import numpy as np
 import pandas as pd
 
 
-import re
 import zipfile
 
 from TraceLens import NcclAnalyser, TraceToTree, TraceDiff, TreePerfAnalyzer
@@ -78,6 +77,10 @@ _INFERENCE_ANNOTATION_OP_PREFIXES = [
     "sgl_kernel::deepseek_v4_topk_transform_512",
     "sgl_kernel::fast_topk",
     "fused_k_norm_rope_q_flashmla",
+    "launcher_shapes::_triton_sparse_mla_fwd_splitk",
+    "launcher_shapes::triton_sparse_mla_decode_splitk",
+    "launcher_shapes::fp8_mqa_logits",
+    "launcher_shapes::Gfx950FusedIndexer_run",
 ]
 
 
@@ -105,12 +108,6 @@ def classify_graph_capture_trace(input_folder: str):
             f"Execution details already exist at {execution_details_path}. Skipping classification."
         )
         return
-    ## vLLM specific dummy run pattern
-    dummy_run_pattern = re.compile(
-        r"vllm/v1/worker/gpu_model_runner\.py\(\d+\): _dummy_run"
-    )
-    ## SGLang specific dummy run pattern
-    ##dummy_run_pattern = re.compile(r"/sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_runner.py\(\d+\): _capture_graph")
 
     def load_trace(path: str) -> dict:
         if path.endswith(".zip"):
@@ -124,11 +121,6 @@ def classify_graph_capture_trace(input_folder: str):
         result = dict(metadata)
         result["traceEvents"] = events
         return result
-
-    def find_dummy_run_roots(events):
-        roots = [e for e in events if dummy_run_pattern.match(e.get("name", ""))]
-        roots.sort(key=lambda x: x.get("ts", 0))
-        return roots
 
     def count_stream_begin_captures(events):
         return sum(
@@ -161,8 +153,13 @@ def classify_graph_capture_trace(input_folder: str):
     for filepath in trace_files:
         trace_json = load_trace(filepath)
         events = trace_json.get("traceEvents", [])
-        dummy_roots = find_dummy_run_roots(events)
-        annotation_roots = find_capture_annotation_events(events)
+        annotated = {
+            (cap.batch_size, cap.mode)
+            for cap in map(
+                CaptureAnnotation,
+                (e["name"] for e in find_capture_annotation_events(events)),
+            )
+        }
         basename = os.path.basename(filepath)
         role = next(
             (r for p, r in CAPTURE_ROLE_PATTERNS if p.search(basename)),
@@ -172,9 +169,10 @@ def classify_graph_capture_trace(input_folder: str):
         token = most_common_first_dim(events)
         num_captures = count_stream_begin_captures(events)
 
-        if annotation_roots and len(annotation_roots) == len(dummy_roots):
-            cap = CaptureAnnotation(annotation_roots[0]["name"])
-            batch_size, mode = cap.batch_size, cap.mode
+        # An unambiguous annotation is authoritative; several distinct ones
+        # leave nothing to trust, so the shard is inferred from the tensors.
+        if len(annotated) == 1:
+            batch_size, mode = next(iter(annotated))
             print(
                 f"batch_size: {batch_size}, request_bs: {request_bs}, token: {token}, mode: {mode} parsed from annotation, num_captures: {num_captures}"
             )

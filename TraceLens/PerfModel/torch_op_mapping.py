@@ -252,6 +252,7 @@ op_to_perf_model_class_map = {
     "aiter::fmha_v3_fwd": perf_model.aiter__fmha_v3_fwd,
     "aiter::fmha_v3_bwd": perf_model.aiter__fmha_v3_bwd,
     "aiter::mha_bwd": perf_model.aiter__mha_bwd,
+    "aiter::_fmha_v4_fwd": perf_model.aiter__fmha_v4_fwd,
     # aiter varlen FlashAttention (Wan 2.x training, sglang/vLLM inference). Issue #650 / #290.
     "aiter::fmha_v3_varlen_fwd": perf_model.aiter__fmha_v3_varlen_fwd,
     "aiter::fmha_v3_varlen_bwd": perf_model.aiter__fmha_v3_varlen_bwd,

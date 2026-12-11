@@ -25,6 +25,7 @@ from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
     _pair_capture_roots,
     _preferred_target_mode,
     _resolve_capture_query,
+    build_execution_graph_root_map,
     find_execution_roots,
 )
 
@@ -86,6 +87,39 @@ def test_innermost_extend_ignores_gpu_annotation_copies():
     assert [e[UID] for e in innermost_extend_steps(events)] == [2]
     roots = find_execution_roots(SimpleNamespace(events=events))
     assert [e[UID] for e in roots] == [2]
+
+
+def test_launch_outside_cut_run_batch_maps_to_its_step_label():
+    # The window starts inside the first run_batch, so only its step label is left.
+    step1 = _span(1, "step[DECODE bs=32 forward_id=1]", 100, 200)
+    launch1 = _span(2, "hipGraphLaunch", 150, 20)
+    run_batch2 = _span(3, "scheduler.run_batch", 400, 300)
+    step2 = _span(4, "step[DECODE bs=32 forward_id=2]", 450, 150)
+    launch2 = _span(5, "hipGraphLaunch", 500, 20)
+    trailing = _span(6, "scheduler.run_batch", 800, 300)
+    events = [step1, launch1, run_batch2, step2, launch2, trailing]
+    root_map = build_execution_graph_root_map(SimpleNamespace(events=events))
+    assert [(r[UID], [g[UID] for g in gs]) for r, gs in root_map] == [
+        (1, [2]),
+        (3, [5]),
+        (6, []),
+    ]
+
+
+def test_launch_belongs_only_to_innermost_root():
+    # run_batch wraps the spec-decode roots; each launch is merged once.
+    run_batch = _span(1, "scheduler.run_batch", 0, 1000)
+    draft = _span(2, "draft", 10, 100)
+    draft_launch = _span(3, "hipGraphLaunch", 20, 10)
+    verify = _span(4, "step[VERIFY bs=2 forward_id=9]", 200, 100)
+    verify_launch = _span(5, "hipGraphLaunch", 220, 10)
+    events = [run_batch, draft, draft_launch, verify, verify_launch]
+    root_map = build_execution_graph_root_map(SimpleNamespace(events=events))
+    assert [(r[UID], [g[UID] for g in gs]) for r, gs in root_map] == [
+        (1, []),
+        (2, [3]),
+        (4, [5]),
+    ]
 
 
 def test_step_annotations_keep_only_cpu_labels():
@@ -152,6 +186,13 @@ def test_resolve_capture_query_target_and_drafter():
         None,
         None,
     )
+
+
+def test_resolve_capture_query_run_batch_uses_step_label():
+    run_batch = {"name": "scheduler.run_batch"}
+    label = "step[DECODE bs=32 g_sq=32 g_sqsq=32 g_sqsk=51169 g_sk=51169 forward_id=5]"
+    assert _resolve_capture_query(run_batch, label, None) == ("target", ("32",), "FULL")
+    assert _resolve_capture_query(run_batch, None, None) == ("target", None, None)
 
 
 def test_candidate_capture_sizes_rounds_up_within_mode():
@@ -274,3 +315,82 @@ def test_merge_capture_trace_into_graph_skips_and_aborts(monkeypatch):
         graph_tree=tree,
     )
     assert result is None
+
+
+def _graph_kernel(name, stream):
+    return {"name": name, "args": {"stream": stream}}
+
+
+def _capture_launch(name):
+    return {"name": "hipLaunchKernel", "args": {"kernel": name}}
+
+
+def test_align_streams_tolerates_reorder_on_one_stream():
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("gemm_b", 1),
+        _graph_kernel("gate", 1),
+        _graph_kernel("norm", 1),
+    ]
+    capture = [_capture_launch(n) for n in ["gate", "gemm_a", "comm", "gemm_b", "norm"]]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [_c["args"]["kernel"] for _c in aligned] == [g["name"] for g in graph]
+
+
+def test_align_streams_rejects_kernel_missing_from_capture():
+    graph = [
+        _graph_kernel("gemm_a", 1),
+        _graph_kernel("comm", 2),
+        _graph_kernel("x", 1),
+    ]
+    capture = [_capture_launch(n) for n in ["gemm_a", "comm"]]
+
+    assert merge.align_streams(graph, capture) is None
+
+
+def test_align_streams_matches_mangled_graph_name():
+    mangled = "_ZN5aiter50fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128E.kd"
+    demangled = "aiter::fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_ps_32x128"
+    graph = [_graph_kernel(mangled, 1), _graph_kernel("comm", 2)]
+    capture = [_capture_launch(demangled), _capture_launch("comm")]
+
+    aligned = merge.align_streams(graph, capture)
+
+    assert [c["args"]["kernel"] for c in aligned] == [demangled, "comm"]
+
+
+def test_alignment_matches_same_mangled_name_on_both_sides():
+    # bfloat16 (DF16b) decodes only on newer libstdc++; equal either way.
+    mangled = "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bEEvPT_"
+    graph = [_graph_kernel(mangled + ".kd", 1), _graph_kernel("comm", 2)]
+    capture = [_capture_launch(mangled), _capture_launch("comm")]
+
+    by_group = merge._align_graph_to_capture_by_group(capture, graph)
+    by_stream = merge.align_streams(graph, capture)
+
+    assert [g["name"] for g in by_group] == [mangled + ".kd", "comm"]
+    assert [c["args"]["kernel"] for c in by_stream] == [mangled, "comm"]
+
+
+def test_group_alignment_pairs_memset_dispatch_with_fill_kernel():
+    capture = [
+        _capture_launch("gemm_a"),
+        {"name": "hipMemsetAsync", "args": {}},
+        _capture_launch("norm"),
+    ]
+    graph = [
+        _graph_kernel("norm", 1),
+        _graph_kernel("__amd_rocclr_fillBufferUnAligned.kd", 1),
+        _graph_kernel("gemm_a", 1),
+    ]
+
+    aligned = merge._align_graph_to_capture_by_group(capture, graph)
+
+    assert [g["name"] for g in aligned] == [
+        "gemm_a",
+        "__amd_rocclr_fillBufferUnAligned.kd",
+        "norm",
+    ]
