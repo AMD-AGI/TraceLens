@@ -149,8 +149,9 @@ td.print_tracediff_report_files("rprt_diff", prune_non_gpu=True)  # writes files
 to drop subtrees with no GPU work).
 
 ```{note}
-TraceDiff operates on PyTorch profiler JSON traces, which it builds into the
-`TraceToTree` objects it compares.
+`TraceDiff` operates on PyTorch profiler JSON traces, which it builds into the
+`TraceToTree` objects it compares. To compare JAX traces, see
+[Compare two JAX traces](#compare-two-jax-traces).
 ```
 
 ### Output files
@@ -193,6 +194,93 @@ TraceLens_generate_perf_report_pytorch \
 See the
 [`trace_diff_example.ipynb`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/trace_diff_example.ipynb)
 notebook for a worked example.
+
+## Compare two JAX traces
+
+`TraceDiff` merges PyTorch call trees. A JAX trace has no such tree: its host call
+chain differs by vendor (deep on CUDA, nearly flat on ROCm) and says little about
+the program. `JaxTraceDiff` instead compares the HLO program itself. It takes one
+execution of one module on one device from each trace and matches each op to its
+counterpart by **op class**, **HLO scope path** (the JAX `op_name`, for example
+`jit(train_step)/jvp()/dot_general`), and **shapes**. Kernel names are not used, so
+the traces can come from the same hardware or from different vendors.
+
+### Before you begin
+
+Install the `jax` extra, which provides the XPlane converter (`xprof`) and
+`jaxlib` for reading HLO scope paths:
+
+```bash
+pip install 'TraceLens[jax]'
+```
+
+The `TraceLens_generate_trace_diff_jax` command is only usable with this extra.
+Without `jaxlib`, the SDK still runs but matches ops by signature only.
+
+### Run the comparison
+
+```bash
+TraceLens_generate_trace_diff_jax \
+    --baseline_xplane_path traces/b300/host.xplane.pb \
+    --variant_xplane_path traces/mi355x/host.xplane.pb \
+    --output_dir jax_diff
+```
+
+By default it compares the module with the most GPU time, on the first device, for
+the execution with the median duration. Use `--module`, `--device`, and `--step`
+to choose another. From Python:
+
+```python
+from TraceLens import JaxTraceDiff
+
+td = JaxTraceDiff.from_files("base.xplane.pb", "new.xplane.pb", module="jit_train_step")
+td.generate_tracediff_report()       # builds DataFrames; writes no files
+td.print_tracediff_report_files("jax_diff")
+df = td.diff_stats_df
+```
+
+### How ops are matched
+
+- **Anchor ops** (GEMM, attention, collectives, and other classified kernels) are
+  paired one to one, separately for each op class, in execution order. Each pair
+  has a `match_tier`: `scope+shape`, `shape`, `scope`, or `class`. `class` is used
+  when one side has no HLO metadata, for example kernels inside a CUDA command
+  buffer. Collectives of different known types never pair.
+- **Fusions and elementwise ops** are summed per HLO scope, because backends fuse
+  them differently. They appear as `region` rows.
+- Scratch buffers such as GEMM workspaces are ignored when comparing shapes.
+
+### Output files
+
+| File | Contents |
+|------|----------|
+| `diff_stats.csv` | One row per anchor pair or unmatched op, then one row per scope region. Columns include `match` (`both`, `baseline_only`, `variant_only`), `match_tier`, `op_class`, `scope`, `shapes`, the HLO op, kernel count, kernel names, and time (`time_us_baseline`, `time_us_variant`), plus `diff_us` and `speedup`. |
+| `diff_stats_summary.csv` | Totals per op class and match kind. |
+| `diff_stats_unique_args_summary.csv` | Totals per op class and unique shape signature. |
+| `merged_ops_output.txt` | Text view of the diff: `=` matched, `<` baseline only, `>` variant only. |
+| `coverage.json` | Per trace: the selected module, device, and step, and the share of GPU time with HLO metadata, with a scope, matched one to one, and rolled up by a shared scope. |
+
+`speedup` is the baseline time divided by the variant time, so a value above 1
+means the variant is faster. Times are the union of an op's kernel spans, so
+helper kernels launched with the main kernel are included.
+
+### Limits
+
+- One device and one step are compared at a time.
+- Kernels that run inside an opaque CUDA command buffer have no HLO metadata in the
+  trace. The tool recovers the instruction behind a kernel from the scheduled HLO,
+  using the kernel's name and the kernel's position between ordinary kernels of the
+  same stream. A kernel is recovered when its name matches an instruction, or when
+  only one instruction fits its position. A kernel that could be several instructions
+  stays unattributed and is matched by class and order only.
+- Collective kernels on the communication stream carry a runtime tag rather than an
+  HLO name. The tool matches each one to a collective start in the scheduled HLO by
+  its JAX scope, its collective type, and the main-stream kernels around it. When
+  several starts fit, the kernel keeps its scope and, if the starts share one shape,
+  that shape too. Check `coverage.json` for how much of the GPU time is still
+  unattributed.
+- Scope paths are coarse. Several ops can share one scope, so a `scope` tier match
+  with different shapes is weaker evidence than `scope+shape`.
 
 ## TraceLens Agent (comparative mode)
 
