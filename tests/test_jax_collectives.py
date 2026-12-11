@@ -270,6 +270,17 @@ def test_tag_matching_no_trip_count_stays_unresolved():
     assert res[2000] == KernelResolution(UNRESOLVED)
 
 
+def test_two_tags_competing_for_one_start_stay_unresolved():
+    # Both tags fit only all-gather-start.1, which cannot launch both.
+    events = main_stream() + [
+        comm(10, "all-gather.1.1", 10.0, 20.0, "jit(s)/ag_a"),
+        comm(11, "all-gather.1.2", 10.0, 20.0, "jit(s)/ag_a"),
+    ]
+    res = resolve(events)
+    assert res[10] == KernelResolution(UNRESOLVED)
+    assert res[11] == KernelResolution(UNRESOLVED)
+
+
 def test_resolve_collectives_without_collectives_is_empty():
     assert resolve(main_stream()) == {}
 

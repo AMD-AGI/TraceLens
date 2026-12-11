@@ -150,6 +150,25 @@ def test_launches_kernel_excludes_trivial_done_and_unmodelled_custom_calls():
     assert not HloInstruction("c", "custom-call", "main", 4, "f32[]").launches_kernel
 
 
+def test_read_hlo_schedule_parses_the_text_of_the_dumped_program(tmp_path):
+    proto = tmp_path / "jit_m(7).hlo_proto.pb"
+    proto.write_bytes(b"proto")
+    sched_mod.read_hlo_schedule.cache_clear()
+    with patch.object(
+        sched_mod, "hlo_module_bytes", return_value=b"module"
+    ), patch.object(sched_mod, "_hlo_text_with_metadata", return_value=ENTRY_HLO):
+        read = sched_mod.read_hlo_schedule(str(proto))
+    assert read.entry == "main.1"
+    assert "custom-call.1" in read.instructions
+    sched_mod.read_hlo_schedule.cache_clear()
+
+
+def test_read_hlo_schedule_is_none_when_the_proto_cannot_be_read(tmp_path):
+    sched_mod.read_hlo_schedule.cache_clear()
+    assert sched_mod.read_hlo_schedule(str(tmp_path / "missing.pb")) is None
+    sched_mod.read_hlo_schedule.cache_clear()
+
+
 # ------------------------------------------------------------- compatibility
 
 
@@ -201,6 +220,45 @@ def test_collective_kernels_must_name_the_same_collective():
     )
     assert cbm.compatible("Communication rccl/nccl", "ncclDevKernel_Generic_1", gather)
     assert not cbm.compatible("GEMM", "nvjet", gather)
+
+
+def test_target_kind_ignores_custom_calls_it_does_not_model():
+    assert cbm._target_kind("Sharding") is None
+    assert cbm._target_kind("__cublas$lt$matmul") == "gemm"
+
+
+def test_instructions_that_launch_no_kernel_are_never_compatible():
+    param = HloInstruction("p", "parameter", "m", 0, "s")
+    assert not cbm.compatible("GEMM", GEMM, param)
+
+
+def test_anchor_index_keeps_only_ordinary_kernels_of_the_device_and_module():
+    evs = [
+        anchor(1, "fusion.1", 0.0, tid=3),
+        anchor(2, "fusion.3", 5.0, tid=3, pid=2),  # other device
+        dict(anchor(3, "fusion.3", 6.0, tid=3), cat="cpu_op"),  # not a kernel
+        anchor(4, "custom-call.1", 7.0, tid=3),
+        anchor(5, "not_in_schedule", 8.0, tid=3),
+    ]
+    evs[3]["args"]["hlo_module"] = "other"
+    index = cbm._anchor_index(evs, schedule(), 1, "jit_m")
+    assert index == {3: ([0.0], ["fusion.1"])}
+
+
+def test_bracket_is_none_for_an_unknown_stream_or_an_unscheduled_computation():
+    sched = schedule()
+    assert cbm._bracket({}, 1, 0.0, 1.0, sched) is None
+    sched.instructions["a"] = HloInstruction("a", "fusion", "fused_attn", 0, "s")
+    sched.instructions["b"] = HloInstruction("b", "fusion", "fused_attn", 1, "s")
+    index = {1: ([0.0, 10.0], ["a", "b"])}
+    assert not sched.scheduled_computation("fused_attn")
+    assert cbm._bracket(index, 1, 3.0, 5.0, sched) is None
+
+
+def test_a_command_buffer_group_without_replays_resolves_nothing():
+    results = {}
+    cbm._resolve_group([], schedule(), True, set(), results)
+    assert results == {}
 
 
 # --------------------------------------------------------------- resolution
