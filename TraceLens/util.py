@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import glob
+import shutil
 import struct
 import sys
 import tempfile
@@ -548,15 +549,48 @@ class JaxProfileProcessor:
         return hlo_ops
 
     @staticmethod
-    def process_protobuf_file(protobuf_file_name, module_name):
+    def process_protobuf_file(protobuf_file_name, module_name, program_id=None):
+        """Load HLO op metadata for ``module_name`` from an xplane protobuf.
+
+        HLO protos are dumped next to the xplane as ``<module>(<program_id>).hlo_proto.pb``.
+        Several xplane files (e.g. runs on different hardware) can share a
+        directory and contain a module with the same name but different
+        programs, so matching on the module name alone can pick up another
+        run's HLO. When ``program_id`` is given (it is recorded in the trace's
+        XLA Modules event names) only the proto of that exact program is used;
+        if none exists even after converting this xplane, we fall back to
+        matching by module name (legacy sidecar layouts without program ids).
+        """
         convert, _ = _load_xplane_converter()
 
         dir_name = os.path.dirname(os.path.abspath(protobuf_file_name)) + "/"
-        hlo_filename = glob.glob(dir_name + os.path.sep + module_name + "*hlo_proto.pb")
-        if len(hlo_filename) != 1:
-            with suppress_native_hlo_logs():
-                convert.xspace_to_tool_names([protobuf_file_name])
-        hlo_filename = glob.glob(dir_name + os.path.sep + module_name + "*hlo_proto.pb")
+        hlo_filename = []
+        converted = False
+        if program_id is not None:
+            program_pattern = os.path.join(
+                glob.escape(dir_name),
+                f"{glob.escape(module_name)}({program_id})*hlo_proto.pb",
+            )
+            hlo_filename = glob.glob(program_pattern)
+            if not hlo_filename:
+                with suppress_native_hlo_logs():
+                    convert.xspace_to_tool_names([protobuf_file_name])
+                converted = True
+                hlo_filename = glob.glob(program_pattern)
+            if not hlo_filename:
+                # xprof only dumps HLO protos into a directory that has none yet,
+                # so another xplane's protos already there can suppress ours.
+                JaxProfileProcessor._dump_hlo_protos_in_isolation(
+                    convert, protobuf_file_name, dir_name
+                )
+                hlo_filename = glob.glob(program_pattern)
+        if not hlo_filename:
+            module_pattern = dir_name + os.path.sep + module_name + "*hlo_proto.pb"
+            hlo_filename = glob.glob(module_pattern)
+            if len(hlo_filename) != 1 and not converted:
+                with suppress_native_hlo_logs():
+                    convert.xspace_to_tool_names([protobuf_file_name])
+                hlo_filename = glob.glob(module_pattern)
         if len(hlo_filename) > 1:
             logger.warning(f"Multiple matching hlo_filenames: {hlo_filename}")
         elif len(hlo_filename) == 0:
@@ -587,6 +621,33 @@ class JaxProfileProcessor:
             JaxProfileProcessor.process_line(hlo_ops, line)
         JaxProfileProcessor._resolve_operand_references(hlo_ops)
         return hlo_ops
+
+    @staticmethod
+    def _dump_hlo_protos_in_isolation(convert, protobuf_file_name, dir_name):
+        """Dump an xplane's HLO protos via a scratch dir, then copy them next to it.
+
+        Existing files in ``dir_name`` are never overwritten.
+        """
+        with tempfile.TemporaryDirectory() as scratch_dir:
+            scratch_file = os.path.join(
+                scratch_dir, os.path.basename(protobuf_file_name)
+            )
+            try:
+                os.symlink(os.path.abspath(protobuf_file_name), scratch_file)
+            except OSError:
+                shutil.copy(protobuf_file_name, scratch_file)
+            with suppress_native_hlo_logs():
+                convert.xspace_to_tool_names([scratch_file])
+            for proto in glob.glob(
+                os.path.join(glob.escape(scratch_dir), "*hlo_proto.pb")
+            ):
+                dest = os.path.join(dir_name, os.path.basename(proto))
+                if os.path.exists(dest):
+                    continue
+                try:
+                    shutil.copy(proto, dest)
+                except OSError as e:
+                    logger.warning(f"Could not save HLO proto {dest}: {e}")
 
     @staticmethod
     def _resolve_operand_references(hlo_ops: dict):
@@ -709,6 +770,7 @@ class JaxProfileProcessor:
     @staticmethod
     def get_dict(hlo_ops: dict, line):
         dict_line = {}
+        raw_line = line
         line = re.sub(r"\),", ")", line)
         line = re.sub(r", ", ",", line)
         line = re.sub(r" %", "%", line)
@@ -752,8 +814,30 @@ class JaxProfileProcessor:
                     dict_line["computation"] = "gemm"
         if replica_groups is not None:
             dict_line["replica_groups"] = replica_groups["replica_string"]
+        if "te_fused_attn" in dict_line.get("custom_call_target", ""):
+            te_config = JaxProfileProcessor.parse_te_fused_attn_config(raw_line)
+            if te_config:
+                dict_line["te_fused_attn_config"] = te_config
 
         return (key, dict_line)
+
+    # Integer attributes of the TE fused-attention custom call that change the
+    # amount of work the kernel does (and therefore its roofline).
+    _TE_FUSED_ATTN_CONFIG_KEYS = ("mask_type", "window_size_left", "window_size_right")
+
+    @staticmethod
+    def parse_te_fused_attn_config(line: str) -> dict:
+        """Extract the mask type / sliding-window attributes of a TE fused-attn op.
+
+        The attributes are printed in the MLIR style used by the FFI backend
+        config, e.g. ``mask_type = 2 : i64``.
+        """
+        config = {}
+        for key in JaxProfileProcessor._TE_FUSED_ATTN_CONFIG_KEYS:
+            match = re.search(rf"\b{key}\s*=\s*(-?\d+)", line)
+            if match is not None:
+                config[key] = int(match.group(1))
+        return config
 
     @staticmethod
     def get_operand_type(hlo_ops: dict, operand: str) -> str:
@@ -912,8 +996,8 @@ class JaxProfileProcessor:
 # https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU/preview?tab=t.0
 # This trace event format includes both Pytorch and Jax traces (and anything that can be viewed in Perfetto)
 #
-# Shared by TraceEventUtils and JaxOpKeys; cannot use TraceEventUtils.CommunicationKeys
-# inside the nested JaxOpKeys class (outer class name is not bound yet during nested exec).
+# Shared by TraceEventUtils and KernelCategoryKeys; cannot use TraceEventUtils.CommunicationKeys
+# inside the nested KernelCategoryKeys class (outer class name is not bound yet during nested exec).
 COMMUNICATION_KEYS = ["rccl", "nccl"]
 
 # (kernel-name regex fragment, canonical collective name for inference)
@@ -932,7 +1016,7 @@ DEFAULT_CUSTOM_COLLECTIVE_REGEXES: List[re.Pattern] = [
 
 
 class TraceEventUtils:
-    class JaxOpKeys:
+    class KernelCategoryKeys:
 
         # keywords for splitting jax events
         GemmKeys = ["Cijk", "gemm", "nvjet", "cublasLt"]
@@ -967,6 +1051,23 @@ class TraceEventUtils:
             "Communication rccl/nccl": CommunicationKeys,
         }
         UncategorizedEventKey = "Uncategorized Events"
+
+        @classmethod
+        def category_for_kernel_name(cls, name: str) -> Optional[str]:
+            """Category ``_categorize_gpu_kernel_ops`` assigns from the kernel name.
+
+            The first ``ClassCategories`` filter contained in ``name`` wins.
+            ``None`` when none match; the caller applies the HLO fallback.
+            """
+            if not name:
+                return None
+            for category, filters in cls.ClassCategories.items():
+                if any(token in name for token in filters):
+                    return category
+            return None
+
+    # Old name, kept so existing imports keep working.
+    JaxOpKeys = KernelCategoryKeys
 
     class TraceKeys(StrEnum):
         PID = "pid"

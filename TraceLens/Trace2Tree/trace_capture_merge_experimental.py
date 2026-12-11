@@ -26,10 +26,12 @@ import TraceLens
 UID = TraceLens.util.TraceEventUtils.TraceKeys.UID
 from .trace_to_tree import TraceToTree
 from ..util import GPU_KERNEL_CATEGORIES, extract_rank
+from ..TraceUtils.kernel_source.demangle import canonical_kernel_name
 from ..TraceUtils.utils.annotation_utils import (
     SGLANG_RUNNER_BS_PATTERN,
     SPEC_ROLE_DRAFTER,
     SPEC_ROLE_DRAFTER_EXTEND,
+    SPEC_ROLE_ENCODER,
     SPEC_ROLE_TARGET,
     find_known_annotations,
     find_step_annotations,
@@ -41,6 +43,15 @@ from ..TraceUtils.utils.annotation_utils import (
     spec_decode_batch_sizes,
     spec_decode_role,
 )
+
+# Constants
+# Capture dispatches without an args.kernel, keyed by a substring of their name,
+# mapped to substrings of the graph kernels they can replay as (ROCm runs graph
+# memcpy/memset as rocclr blit kernels).
+KERNELLESS_DISPATCH_GRAPH_NAMES = {
+    "Memcpy": ("Memcpy", "copyBuffer"),
+    "Memset": ("Memset", "fillBuffer"),
+}
 
 
 def get_subtree_events(tree, event, cat_filter=None, name_filter=None):
@@ -66,7 +77,29 @@ def get_subtree_events(tree, event, cat_filter=None, name_filter=None):
 
 
 def _capture_kernel_name(event):
-    return event.get("args", {}).get("kernel", event["name"])
+    return canonical_kernel_name(event.get("args", {}).get("kernel", event["name"]))
+
+
+def _graph_kernel_name(event):
+    return canonical_kernel_name(event["name"])
+
+
+def _capture_group_key(event):
+    """Group key for a capture dispatch; Memcpy/Memset collapse to their kind."""
+    if "kernel" not in event.get("args", {}):
+        for kind in KERNELLESS_DISPATCH_GRAPH_NAMES:
+            if kind in event["name"]:
+                return kind
+    return _capture_kernel_name(event)
+
+
+def _graph_group_key(event):
+    """Group key for a graph kernel; copy/fill kernels collapse to Memcpy/Memset."""
+    name = _graph_kernel_name(event)
+    for kind, graph_keys in KERNELLESS_DISPATCH_GRAPH_NAMES.items():
+        if any(key in name for key in graph_keys):
+            return kind
+    return name
 
 
 def _align_capture_to_graph(capture_events, graph_events):
@@ -84,20 +117,12 @@ def _align_capture_to_graph(capture_events, graph_events):
     aligned = []
     ci = 0
     for g_event in graph_events:
-        g_name = g_event["name"]
+        g_name = _graph_kernel_name(g_event)
         matched = False
         while ci < len(capture_events):
             c_event = capture_events[ci]
             ci += 1
-            c_name = _capture_kernel_name(c_event)
-            if ("Memcpy" in c_event["name"] and "Memcpy" in g_name) or (
-                "Memset" in c_event["name"]
-                and ("Memset" in g_name or "fillBuffer" in g_name)
-            ):
-                aligned.append(c_event)
-                matched = True
-                break
-            if c_name == g_name:
+            if _names_match(c_event, g_name):
                 aligned.append(c_event)
                 matched = True
                 break
@@ -115,11 +140,11 @@ def _align_graph_to_capture_by_group(capture_events, graph_events):
     """
     capture_groups = defaultdict(list)
     for e in capture_events:
-        capture_groups[_capture_kernel_name(e)].append(e)
+        capture_groups[_capture_group_key(e)].append(e)
 
     graph_groups = defaultdict(list)
     for e in graph_events:
-        graph_groups[e["name"]].append(e)
+        graph_groups[_graph_group_key(e)].append(e)
 
     # Verify per-name counts match
     all_names = set(capture_groups) | set(graph_groups)
@@ -137,7 +162,7 @@ def _align_graph_to_capture_by_group(capture_events, graph_events):
     group_idx = defaultdict(int)
     aligned = []
     for c_event in capture_events:
-        name = _capture_kernel_name(c_event)
+        name = _capture_group_key(c_event)
         idx = group_idx[name]
         aligned.append(graph_groups[name][idx])
         group_idx[name] += 1
@@ -152,11 +177,15 @@ def _stream_of(event):
 
 def _names_match(c_event, g_name):
     """Pair a capture dispatch to a graph kernel by name (Memcpy/Memset carry no kernel arg)."""
-    if ("Memcpy" in c_event["name"] and "Memcpy" in g_name) or (
-        "Memset" in c_event["name"] and ("Memset" in g_name or "fillBuffer" in g_name)
-    ):
-        return True
-    return _capture_kernel_name(c_event) == g_name
+    for capture_key, graph_keys in KERNELLESS_DISPATCH_GRAPH_NAMES.items():
+        if capture_key in c_event["name"] and any(key in g_name for key in graph_keys):
+            return True
+    return _capture_kernel_name(c_event) == canonical_kernel_name(g_name)
+
+
+def _is_kernelless_dispatch(event):
+    """True for capture dispatches (Memcpy/Memset) that carry no args.kernel."""
+    return any(key in event["name"] for key in KERNELLESS_DISPATCH_GRAPH_NAMES)
 
 
 def is_multistream(graph_filtered_events):
@@ -172,7 +201,7 @@ def is_multistream(graph_filtered_events):
 def capture_has_kernel_names(capture_filtered_events):
     """False if any non-Memcpy/Memset capture dispatch lacks args.kernel."""
     for e in capture_filtered_events:
-        if "Memcpy" in e["name"] or "Memset" in e["name"]:
+        if _is_kernelless_dispatch(e):
             continue
         if "kernel" not in e.get("args", {}):
             return False
@@ -198,6 +227,23 @@ def _best_stream_by_run(candidates, stream_queues, capture_events, ci):
     return best_stream
 
 
+ALIGN_LOOKAHEAD = 16
+
+
+def _lookahead_match(c_event, stream_queues):
+    """Nearest (stream, position) within ALIGN_LOOKAHEAD of a queue head whose kernel
+    matches c_event, or None. Graph replay may reorder independent kernels on a stream.
+    """
+    best = None
+    for s, q in stream_queues.items():
+        for pos in range(1, min(ALIGN_LOOKAHEAD, len(q))):
+            if _names_match(c_event, q[pos]["name"]):
+                if best is None or pos < best[1]:
+                    best = (s, pos)
+                break
+    return best
+
+
 def align_streams(graph_filtered_events, capture_filtered_events):
     """Pair capture dispatches (CPU program order) to graph kernels (GPU order across
     streams) via per-stream FIFO queues. Returns capture reordered into graph order, or
@@ -214,6 +260,12 @@ def align_streams(graph_filtered_events, capture_filtered_events):
             if q and _names_match(c_event, q[0]["name"])
         ]
         if not candidates:
+            ahead = _lookahead_match(c_event, stream_queues)
+            if ahead is not None:
+                s, pos = ahead
+                g_event = stream_queues[s][pos]
+                del stream_queues[s][pos]
+                mapping[id(g_event)] = c_event
             continue
         if len(candidates) > 1:
             chosen = _best_stream_by_run(
@@ -266,7 +318,7 @@ def verify_subtree_events(capture_events, graph_events):
 
     for j, i in zip(capture_events, graph_events):
         if "kernel" not in j.get("args", {}).keys():
-            if "Memcpy" in j["name"] or "Memset" in j["name"]:
+            if _is_kernelless_dispatch(j):
                 continue
             warnings.warn(
                 "Kernel name missing in capture event args, "
@@ -274,7 +326,7 @@ def verify_subtree_events(capture_events, graph_events):
                 stacklevel=2,
             )
             continue
-        if i["name"] != _capture_kernel_name(j):
+        if _graph_kernel_name(i) != _capture_kernel_name(j):
             # Counts match but order differs
             aligned_graph = _align_graph_to_capture_by_group(
                 capture_events, graph_events
@@ -612,15 +664,47 @@ def build_execution_graph_root_map(graph_tree):
         e for e in graph_tree.events if "graphlaunch" in e.get("name", "").lower()
     ]
 
+    # Roots nest (scheduler.run_batch wraps step[VERIFY], draft, ...); a launch
+    # belongs only to the innermost root containing it, or it is merged twice.
+    owner = {}
+    for exec_root in execution_roots:
+        for g in find_graph_roots_under_execution(exec_root, graphlaunch_events):
+            current = owner.get(id(g))
+            if current is None or exec_root["dur"] < current["dur"]:
+                owner[id(g)] = exec_root
+
     result = []
     for exec_root in execution_roots:
-        g_roots = find_graph_roots_under_execution(exec_root, graphlaunch_events)
+        g_roots = [
+            g
+            for g in find_graph_roots_under_execution(exec_root, graphlaunch_events)
+            if owner[id(g)] is exec_root
+        ]
         print(
             "  Execution root '{}': {} graph roots".format(
                 exec_root["name"], len(g_roots)
             )
         )
         result.append((exec_root, g_roots))
+
+    # A split window can start inside the first scheduler.run_batch, cutting it
+    # off; that step's launches then fall under no execution root. Its step
+    # label survives, so use it as the root for those launches.
+    assigned = {id(g) for _, g_roots in result for g in g_roots}
+    orphans = [g for g in graphlaunch_events if id(g) not in assigned]
+    root_ids = {id(r) for r in execution_roots}
+    for step in find_step_annotations(graph_tree.events) if orphans else ():
+        if id(step) in root_ids:
+            continue
+        g_roots = find_graph_roots_under_execution(step, orphans)
+        if g_roots:
+            print(
+                "  Step label '{}': {} graph roots outside any execution root".format(
+                    step["name"], len(g_roots)
+                )
+            )
+            result.append((step, g_roots))
+    result.sort(key=lambda item: item[0].get("ts", 0))
     return result
 
 
@@ -659,7 +743,10 @@ def load_capture_folder(
         batch_size = entry["batch_size"]
         mode = entry["mode"]
         role = entry.get("capture_type", SPEC_ROLE_TARGET)
-        if not (mode in ["FULL", "PIECEWISE"] and isinstance(batch_size, int)):
+        # Encoder shards carry the encoder graph path name as their mode.
+        if not isinstance(batch_size, int) or not (
+            mode in ["FULL", "PIECEWISE"] or role == SPEC_ROLE_ENCODER
+        ):
             print("Warning: invalid batch size or mode, skipping: {}".format(entry))
             continue
         key = "{}_{}_{}".format(role, batch_size, mode)
@@ -863,6 +950,9 @@ def _resolve_capture_query(execution_root, step_label, spec_batch_size):
     # (num_requests * (num_spec_tokens + 1)), because the drafter
     # uses separate CUDA graph managers for each phase.
     batch_size = spec_batch_size or find_execution_details(execution_root)
+    if batch_size is None and role == SPEC_ROLE_TARGET and step_label:
+        # scheduler.run_batch carries no batch size; its step label does.
+        batch_size = find_execution_details({"name": step_label})
     if batch_size is not None and not isinstance(batch_size, tuple):
         batch_size = (batch_size,)
     preferred_mode = (

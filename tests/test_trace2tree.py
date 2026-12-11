@@ -579,6 +579,8 @@ class TestTraceCaptureMergeExperimental:
     def test_names_match_memcpy_and_memset(self):
         capture_memcpy = {"name": "Memcpy HtoD", "args": {}}
         assert _names_match(capture_memcpy, "Memcpy DtoH")
+        capture_graph_memcpy = {"name": "hipMemcpyAsync", "args": {}}
+        assert _names_match(capture_graph_memcpy, "__amd_rocclr_copyBuffer.kd")
         capture_memset = {"name": "Memset", "args": {}}
         assert _names_match(capture_memset, "fillBuffer")
 
@@ -1107,6 +1109,29 @@ class TestTraceCaptureMergeHelpers:
             str(tmp_path), str(metadata_path), replay_rank=5
         )
         assert str(tmp_path / entries[3][0]) in capture_map["target_8_FULL"]
+
+    def test_load_capture_folder_keeps_encoder_shards(self, tmp_path):
+        metadata = [
+            {"file": "graph_capture_rank_0.json.gz", "batch_size": 8, "mode": "FULL"},
+            {
+                "file": "graph_capture_rank_0_encoder.json.gz",
+                "batch_size": 512,
+                "mode": "default",
+                "capture_type": "encoder",
+            },
+            {
+                "file": "graph_capture_rank_0_bad.json.gz",
+                "batch_size": 8,
+                "mode": "default",
+            },
+        ]
+        for entry in metadata:
+            (tmp_path / entry["file"]).write_text("")
+        metadata_path = tmp_path / "execution_details.json"
+        metadata_path.write_text(json.dumps(metadata))
+
+        capture_map, _, _ = load_capture_folder(str(tmp_path), str(metadata_path))
+        assert set(capture_map) == {"target_8_FULL", "encoder_512_default"}
 
     def test_align_streams_multistream(self):
         graph_events = [

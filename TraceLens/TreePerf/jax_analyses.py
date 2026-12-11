@@ -74,21 +74,21 @@ class JaxAnalyses:
             # (e.g. create_gpu_summary) can index into it unconditionally
             # even when the fallback below catches every event.
             cur_categorized_list.setdefault(
-                TraceEventUtils.JaxOpKeys.UncategorizedEventKey, [0, 0]
+                TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey, [0, 0]
             )
 
             name = compute_event[TraceEventUtils.TraceKeys.Name]
             duration = compute_event[TraceEventUtils.TraceKeys.Duration]
 
             def _match_category(candidate):
-                """Return the first JaxOpKeys category whose substring
+                """Return the first KernelCategoryKeys category whose substring
                 filters match ``candidate``, or ``None``."""
                 if not isinstance(candidate, str) or not candidate:
                     return None
                 for (
                     category,
                     filters,
-                ) in TraceEventUtils.JaxOpKeys.ClassCategories.items():
+                ) in TraceEventUtils.KernelCategoryKeys.ClassCategories.items():
                     if any(f in candidate for f in filters):
                         return category
                 return None
@@ -111,7 +111,7 @@ class JaxAnalyses:
                     name = name.rstrip(string.digits)
                 add_event(
                     cur_categorized_list,
-                    TraceEventUtils.JaxOpKeys.UncategorizedEventKey,
+                    TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey,
                     duration,
                 )
                 add_event(cur_uncategorized_list, name, duration)
@@ -194,7 +194,9 @@ class JaxAnalyses:
         )
         uncategorized_df = JaxAnalyses.create_breakdown_df(
             uncategorized_times,
-            categorized_times[TraceEventUtils.JaxOpKeys.UncategorizedEventKey][1],
+            categorized_times[TraceEventUtils.KernelCategoryKeys.UncategorizedEventKey][
+                1
+            ],
             num_gpus,
         )
         return (
@@ -417,6 +419,28 @@ class JaxAnalyses:
         )
 
     @staticmethod
+    def _first_xla_module(metadata, events):
+        """Name and program id of the first module on the XLA Modules thread.
+
+        xprof 2.23 names that derived row "XLA Modules - from #<stream>". The
+        program id is None when the event name has no ``(<program_id>)`` suffix.
+        """
+        xla_module_thread = TraceEventUtils.find_thread_by_item_in_metadata(
+            metadata[1],
+            lambda x: x[0] is not None
+            and TraceEventUtils.matches_jax_derived_thread(
+                x[1].get(TraceEventUtils.MetadataFields.ThreadName),
+                TraceEventUtils.JaxSpecialThreads.XlaModules,
+            ),
+        )
+        module_event_name = events[1][xla_module_thread][0][
+            TraceEventUtils.TraceKeys.Name
+        ]
+        program_match = re.fullmatch(r".+\((\d+)\)", module_event_name)
+        program_id = program_match.group(1) if program_match is not None else None
+        return module_event_name.split("(")[0], program_id
+
+    @staticmethod
     def gemm_performance_from_pb(
         pb_file_name,
         module_name: str = "jit_train_step",
@@ -430,21 +454,12 @@ class JaxAnalyses:
         events = TraceEventUtils.split_events_by_pid_tid(
             TraceEventUtils.non_metadata_events(all_profile_events)
         )
+        program_id = None
         if module_name is None:
-            # extract the first module name from the XLA Modules thread.
-            # xprof 2.23 names that derived row "XLA Modules - from #<stream>".
-            xla_module_thread = TraceEventUtils.find_thread_by_item_in_metadata(
-                metadata[1],
-                lambda x: x[0] is not None
-                and TraceEventUtils.matches_jax_derived_thread(
-                    x[1].get(TraceEventUtils.MetadataFields.ThreadName),
-                    TraceEventUtils.JaxSpecialThreads.XlaModules,
-                ),
-            )
-            module_name = events[1][xla_module_thread][0][
-                TraceEventUtils.TraceKeys.Name
-            ].split("(")[0]
-        hlo_ops = JaxProfileProcessor.process_protobuf_file(pb_file_name, module_name)
+            module_name, program_id = JaxAnalyses._first_xla_module(metadata, events)
+        hlo_ops = JaxProfileProcessor.process_protobuf_file(
+            pb_file_name, module_name, program_id=program_id
+        )
         gemm_ops = JaxProfileProcessor.process_gemm_ops(hlo_ops)
         # the keys in gemm ops start with % while the keys in the events don't - strip out the %
         gemm_ops = dict((x[0][1:], x[1]) for x in gemm_ops.items())
@@ -537,7 +552,7 @@ class JaxAnalyses:
     @staticmethod
     def get_perf_model(event: dict):
         name = event[TraceEventUtils.TraceKeys.Name]
-        if any(f in name for f in TraceEventUtils.JaxOpKeys.GemmKeys):
+        if any(f in name for f in TraceEventUtils.KernelCategoryKeys.GemmKeys):
             return JaxAnalyses.JaxGemm
         return None
 
