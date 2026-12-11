@@ -16,9 +16,8 @@ the rule only says how the review checks it. When an owner section and a rule di
 and the disagreement goes on the card as a note for the skill maintainers, not as a finding against
 the PR.
 
-Each rule states a general failure, says when it stays silent, and cites the PRs it was learned from.
-A Source line is evidence, not a pattern: fire a rule because its condition holds in this diff, never
-because the diff resembles a Source case.
+Each rule states a general failure and when it stays silent. Fire a rule because its condition holds
+in this diff, never because the diff resembles a past case.
 
 ## Index
 
@@ -48,7 +47,6 @@ kernel name or a `hip*Launch*->` name; a `(Synthetic Op)` key mapped to a class 
 
 **Silent when:** `class_of_key` is `real` or `pseudo` and the name is greppable in a trace or in its
 injector.
-**Source:** #1143, #1207, #1228 (`.*_dense_partial` matches any name containing it).
 **Report:** `P1 <file>:<line> -- key <key> is a <kernel/launch> name, not a CPU op`
 
 ### P2 -- The model holds for every caller
@@ -58,8 +56,6 @@ in SGLang, vLLM, aiter and ATOM (grep the installed sources). The model must hol
 the ones it does not cover with no-perf. A name and mode that disagree (a "prefill" op modeled as
 decode) must be explained in the docstring.
 **Silent when:** grep finds a single caller, and the docstring's Options name the modes it covers.
-**Source:** #1176 (`aten::topk` mapped to a DSv4 indexer class), #1206 (`mla_sparse_prefill` modeled
-with decode fields), #1207 (indexer heads assumed from one model).
 **Report:** `P2 <file>:<line> -- <key> has callers <list> the model does not hold for`
 
 ### P3 -- Model the operation, not the kernel
@@ -69,8 +65,6 @@ For memory-bound ops (routing, sorting, scatter/gather, copies), keep FLOPs mini
 the roofline uses, so assumptions that only feed the FLOPs count are findings.
 **Silent when:** the padded tensor is part of the op's contract (a padded output the caller
 receives), and the docstring says so.
-**Source:** #1203 ("Tiling is an artifact of the kernel, not the operation"; `_pad_mfma_m`), #767
-("we do not want to make too many assumptions for counting FLOPs" for memory-bound routing ops).
 **Report:** `P3 <file>:<line> -- <tile/padding term> models the kernel, not the operation`
 
 ### P4 -- Docstring contract
@@ -90,8 +84,6 @@ signature with the framework's schema and `TORCH_CHECK`s, not with the PR's own 
   two).
 
 **Silent when:** the class uses the template's minimal variant and inherits the roofline unchanged.
-**Source:** #1147, #1176, #1203, #1262 (no docstring), #1286 (wrong slot order), #1143 and #1228
-(stale docstrings).
 **Report:** `P4 <file>:<line> -- docstring missing/incorrect <section>`
 
 ### P5 -- Values come from the event
@@ -103,8 +95,6 @@ is checked against the kernel source for every variant the callers launch. Kerne
 always list everything the kernel does.
 **Silent when:** the value is stamped on the event at injection time, shown in `param_details`, and
 documented as an assumption in the docstring and the PR description.
-**Source:** #1145 (dtype of the wrong argument), #1176 (topk from the op name; env var), #1207 and
-#1228 (hardcoded geometry), #621 and #1262 (values from kernel names).
 **Report:** `P5 <file>:<line> -- <value> taken from <name/constant/env/other arg>; read it from <arg>`
 
 ### P6 -- Guarded annotation use
@@ -117,22 +107,18 @@ dimension, compressed inputs scaled or no-perf).
   for equal lengths, the docstring states the error for varied lengths.
 
 **Silent when:** the base class already consumes the annotation and the inputs are raw-token sized.
-**Source:** #1176 (compressed inputs counted raw), #1292 (a decode-only per-query formula applied to
-prefill).
 **Report:** `P6 <file>:<line> -- annotation <field> used without <guard>`
 
 ### P7 -- Symmetric no-perf handling
 `flops()`, `bytes()` and the precision method handle missing parameters the same way. One returning
 `None` while another raises or computes on defaults is a finding.
 **Silent when:** all three check the same condition.
-**Source:** #1143 ("guard if `super().flops()` is None, same as the bytes function").
 **Report:** `P7 <file>:<line> -- <method> handles no-perf differently from <method>`
 
 ### P8 -- Constants explained
 Every literal in a perf model (a head count, a default topk, a fudge factor, a block size) says what it
 is and where its value comes from, in the docstring or next to it.
 **Silent when:** the value is fixed by the op's schema and the docstring signature shows it.
-**Source:** #1239 ("What is this parameter? and how is the value determined?").
 **Report:** `P8 <file>:<line> -- <literal> has no stated meaning or source`
 
 ### P9 -- Mapping placement and overlap
@@ -148,8 +134,6 @@ Classes and mappings go where the owner section puts them, next to the rest of t
 
 **Silent when:** the key is new in the tree and in every open PR, and its class and mapping sit with
 their family.
-**Source:** #1147 vs #1203 and #1206 (one op mapped in two PRs), #1207 and #1262 (placement), #1228
-(per-op matchers), #651 (override of a core mapping), #621 (prefix checks in `tree_perf.py`).
 **Report:** `P9 <file>:<line> -- <key> also mapped in <main/#PR> / placed in <file>`
 
 ### P10 -- PR scope
@@ -161,8 +145,6 @@ downstream analysis, the other variants of the op, and the kernel tuner interfac
   `review-pr`, and also check that it is safe on the formats the PR does not target.
 
 **Silent when:** the PR adds models for one op family and no injector, or links the scoping issue.
-**Source:** #1176 ("move all pseudo ops to a different PR"), #1205 (fused op without scoping),
-#1228 (a second annotation pass in core), #1286 and #1288 (an unrelated model edit).
 **Report:** `P10 -- PR mixes <families / pseudo ops with real ops> / large fused op with no scoping issue`
 
 ### P11 -- Hardware evidence
@@ -182,9 +164,6 @@ effects cancel is not a `match`. A deviation is explained only by a measurement 
 second shape), not by argument.
 
 **Silent when:** every row is `match` or `deviation-explained`, and the variants are covered.
-**Source:** #1145, #1176 (over-predicted), #1239 and #1324 (bytes from per-XCD re-reads), #1262 and
-#1317 (VALU ratios moved by INT32 and partial waves), #1292 (error only under one launch config and
-only with varied request lengths).
 **Report:** `P11 <op> -- <shape>: <ratio> <match_status>; <cause or "unexplained">`
 
 ### P12 -- A pseudo op is necessary
@@ -204,8 +183,6 @@ The default is no pseudo op. Fire unless the PR shows all of these:
 
 Models built on a pseudo op that fails this rule are not reviewed further.
 **Silent when:** the diff adds no injector and no pseudo-op key.
-**Source:** #1176 (10 of 12 pseudo-op models unreachable by default; `pseudo_mxfp8_gemv` wraps 12
-modeled `aten::mm` rows; every call gets 1 token).
 **Report:** `P12 <pseudo op> -- <missing motivation/application/check> or <failed tree check>`
 
 ### P13 -- PR description contract
@@ -216,9 +193,6 @@ environment does not bear out (a file, a harness, an argument "newer releases pa
 does not reproduce within the validator's band where the review ran the same shape and environment;
 or an absolute runtime.
 **Silent when:** every section is present, matches the diff, and the ratios reproduce.
-**Source:** #1240 and #1288 (stale sections and numbers), #1228 (harness listed but absent), #1256
-and #1262 (runtimes), #1316–#1318 (no environment, so ratios could not be tied to a version),
-#1324 (an argument no release passes).
 **Report:** `P13 -- description <missing section / no workload or environment / mapping table incomplete / no hardware validation / has runtimes / ratio <x> does not reproduce (measured <y>)>`
 
 ### P14 -- Model the leaf CPU op, not a wrapper
@@ -236,8 +210,6 @@ that already have models.
   clone model only renames the copy row, and the time is listed twice in the category sheets.
 
 **Silent when:** no descendant CPU op of the key has a model or `Input Dims`.
-**Source:** #1288 (autograd Functions over modeled GEMMs), #1240 (pseudo ops renaming modeled
-rows), #1224 (`aten::clone` over `aten::copy_`).
 **Report:** `P14 <file>:<line> -- <key> wraps modeled <child ops>; map the leaf ops instead`
 
 ### P15 -- Bytes per tensor from the stored shape
@@ -248,8 +220,6 @@ docstring's bytes equation is summed: scales, LSEs, partials and second weights 
 test whose expected value encodes the same mistake does not clear the finding: recompute the
 expectation from the stored shapes.
 **Silent when:** every term in `bytes()` maps to one docstring term and one `Input Dims` slot.
-**Source:** #1240 (scales dropped; packed weight at the logical shape, with tests expecting both),
-#1228 (one of two weights counted), #1224 (a packed-type width change).
 **Report:** `P15 <file>:<line> -- <tensor> bytes <missing / at logical shape>; expected <value> at <shape>`
 
 ### P16 -- The base-class contract holds
@@ -260,8 +230,6 @@ Check by constructing each class from a minimal hand-written event (no trace) an
 `flops()`, `bytes()`, `get_compute_precision()` and the simulation method. The PR's tests include
 such a constructor test with independently computed FLOPs and bytes.
 **Silent when:** the class overrides every base method that reads a key it does not return.
-**Source:** #870 (`KeyError: 'shape_in1'` from a subclass returning `M`/`N`; "add similar no-trace
-constructor tests"), #651 (varlen attention models missing `dtype_A_B` for Origami).
 **Report:** `P16 <file>:<line> -- <Class> lacks <key> read by <base method>`
 
 ### P17 -- Backward ops are counted once, as backward
@@ -269,9 +237,6 @@ A backward model calls the backward formulas (`flops_bwd` / `bytes_bwd`), its ke
 category, and its work is not also attributed through forward–backward linking (eager mode links
 the backward to the forward model). A fused backward does not add a read the kernel does not do.
 **Silent when:** the PR adds no backward key and changes no backward method.
-**Source:** #870 (`bytes_bwd` replaced by `bytes`, 121 to 60 bytes), #467 (conv backward counted
-directly and through the forward link), #519 and #651 (`aiter::mha_bwd` and varlen bwd routed to
-`SDPA_bwd`), #1280 (bias gradient adds a second full read of `grad_output`).
 **Report:** `P17 <file>:<line> -- <key> <uses forward formula / not in *_bwd / counted twice via fwd link>`
 
 ### P18 -- Compute precision resolves to a peak
@@ -281,9 +246,6 @@ model's precision follows the math the kernel does (an fp8 MoE that dequantizes 
 at the dtype it computes in). A precision that resolves to `None`, or to a peak the arch does not
 list, drops the roofline silently.
 **Silent when:** the op supports one dtype and the precision method is inherited unchanged.
-**Source:** #1058 (fp8 and fp4 missing from the dtype map), #1097 (MX formats on GPUs without native
-FP4/FP6 use the 16-bit peak), #1207 (`matrix_fp4` missing from the arch spec), #737 (fp8 MoE
-precision).
 **Report:** `P18 <file>:<line> -- <dtype> resolves to <None / precision with no arch peak>`
 
 ### P19 -- Scalar arguments are parsed safely
@@ -292,8 +254,6 @@ precision).
 truthy list. Optional slots are indexed only after a length check, since the arg count differs
 across framework versions.
 **Silent when:** the PR adds no parsing of `Concrete Inputs` or optional slots.
-**Source:** #467 (`eval(concrete_inputs[7])`; `input_dims[3] and ...` returns a list), #1286 and
-#1288 (`len(dims[11])` on a 7-slot event raises IndexError).
 **Report:** `P19 <file>:<line> -- <eval / truthy list / unguarded index>`
 
 ### P20 -- No state carried across traces
@@ -301,14 +261,12 @@ A class-level mutable attribute (a forward-shape cache, a registry filled at run
 between traces analysed in one process, so a later trace can read an earlier trace's shapes. It
 needs a per-trace key or a reset in the report entry point.
 **Silent when:** the PR adds no class-level mutable attribute.
-**Source:** #472 (`fwd_pass_cache` shared across instances and trace files).
 **Report:** `P20 <file>:<line> -- <attribute> persists across traces`
 
 ### P21 -- Patch coverage
 The changed lines meet the Codecov patch target before approval. Record the Codecov comment in
 `ci.txt`; with no comment, run `pytest --cov` on the changed tests and report the uncovered lines.
 **Silent when:** Codecov reports the patch target met.
-**Source:** #1132 ("codecov fix required"), #1150 ("Can you get it to 95%?"), #1240 ("fix codecov").
 **Report:** `P21 -- patch coverage <x>% (<file>: <lines> uncovered)`
 
 ### P22 -- The model is at the right level
@@ -331,9 +289,6 @@ a synthetic op last (P23).
 For each finding, state what a kernel-name change, a new template value or a new model would break.
 **Silent when:** the key is a framework op or `launcher_shapes::` name and no descendant op is
 modeled.
-**Source:** #1143, #1207 (head count in the key), #1228 (per-kernel matchers), #1256 (autotune
-variants), #1292 (kernel names "change much more frequently"), #1303 (a shape-profiler name with an
-arity suffix that depends on what else the trace holds).
 **Report:** `P22 <key> -- <too fine: kernel/template/variant name | too coarse: wraps <ops>>; model at <name>`
 
 ### P23 -- A synthetic-op model is justified
@@ -356,6 +311,4 @@ description shows:
   op.
 
 **Silent when:** the synthetic key is mapped to a category string only.
-**Source:** #1207 ("Are the synthetic op models required even with shape profiler?"), #1292 (no
-shapes; use the shape profiler), #1284 (a shape-copy extension).
 **Report:** `P23 <key> -- synthetic-op model <without a shape-copy extension | missing why/shapes/stability/double-count/exit plan>`

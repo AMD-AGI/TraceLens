@@ -194,7 +194,7 @@ A `FIRE` cites a line this PR changes, or a validation row. `CLEAR` names what y
 Use the same format as `review-pr` Step 7, in `$WORK/refutations.txt`: one block per `FIRE`, with an
 `ATTEMPT` that names a file, symbol or command, and `SURVIVES` or `DROPPED`. Check whether the line
 is pre-existing (against `base_tree`), whether the trigger is reachable in a real configuration,
-whether the finding rests on this diff's code rather than on its likeness to a rule's Source case,
+whether the finding rests on this diff's code rather than on its likeness to a past case,
 and whether `comments.txt` already raised it. A measured ratio can only be refuted by another
 measurement.
 
@@ -233,8 +233,8 @@ Checked: <files and symbols read> | Ran: <commands> | Base: <sha> | Head: <sha> 
 When a human reviewer catches something this skill missed:
 - if the authoring or validation skill should own it, change that skill instead, and point the rule
   at the section that owns it;
-- otherwise extend an existing rule before adding one, and state the failure class, not the PR's
-  symbol, kernel or number. Those go on the Source line;
+- otherwise extend an existing rule before adding one. State the failure class with a "Silent when"
+  line, not the PR's number, symbol or kernel;
 - before adding, check the rule against two merged perf-model PRs from other op families: it stays
-  silent on correct code and fires only where the condition holds. A rule only one PR can trigger
-  is a Source example of a broader rule, not a rule.
+  silent on correct code and fires only where the condition holds. A failure only one PR can
+  trigger belongs inside a broader rule, not in a rule of its own.
