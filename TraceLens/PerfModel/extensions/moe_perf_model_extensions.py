@@ -10,6 +10,7 @@ Performance models for pseudo-op extensions.
 
 from math import prod
 
+from TraceLens.ModelUtils.config_resolve import NO_TRACE_CONSTANTS, TraceConstants
 from TraceLens.PerfModel.perf_model import BinaryElementwise
 from TraceLens.PerfModel.utils import (
     dense_counted_tensor,
@@ -1386,9 +1387,9 @@ class mfma_moe1_silu_mul(MoEStage1):
         1  scores      [num_tokens, top_k]    float
         2  ids         [num_tokens, top_k]    int
         3  norm_weight [hidden]               bf16
-    num_tokens / hidden / top_k are read from these; the intermediate size and
-    expert count stay Muse-Spark constants (N = 4096, 32 local experts on an
-    EP=8 rank).
+    num_tokens / hidden / top_k are read from these. The intermediate size is the
+    model config's ``moe_intermediate_size``; without it the op is no-perf. The
+    expert count stays a Muse-Spark constant (32 local experts on an EP=8 rank).
 
     FLOPs (:class:`MoEStage1`, gated gate+up):
         2 * (num_tokens * top_k) * hidden * (2 * inter)
@@ -1397,15 +1398,18 @@ class mfma_moe1_silu_mul(MoEStage1):
     """
 
     NUM_EXPERTS = 32  # TEMPORARY HARDCODE: local expert shard on this EP=8 rank (global 256 / 8); weights are hidden in the experts object so not derivable from args  # fmt: skip
-    INTER_DIM = 4096  # TEMPORARY HARDCODE: moe_intermediate_size
     MX_BLOCK = 32  # TEMPORARY HARDCODE: MXFP4 block (1 e8m0 / 32 fp4)
     INPUT_BPE = 0.5  # TEMPORARY HARDCODE: fp4 activation dtype
     WEIGHT_BPE = 0.5  # TEMPORARY HARDCODE: fp4 weight dtype
     OUTPUT_BPE = 2  # TEMPORARY HARDCODE: bf16 output dtype
     SCALE_BPE = 1  # TEMPORARY HARDCODE: e8m0 scale dtype
+    TRACE_CONSTANTS = (TraceConstants.MOE_INTERMEDIATE_SIZE,)
 
-    @classmethod
-    def get_param_details(cls, event):
+    def __init__(self, event, arch=None, trace_constants=NO_TRACE_CONSTANTS):
+        self.trace_constants = trace_constants
+        super().__init__(event, arch)
+
+    def get_param_details(self, event):
         # run_a4w4 tensor args: x (num_tokens, hidden), scores/ids
         # (num_tokens, top_k), norm_weight (hidden).
         dims = (event.get("args") or {}).get("Input Dims")
@@ -1414,21 +1418,22 @@ class mfma_moe1_silu_mul(MoEStage1):
             topk = dims[1][1]
         except (IndexError, TypeError):
             return {"_no_perf": True}
-        if num_tokens <= 0 or hidden <= 0 or topk <= 0:
+        inter_dim = self.trace_constants.get(TraceConstants.MOE_INTERMEDIATE_SIZE)
+        if num_tokens <= 0 or hidden <= 0 or topk <= 0 or inter_dim is None:
             return {"_no_perf": True}
         return {
             "num_tokens": num_tokens * topk,  # routed token-expert rows
             "hidden_dim": hidden,
-            "inter_dim": cls.INTER_DIM,
-            "num_experts": cls.NUM_EXPERTS,
+            "inter_dim": inter_dim,
+            "num_experts": self.NUM_EXPERTS,
             "topk": 1,
             "gated": True,
-            "input_bpe": cls.INPUT_BPE,
-            "weight_bpe": cls.WEIGHT_BPE,
-            "output_bpe": cls.OUTPUT_BPE,
+            "input_bpe": self.INPUT_BPE,
+            "weight_bpe": self.WEIGHT_BPE,
+            "output_bpe": self.OUTPUT_BPE,
             "compute_dtype": "mxfp4",
-            "scale_block": cls.MX_BLOCK,
-            "scale_bpe": cls.SCALE_BPE,
+            "scale_block": self.MX_BLOCK,
+            "scale_bpe": self.SCALE_BPE,
         }
 
 
