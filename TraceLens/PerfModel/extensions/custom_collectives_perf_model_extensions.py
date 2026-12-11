@@ -311,6 +311,70 @@ class vllm_all_reduce(custom_ar_all_reduce):
         return 2 * self.num_elems * self.bpe_in
 
 
+class sglang_outplace_all_reduce(vllm_all_reduce):
+    """
+    Performance model for sglang::outplace_all_reduce.
+
+    Reference implementation:
+        python/sglang/srt/distributed/parallel_state.py  # outplace_all_reduce -> GroupCoordinator._all_reduce_out_place
+
+    Out-of-place sum of this rank's tensor over the TP group into a new tensor
+    of the same shape and dtype. No on-chip compute is counted; bytes are the
+    local read of the input and write of the result.
+
+    Signature:
+        def outplace_all_reduce(
+            tensor: torch.Tensor,             # [0] input, bf16/fp16/fp32 [..., N], this rank's partial sum
+            group_name: str,                  # [1] scalar, process group name
+            outplace_all_reduce_method: str,  # [2] scalar, "ca", "pcie_ipc", "qr", "pymscclpp", "torch_symm_mem", "pynccl" or "auto"
+        ) -> torch.Tensor                     # new tensor, same shape and dtype as tensor
+
+    Options:
+        Shape variants: any tensor rank (e.g. (T, N) or (T, H, D)), counted as
+            the product of its dims; a non-dense input returns no-perf.
+            Method: the backend kernel (aiter custom all-reduce, including its
+            Lamport one-shot / two-shot kernels, QuickReduce, mscclpp,
+            symmetric memory, PCIe IPC or RCCL) changes only the inter-GPU
+            traffic, so every method is covered by the same local traffic.
+            The method string is not recorded in Concrete Inputs.
+        Allowed values: none beyond the backend's size caps.
+        Dtypes: the reduced dtype of tensor; output dtype equals input dtype.
+
+    Expected Input Dims from trace:
+        [(T, N) or (T, H, D), (), ()]
+        e.g. ((32, 2048), (), ()), ((32, 16, 128), (), ())
+
+    Expected Input type from trace:
+        ['c10::BFloat16', '', '']
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        0. Leaves out: the (world_size - 1) * numel / world_size reduction adds
+        per rank, as the other all-reduce models do.
+
+    Roofline -- bytes moved (local HBM, per GPU):
+        bytes_read   = numel * bpe   (input)
+        bytes_write  = numel * bpe   (result)
+        Total        = 2 * numel * bpe
+        Peer pushes, inbox polls and staging-buffer copies are inter-GPU or
+        backend traffic and are left out, as in vllm_all_reduce and
+        sgl_kernel_all_reduce_reg. The extra input clone of the pymscclpp
+        method is not counted.
+
+    Notes:
+        flops/bytes and get_param_details inherited from vllm_all_reduce
+        (reads Input Dims[0] / Input type[0]). Compute precision is the input
+        dtype.
+
+    Vendor roofline reference:
+        none found.
+    """
+
+    def get_compute_precision(self):
+        return torch_dtype_map(self.param_details["dtype_in"])
+
+
 class sgl_kernel_all_reduce_reg(custom_ar_all_reduce):
     """
     Performance model for sgl_kernel::all_reduce_reg.

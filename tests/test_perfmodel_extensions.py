@@ -35,6 +35,7 @@ from TraceLens.PerfModel.extensions.custom_collectives_perf_model_extensions imp
     sgl_kernel_qr_all_reduce,
     record_param_comms_all_reduce,
     sgl_kernel_reg_all_gather_into_tensor,
+    sglang_outplace_all_reduce,
     vllm_all_reduce,
 )
 from TraceLens.PerfModel.extensions.moe_perf_model_extensions import (
@@ -5299,6 +5300,38 @@ class TestCustomCollectivesPerfModels:
         model = vllm_all_reduce(event)
         assert model.flops() == 0
         assert model.bytes() == 2 * 32 * 2560 * 2
+
+    @pytest.mark.parametrize(
+        "dims,strides",
+        [((32, 2048), (2048, 1)), ((32, 16, 128), (2048, 128, 1))],
+    )
+    def test_sglang_outplace_all_reduce(self, dims, strides):
+        event = {
+            "args": {
+                "Input Dims": [dims, (), ()],
+                "Input type": ["c10::BFloat16", "", ""],
+                "Input Strides": [strides, (), ()],
+            },
+        }
+        assert (
+            get_pseudo_op_mappings()["sglang::outplace_all_reduce"]
+            is sglang_outplace_all_reduce
+        )
+        model = sglang_outplace_all_reduce(event)
+        assert model.param_details["op_shape"] == dims
+        assert model.flops() == 0
+        assert model.bytes() == 2 * 32 * 2048 * 2
+        assert model.get_compute_precision() == "bf16"
+
+    def test_sglang_outplace_all_reduce_strided_input_no_perf(self):
+        event = {
+            "args": {
+                "Input Dims": [(32, 2048), (), ()],
+                "Input type": ["c10::BFloat16", "", ""],
+                "Input Strides": [(4096, 1), (), ()],
+            },
+        }
+        assert sglang_outplace_all_reduce(event).bytes() is None
 
 
 class TestTreePerfInitKwargs:
