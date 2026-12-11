@@ -1006,8 +1006,7 @@ def _wrap_launch(
     """Wrap ``cls.method`` so each launch is annotated.
 
     A launch with no tensor argument is skipped, unless ``pointer_args``: then
-    it is a raw-pointer launch, recorded from the calling launcher's arguments
-    (as for ``run_lib``).
+    it is a raw-pointer launch, recorded from the calling launcher's arguments.
     """
     original = getattr(cls, method, None)
     if original is None:
@@ -1095,12 +1094,7 @@ def install_triton_hooks() -> bool:
 
 
 def install_flydsl_hooks() -> bool:
-    """FlyDSL ``JitFunction.__call__``.
-
-    A launch whose arguments are all raw pointers (``Int64`` from
-    ``tensor.data_ptr()``, as in SGLang's DSv4.1 mono kernels) is recorded
-    from the calling launcher's tensors.
-    """
+    """FlyDSL ``JitFunction.__call__``."""
     mod = sys.modules.get("flydsl.compiler.jit_function")
     if mod is None:
         return False
@@ -1113,7 +1107,7 @@ def install_flydsl_hooks() -> bool:
         _name_of,
         "flydsl_kernel",
         "flydsl.jit",
-        pointer_args=True,
+        pointer_args=True,  # contains pointer args
     )
 
 
