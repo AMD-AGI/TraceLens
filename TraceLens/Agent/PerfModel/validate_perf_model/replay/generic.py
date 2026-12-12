@@ -235,6 +235,16 @@ def _call_fused_qk_rmsnorm(t):
     return fused_qk_rmsnorm(t[0], t[1], 1e-06, t[3], t[4], 1e-06)
 
 
+def _call_sglang_hc_combine_norm(t):
+    from sglang.kernels.ops.elementwise.hc_triton import hc_combine_norm
+
+    # t: block [M, HS], residual / normed [M, HC * HS], inject_weight
+    # [HC, HC * HS], norm_weight [HC * HS]; eps, HC and HS are not traced.
+    return hc_combine_norm(
+        t[0], t[1], t[2], t[3], t[4], 1e-06, t[3].shape[0], t[0].shape[1]
+    )
+
+
 def _call_biased_grouped_topk(t, c):
     from aiter.ops.topk import biased_grouped_topk
 
@@ -391,6 +401,11 @@ OP_CALL_SPEC = {
     },
     "fused_qk_rmsnorm": {
         "call": _call_fused_qk_rmsnorm,
+        "output_indices": [],
+        "skip_indices": [],
+    },
+    "sglang_hc_combine_norm": {
+        "call": _call_sglang_hc_combine_norm,
         "output_indices": [],
         "skip_indices": [],
     },

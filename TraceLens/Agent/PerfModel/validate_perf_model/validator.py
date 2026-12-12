@@ -38,6 +38,9 @@ import csv
 import json
 import os
 import re
+import shlex
+import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -235,19 +238,22 @@ def _find_csv(path, search_dir, suffix):
     return str(candidates[0]) if candidates else None
 
 
-def run_rocprofv3(
-    rocprofv3_path, rocprof_args, csv_suffix, runner_argv, out_name, out_dir, timeout
-):
-    """Run ``runner_argv`` under rocprofv3 and return the CSV it writes.
+def _world_size_of(runner_argv):
+    """``--world_size N`` in a runner argv; 1 when the op runs on one GPU."""
+    if "--world_size" in runner_argv:
+        return int(runner_argv[runner_argv.index("--world_size") + 1])
+    return 1
 
-    ``rocprof_args`` select the collection mode and the CSV is the file ending
-    in ``csv_suffix``. Raises RuntimeError on a timeout or a non-zero exit, and
-    FileNotFoundError when no such CSV is written.
-    """
-    out_dir = os.path.abspath(out_dir)
-    result_dir = os.path.join(out_dir, out_name)
-    os.makedirs(result_dir, exist_ok=True)
-    cmd = [
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _rocprof_command(rocprofv3_path, rocprof_args, out_name, runner_argv, result_dir):
+    """Single-rank launch: rocprofv3 wraps the runner directly."""
+    return [
         rocprofv3_path,
         *rocprof_args,
         "--output-format",
@@ -259,6 +265,71 @@ def run_rocprofv3(
         "--",
         *runner_argv,
     ]
+
+
+def _multirank_command(
+    rocprof_args, out_name, runner_argv, world_size, rocprofv3_path, result_dir
+):
+    """Multi-rank launch: ``torchrun`` starts one rocprofv3 per rank.
+
+    Every rank writes its own trace under ``<result_dir>/rank_<RANK>``. The
+    rocprofv3 path and result dir reach the shell through ``TL_ROCPROF`` and
+    ``TL_RESULT_DIR`` (see ``run_rocprofv3``). rocprofv3 must not wrap torchrun
+    itself: that launch hangs on the collective.
+    """
+    rocprof = [*rocprof_args, "--output-format", "csv", "-o", out_name]
+    script = (
+        'exec "$TL_ROCPROF" '
+        + " ".join(shlex.quote(a) for a in rocprof)
+        + ' -d "$TL_RESULT_DIR/rank_$RANK" -- '
+        + " ".join(shlex.quote(a) for a in runner_argv)
+    )
+    return [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--no-python",
+        "--nproc_per_node",
+        str(world_size),
+        "--master_port",
+        str(_free_port()),
+        "bash",
+        "-c",
+        script,
+    ]
+
+
+def run_rocprofv3(
+    rocprofv3_path,
+    rocprof_args,
+    csv_suffix,
+    runner_argv,
+    out_name,
+    out_dir,
+    timeout,
+    rank=0,
+):
+    """Run ``runner_argv`` under rocprofv3 and return the CSV it writes.
+
+    ``rocprof_args`` select the collection mode and the CSV is the file ending
+    in ``csv_suffix``. For a multi-GPU runner (``--world_size`` > 1) the CSV is
+    the one of ``rank``. Raises RuntimeError on a timeout or a non-zero exit,
+    and FileNotFoundError when no such CSV is written.
+    """
+    out_dir = os.path.abspath(out_dir)
+    result_dir = os.path.join(out_dir, out_name)
+    os.makedirs(result_dir, exist_ok=True)
+    world_size = _world_size_of(runner_argv)
+    if world_size > 1:
+        cmd = _multirank_command(
+            rocprof_args, out_name, runner_argv, world_size, rocprofv3_path, result_dir
+        )
+        csv_root = os.path.join(result_dir, f"rank_{rank}")
+    else:
+        cmd = _rocprof_command(
+            rocprofv3_path, rocprof_args, out_name, runner_argv, result_dir
+        )
+        csv_root = result_dir
     stdout_log = os.path.join(out_dir, f"{out_name}_stdout.log")
     stderr_log = os.path.join(out_dir, f"{out_name}_stderr.log")
     print(f'\n{"============================================================"}')
@@ -266,19 +337,26 @@ def run_rocprofv3(
     print(f"Logs:    {stdout_log}\n         {stderr_log}")
     print(f"Timeout: {timeout}s")
     print(f'{"============================================================"}')
+    env = {
+        **_rocprof_env(out_dir),
+        "TL_ROCPROF": rocprofv3_path,
+        "TL_RESULT_DIR": result_dir,
+    }
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         cwd=out_dir,
-        env=_rocprof_env(out_dir),
+        env=env,
+        start_new_session=True,
     )
     timed_out = False
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        # Kill the whole group: a multi-rank run leaves rank processes behind.
+        os.killpg(proc.pid, signal.SIGKILL)
         stdout, stderr = proc.communicate()
         timed_out = True
     Path(stdout_log).write_text(stdout or "")
@@ -296,12 +374,13 @@ def run_rocprofv3(
             f"rocprofv3 failed with exit code {proc.returncode}. Check logs:\n  {stdout_log}\n  {stderr_log}"
         )
     csv_path = _find_csv(
-        os.path.join(result_dir, f"{out_name}_{csv_suffix}"), result_dir, csv_suffix
+        os.path.join(csv_root, f"{out_name}_{csv_suffix}"), csv_root, csv_suffix
     )
     if csv_path is None:
         raise FileNotFoundError(
-            f"No *{csv_suffix} in {result_dir}. Directory contents: "
-            f"{os.listdir(result_dir)}. Check logs:\n  {stdout_log}\n  {stderr_log}"
+            f"No *{csv_suffix} in {csv_root}. Directory contents: "
+            f"{os.listdir(csv_root) if os.path.isdir(csv_root) else []}. "
+            f"Check logs:\n  {stdout_log}\n  {stderr_log}"
         )
     return csv_path
 
@@ -335,14 +414,40 @@ def _read_csv_rows(csv_path):
         return list(csv.DictReader(f))
 
 
+def _fastest_rank(result_dir, out_name, world_size, kernel_filter):
+    """Rank whose measured call is shortest, and its kernel-trace CSV.
+
+    In a multi-GPU collective every rank times its own kernel from its launch
+    to its finish, so a rank that launched early also counts the wait for its
+    peers. The rank that launched last waits for nobody and shows the kernel's
+    own time, and its counters carry no peer-poll traffic. Ties go to the lower
+    rank.
+    """
+    best = None
+    for rank in range(world_size):
+        root = os.path.join(result_dir, f"rank_{rank}")
+        csvs = list(Path(root).rglob(f"*{out_name}_kernel_trace.csv"))
+        if not csvs:
+            continue
+        runtime_ns, _, _ = parse_kernel_runtime_ns(str(csvs[0]), kernel_filter)
+        if best is None or runtime_ns < best[1]:
+            best = (rank, runtime_ns, str(csvs[0]))
+    if best is None:
+        raise FileNotFoundError(f"no kernel trace under {result_dir}")
+    return best
+
+
 def discover_measured_kernels(
     rocprofv3_path, runner_argv, out_dir, timeout=120, kernel_filter=None
 ):
-    """Trace one run of ``runner_argv``; return ``(trace_csv, kernel_names)``.
+    """Trace one run of ``runner_argv``.
 
-    ``kernel_names`` are the distinct kernels of the measured call, in launch
-    order.
+    Returns ``(trace_csv, kernel_names, rank)``: the kernel-trace CSV of the
+    measured rank (rank 0 for a single-GPU runner), the distinct kernels of the
+    measured call in launch order, and that rank. For a multi-GPU runner the
+    rank is the one with the shortest measured call (see ``_fastest_rank``).
     """
+    world_size = _world_size_of(runner_argv)
     trace_csv = run_rocprofv3(
         rocprofv3_path,
         ["--kernel-trace"],
@@ -352,6 +457,12 @@ def discover_measured_kernels(
         out_dir,
         timeout,
     )
+    rank = 0
+    if world_size > 1:
+        result_dir = os.path.join(os.path.abspath(out_dir), "kernel_discovery")
+        rank, _, trace_csv = _fastest_rank(
+            result_dir, "kernel_discovery", world_size, kernel_filter
+        )
     window = _measured_dispatches(_read_csv_rows(trace_csv), kernel_filter)
     names = list(dict.fromkeys(r["Kernel_Name"] for r in window))
     if not names:
@@ -359,7 +470,9 @@ def discover_measured_kernels(
     print(f"  Measured call: {len(window)} dispatches of {len(names)} kernels:")
     for name in names:
         print(f"    {name[:200]}")
-    return trace_csv, names
+    if world_size > 1:
+        print(f"  Measured rank: {rank} of {world_size} (shortest measured call)")
+    return trace_csv, names, rank
 
 
 def parse_kernel_runtime_ns(trace_csv, kernel_filter=None):
@@ -796,7 +909,7 @@ def _report_model_only(op_name, arch, output_dir, dims_str, predict, extra_field
     return _unmeasured_row(op_name, "MODEL_ONLY", extra_fields, predicted)
 
 
-def _collect_counters(args, runner_argv, kernel_filter, output_dir):
+def _collect_counters(args, runner_argv, kernel_filter, output_dir, rank=0):
     """Run the rocprofv3 counter passes and return ``(ops_counters, mem_counters)``.
 
     The MFMA ops pass must succeed. A derived-ops or memory pass that fails is
@@ -812,6 +925,7 @@ def _collect_counters(args, runner_argv, kernel_filter, output_dir):
             key,
             output_dir,
             args.timeout,
+            rank=rank,
         )
         return parse_counter_csv(csv_path, kernel_filter)
 
@@ -859,7 +973,7 @@ def run_op_validation(
     if kernel_filter:
         print(f"Using manual kernel filter: {kernel_filter}")
     print("Tracing the measured call via rocprofv3 --kernel-trace ...")
-    trace_csv_path, kernel_names = discover_measured_kernels(
+    trace_csv_path, kernel_names, rank = discover_measured_kernels(
         args.rocprofv3_path,
         runner_argv,
         output_dir,
@@ -868,7 +982,7 @@ def run_op_validation(
     )
     kernel_label = "; ".join(kernel_names)
     ops_counters, mem_counters = _collect_counters(
-        args, runner_argv, kernel_filter, output_dir
+        args, runner_argv, kernel_filter, output_dir, rank=rank
     )
     runtime_ns, runtime_mean_ns, runtime_dispatches = parse_kernel_runtime_ns(
         trace_csv_path, kernel_filter
