@@ -124,6 +124,7 @@ __all__ = [
     "sgl_kernel_qr_all_reduce",
     "sgl_kernel_reg_all_gather_into_tensor",
     "record_param_comms_all_reduce",
+    "sglang_outplace_all_reduce",
     "custom_ar_qr_all_reduce",
     # gsplat 3DGS classes
     "gsplat_spherical_harmonics",
