@@ -950,7 +950,10 @@ class sglang_hc_combine_norm(RMSNorm):
         weight  = M * HC * HS              ((1 + norm_weight) add)
         Counts: the HC x (HC * HS) logit dot products, the combine, the
         Gemma RMSNorm. Leaves out: the per-(row, branch) sigmoid and gate
-        scaling, dtype casts.
+        scaling, dtype casts, and the cross-lane reduction adds, division
+        and conversion instructions the compiler emits. The hardware 32-bit
+        op counter reads about 1.8x to 2.0x this value on MI325X (HC=2 is
+        the highest, since the reduction cost is fixed per program).
 
     Roofline -- bytes moved:
         bytes_read_block    = M * HS * bpe_block
@@ -964,7 +967,9 @@ class sglang_hc_combine_norm(RMSNorm):
 
     Notes:
         Each tensor is counted once; the kernel re-reads normed_residual and
-        block_output once per branch from cache. Compute precision is fp32
+        block_output once per branch from cache. The weights are fetched once
+        per XCD (each XCD has its own L2), so measured reads on small row
+        counts are up to about 1.5x the read terms (total bytes 1.0x to 1.3x). Compute precision is fp32
         (loads are upcast, the dot products and the norm run on the vector
         unit, not MFMA).
 
