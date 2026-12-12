@@ -894,3 +894,149 @@ class sglang_gemma_fused_add_rmsnorm(RMSNorm):
 
     def get_compute_precision(self):
         return "fp32"
+
+
+class sglang_hc_combine_norm(RMSNorm):
+    """
+    Performance model for sglang_profiler::hc_triton_hc_combine_norm.
+
+    Reference implementation:
+        sglang/python/sglang/kernels/ops/elementwise/hc_triton.py
+
+    Hyper-connection gated combine fused with the next sublayer's per-branch
+    Gemma RMSNorm, one Triton program per (row, branch), all math in fp32:
+        logit[m, c]    = sum_k normed[m, k] * inject_weight[c, k]      (k < HC * HS)
+        gate[m, c]     = 2 * sigmoid(logit[m, c] / HC)
+        combined[m, c] = residual[m, c] + gate[m, c] * block_output[m]   (rounded to input dtype)
+        normalized     = combined * rsqrt(mean(combined^2) + eps) * (1 + norm_weight[c])
+    The row's HC branches share one block output; the norm is over each
+    branch's HS elements. Returns (combined, normalized), both new tensors.
+
+    Signature:
+        def hc_combine_norm(
+            block_output: torch.Tensor,    # [0] input, bf16/fp16 [M, HS]
+            residual: torch.Tensor,        # [1] input, same dtype [M, HC * HS]
+            normed_residual: torch.Tensor, # [2] input, same dtype [M, HC * HS]
+            inject_weight: torch.Tensor,   # [3] input, [HC, HC * HS]
+            norm_weight: torch.Tensor,     # [4] input, [HC * HS] (applied as 1 + weight)
+            eps: float,                    # not recorded in the trace
+            hc_count: int,                 # HC, not recorded; inferred from Input Dims
+            hidden_size: int,              # HS, power of two >= 64; inferred from Input Dims
+        ) -> Tuple[torch.Tensor, torch.Tensor]  # combined, normalized: residual dtype [M, HC * HS]
+
+    Options:
+        Shape variants: any row count M (the SGLang caller uses this path for
+            small M on ROCm); HC and HS come from the dims. Covered.
+        Allowed values: HS a power of two >= 64, HC >= 1. Dims that do not fit
+            the layout above raise ValueError (no perf).
+        Dtypes: block_output, residual and normed_residual bf16 or fp16 and
+            equal; the weights are read with their own dtype; both outputs take
+            the residual dtype.
+
+    Expected Input Dims from trace:
+        [(M, HS), (M, HC * HS), (M, HC * HS), (HC, HC * HS), (HC * HS,)]
+        e.g. [(32, 2048), (32, 8192), (32, 8192), (4, 8192), (8192,)]
+
+    Expected Input type from trace:
+        [dtype_block, dtype_residual, dtype_normed, dtype_inject, dtype_norm_weight]
+        e.g. ['c10::BFloat16'] * 5
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        logits  = 2 * M * HC * (HC * HS)
+        combine = 2 * M * HC * HS          (gate * block + residual)
+        norm    = RMSNorm over M * HC groups of HS (inherited)
+        weight  = M * HC * HS              ((1 + norm_weight) add)
+        Counts: the HC x (HC * HS) logit dot products, the combine, the
+        Gemma RMSNorm. Leaves out: the per-(row, branch) sigmoid and gate
+        scaling, dtype casts, and the cross-lane reduction adds, division
+        and conversion instructions the compiler emits. The hardware 32-bit
+        op counter reads about 1.8x to 2.0x this value on MI325X (HC=2 is
+        the highest, since the reduction cost is fixed per program).
+
+    Roofline -- bytes moved:
+        bytes_read_block    = M * HS * bpe_block
+        bytes_read_resid    = M * HC * HS * bpe_res
+        bytes_read_normed   = M * HC * HS * bpe_normed
+        bytes_read_inject   = HC * HC * HS * bpe_inject
+        bytes_read_normw    = HC * HS * bpe_norm_weight
+        bytes_write_comb    = M * HC * HS * bpe_res
+        bytes_write_norm    = M * HC * HS * bpe_res
+        Total               = sum of the above
+
+    Notes:
+        Each tensor is counted once; the kernel re-reads normed_residual and
+        block_output once per branch from cache. The weights are fetched once
+        per XCD (each XCD has its own L2), so measured reads on small row
+        counts are up to about 1.5x the read terms (total bytes 1.0x to 1.3x). Compute precision is fp32
+        (loads are upcast, the dot products and the norm run on the vector
+        unit, not MFMA).
+
+    Vendor roofline reference:
+        none found beside the kernel.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        if len(dims) < 5 or len(types) < 5:
+            raise ValueError("hc_combine_norm expects 5 tensor inputs")
+        block, residual, normed, inject, norm_w = (tuple(d) for d in dims[:5])
+        if len(block) != 2 or len(residual) != 2:
+            raise ValueError(f"hc_combine_norm needs 2-D inputs, got {dims[:2]}")
+        rows, hs = block
+        hc = residual[1] // hs if hs else 0
+        hc_hs = hc * hs
+        if (
+            hc < 1
+            or hs < 64
+            or hs & (hs - 1)
+            or residual != (rows, hc_hs)
+            or normed != (rows, hc_hs)
+            or inject != (hc, hc_hs)
+            or norm_w != (hc_hs,)
+        ):
+            raise ValueError(f"Unsupported hc_combine_norm layout: {dims[:5]}")
+        return {
+            "op_shape": (rows, hc_hs),
+            "dtype_in_out": (types[1], types[1]),  # outputs take residual.dtype
+            "stride_input": tuple(event["args"]["Input Strides"][1]),
+            "stride_output": None,
+            "num_channels": hs,  # RMSNorm group
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+            "rows": rows,
+            "hc_count": hc,
+            "hidden_size": hs,
+            "dtype_block": types[0],
+            "dtype_normed": types[2],
+            "dtype_inject": types[3],
+            "dtype_norm_weight": types[4],
+        }
+
+    def flops(self):
+        pd = self.param_details
+        logits = 2 * pd["hc_count"] * self.num_elems  # M * HC * 2 * (HC * HS)
+        combine = 2 * self.num_elems
+        one_plus_w = self.num_elems
+        return super().flops() + logits + combine + one_plus_w
+
+    def bytes(self):
+        pd = self.param_details
+        rows, hc, hs = pd["rows"], pd["hc_count"], pd["hidden_size"]
+        hc_hs = hc * hs
+        read = (
+            rows * hs * name2bpe(pd["dtype_block"])
+            + rows * hc_hs * self.bpe_in
+            + rows * hc_hs * name2bpe(pd["dtype_normed"])
+            + hc * hc_hs * name2bpe(pd["dtype_inject"])
+            + hc_hs * name2bpe(pd["dtype_norm_weight"])
+        )
+        write = 2 * rows * hc_hs * self.bpe_out
+        return read + write
+
+    def get_compute_precision(self):
+        return "fp32"
