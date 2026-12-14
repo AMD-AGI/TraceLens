@@ -929,9 +929,9 @@ class sglang_hc_combine_norm(RMSNorm):
             small M on ROCm); HC and HS come from the dims. Covered.
         Allowed values: HS a power of two >= 64, HC >= 1. Dims that do not fit
             the layout above raise ValueError (no perf).
-        Dtypes: block_output, residual and normed_residual bf16 or fp16 and
-            equal; the weights are read with their own dtype; both outputs take
-            the residual dtype.
+        Dtypes: bytes use each tensor's own dtype; both outputs take the
+            residual dtype. The SGLang caller only passes bf16 or fp16; this
+            class does not reject other dtypes.
 
     Expected Input Dims from trace:
         [(M, HS), (M, HC * HS), (M, HC * HS), (HC, HC * HS), (HC * HS,)]
@@ -967,10 +967,11 @@ class sglang_hc_combine_norm(RMSNorm):
 
     Notes:
         Each tensor is counted once; the kernel re-reads normed_residual and
-        block_output once per branch from cache. The weights are fetched once
-        per XCD (each XCD has its own L2), so measured reads on small row
-        counts are up to about 1.5x the read terms (total bytes 1.0x to 1.3x). Compute precision is fp32
-        (loads are upcast, the dot products and the norm run on the vector
+        block_output once per branch from cache. The weights are inferred to
+        be fetched once per XCD (each XCD has its own L2); this was not isolated
+        by an experiment. Measured reads on small row counts are up to about
+        1.5x the read terms (total bytes 1.0x to 1.3x). Compute precision is
+        fp32 (loads are upcast, the dot products and the norm run on the vector
         unit, not MFMA).
 
     Vendor roofline reference:
