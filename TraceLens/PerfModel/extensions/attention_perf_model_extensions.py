@@ -1617,20 +1617,35 @@ class mla_decode_v4_asm(InferenceAttention):
 class mla_sparse_prefill_fp8_asm_fwd(mla_decode_v4_asm):
     """HBM bytes of the FP8 NoPE and BF16 RoPE query, the BF16 output, and each attended KV row's FP8 NoPE, BF16 RoPE and int32 index; the page pool is not read.
 
+    Reference implementation: ``aiter/ops/mla_sparse_prefill.py``
+    (``mla_sparse_prefill_fp8_asm_fwd``). The asm kernel exists only for gfx1250
+    and exactly H == 128 heads; other archs and head counts use other aiter ops.
+
     The index buffers are sized for the largest CUDA-graph batch, so decode
     attended rows come from a decode sq/sk step annotation: ``min(ctx, window)``
-    plus ``min(ctx / 4, index_topk)`` CSA or ``ctx / 128`` HCA compressed rows,
-    with the layer mode stamped from its compress kernels. Prefill has no
-    decode annotation and a non-empty sliding-window index (``Input Dims[8]``);
-    its attended rows are that length plus ``Input Dims[4]``. Other steps are
+    plus ``min(ctx / 4, index_topk)`` CSA or ``ctx / 128`` HCA compressed rows.
+    The annotation carries only sums, so the mean context is used: exact when
+    the requests have equal lengths. The layer mode is stamped from its compress
+    kernels by ``stamp_v4_sparse_mla_mode``, which runs only when the report
+    enables pseudo ops (``--enable_pseudo_ops``; the config route turns it on).
+    Without the stamp, decode rows are no-perf. Prefill has no decode annotation
+    and a non-empty extend index (``Input Dims[8]``); its attended rows are that
+    length plus the prefix index length (``Input Dims[4]``). Other steps are
     no-perf. A NoPE row packs its values with their E8M0 scales, so the
     QK and PV head dim is the output's, not the NoPE row width plus RoPE.
 
         Input Dims[0] = q_nope (T, H, row)   Input Dims[1] = q_rope (T, H, RD)
-        Input Dims[2] = kv_nope (rows, row)  Input Dims[3] = kv_rope (rows, RD)
-        Input Dims[4] = kv_indices           Input Dims[8] = swa_indices
-        Input Dims[5], [9] = indptr (T + 1,)
+        Prefix source (paged):
+        Input Dims[2] = unified_kv_nope (pages, row)
+        Input Dims[3] = unified_kv_rope (pages, RD)
+        Input Dims[4] = kv_indices_prefix (nnz_prefix,)
+        Input Dims[5] = kv_indptr_prefix (T + 1,)
+        Extend source (flat):
+        Input Dims[6] = kv_nope (tokens, row)  Input Dims[7] = kv_rope (tokens, RD)
+        Input Dims[8] = kv_indices_extend (nnz_extend,)
+        Input Dims[9] = kv_indptr_extend (T + 1,)
         Input Dims[10] = attn_sink (H,)      Input Dims[11] = out (T, H, D)
+        Input Dims[12] = softmax_scale (scalar, not used by the model)
     """
 
     @staticmethod
