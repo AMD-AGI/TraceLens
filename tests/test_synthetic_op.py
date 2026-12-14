@@ -523,7 +523,7 @@ def test_sole_bwd_recurses_to_same_family_owner(python_frame):
 
 def test_sole_bwd_helper_does_not_borrow_bwd_metrics():
     # The backward is broken up because a same-family op owns the work. A helper
-    # cpu_op beside it (aten::fill_, no perf model) walks up to the same autograd
+    # cpu_op beside it (aten::masked_fill_, no perf model) walks up to the same autograd
     # wrapper, but it is not the backward op itself, so it must not borrow the
     # backward's metrics (that would count the SDPA backward FLOPs twice).
     fa_bwd_args = {
@@ -533,13 +533,13 @@ def test_sole_bwd_helper_does_not_borrow_bwd_metrics():
         "Concrete Inputs": [],
     }
     df, analyzer = _build_sole_bwd_rows(
-        "flash_attn::_flash_attn_backward", fa_bwd_args, helper_name="aten::fill_"
+        "flash_attn::_flash_attn_backward", fa_bwd_args, helper_name="aten::masked_fill_"
     )
     _assert_every_kernel_accounted_once(df, analyzer)
     rows = {r["name"]: r for _, r in df.iterrows()}
 
     assert rows["flash_attn::_flash_attn_backward"]["has_perf_model"] is True
-    helper = rows["aten::fill_"]
+    helper = rows["aten::masked_fill_"]
     assert _kernel_names(helper) == ["k_helper"]
     assert helper["has_perf_model"] is False
     assert helper["op category"] != "SDPA_bwd"
