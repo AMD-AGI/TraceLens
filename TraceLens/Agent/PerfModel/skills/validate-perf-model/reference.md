@@ -34,7 +34,7 @@ validate_perf_model/
     ├── _runner.py           Subprocess rocprofv3 wraps; dispatches --op <key> to test_<key> and measures its call
     ├── generic.py           Replay of traced shapes from --cases (OP_CALL_SPEC)
     ├── _dtypes.py           Shared dtype helpers
-    ├── gemm.py moe.py attention.py rmsnorm.py other.py rope.py
+    ├── gemm.py moe.py attention.py rmsnorm.py other.py rope.py dsv41_mono.py
     │                        test_<key>(**kwargs) GPU replay harnesses, one module per op family
     └── collectives.py       Collective harnesses; not wired into the runner or registry
 ```
@@ -385,7 +385,7 @@ index to tensor.
 ## Categories
 
 `activation`, `atom_flydsl`, `attention`, `dsv3_mla_decode`,
-`dsv3_moe_flydsl`, `ext_mxfp4`, `gemm`, `moe`, `norm`, `quant`,
+`dsv3_moe_flydsl`, `dsv41_mono`, `ext_mxfp4`, `gemm`, `moe`, `norm`, `quant`,
 `vllm_attention`, `vllm_gemm`, `vllm_norm`, `vllm_quant`.
 
 Categories come from the `category=` of registered ops; a new value becomes a

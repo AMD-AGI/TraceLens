@@ -2135,8 +2135,14 @@ class mhc_post(_MHCBase):
             "dtype_in": types[1] if len(types) > 1 else "c10::BFloat16",
         }
 
+    @staticmethod
+    def flops_func(M, n, C):
+        """Recombine the block output into n streams: per element of
+        (M, n, C), a scaled add of the layer input plus n comb-mixed terms."""
+        return 2 * M * n * C * (n + 1)
+
     def flops(self):
-        return 2 * self.M * self.n * self.C * (self.n + 1)
+        return self.flops_func(self.M, self.n, self.C)
 
     def bytes(self):
         if self.bpe_in is None:
@@ -2187,8 +2193,15 @@ class mhc_pre_gemm_sqrsum(_MHCBase):
             "dtype_in": types[2] if len(types) > 2 else "c10::BFloat16",
         }
 
+    @staticmethod
+    def flops_func(M, hc3, K):
+        """Projection of the flattened residual (K = n * C) to hc3 mix logits."""
+        return 2 * M * hc3 * K
+
     def flops(self):
-        return 2 * self.M * self.param_details["hc3"] * self.param_details["K"]
+        return self.flops_func(
+            self.M, self.param_details["hc3"], self.param_details["K"]
+        )
 
     def bytes(self):
         if self.bpe_in is None:
@@ -2302,10 +2315,10 @@ class mhc_fused_post_pre_gemm_sqrsum(_MHCBase):
         }
 
     def flops(self):
-        hc3 = self.param_details["hc3"]
-        K = self.param_details["K"]
-        post = 2 * self.M * self.n * self.C * (self.n + 1)
-        gemm = 2 * self.M * hc3 * K
+        post = mhc_post.flops_func(self.M, self.n, self.C)
+        gemm = mhc_pre_gemm_sqrsum.flops_func(
+            self.M, self.param_details["hc3"], self.param_details["K"]
+        )
         return post + gemm
 
     def bytes(self):

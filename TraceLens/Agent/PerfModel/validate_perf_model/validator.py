@@ -138,6 +138,7 @@ PRECISION_GATED_CATEGORIES = (
     "attention",
     "dsv3_mla_decode",
     "dsv3_moe_flydsl",
+    "dsv41_mono",
     "gemm",
     "moe",
     "vllm_attention",
@@ -981,6 +982,7 @@ def run_csv_op_validation(entry, args, output_dir):
             entry["input_strides"],
             entry["concrete_inputs"],
             entry.get("perf_params") or entry["attn_params"],
+            trace_kernels=entry.get("trace_kernels"),
         ),
         build_argv=lambda: _build_runner_argv_from_csv_entry(
             registry_key,
@@ -1243,6 +1245,21 @@ def main():
         "--head_dim", type=int, default=None, help="Head dimension (attention ops)"
     )
     parser.add_argument(
+        "--page_size", type=int, default=None, help="Page size (paged top-k ops)"
+    )
+    parser.add_argument(
+        "--page_table_cols",
+        type=int,
+        default=None,
+        help="Page-table columns, 0 for none (paged top-k ops)",
+    )
+    parser.add_argument(
+        "--with_raw",
+        type=int,
+        default=None,
+        help="1 to also write raw indices (paged top-k ops)",
+    )
+    parser.add_argument(
         "--annotation",
         default=None,
         help="Detailed step annotation passed through to ops that accept it "
@@ -1350,6 +1367,11 @@ def main():
         help="Activation selector (silu/gelu/swiglu).",
     )
     parser.add_argument(
+        "--build_key",
+        default=None,
+        help="Monokernel build key from the kernel name (e.g. s12_tp4_kt1_f1_i0).",
+    )
+    parser.add_argument(
         "--block_n",
         type=int,
         default=None,
@@ -1370,6 +1392,18 @@ def main():
         default=None,
         help="CK-Tile / CK split-K factor (default 1).",
     )
+    for flag, text in (
+        ("tp", "Tensor-parallel ranks a multi-rank harness launches."),
+        ("ug_groups", "FP4 groups an ug task (dsv41_mono_k2)."),
+        ("swa_width", "Window key slots a row (dsv41_mono_k2)."),
+        ("compressed", "1: top-k compressed keys too (dsv41_mono_k2)."),
+        ("index_source", "1: an index source building its key table (dsv41_mono_k2)."),
+        ("kv_window", "Window keys a row reads (dsv41_mono_k2)."),
+        ("kv_topk", "Top-k compressed keys a row reads (dsv41_mono_k2)."),
+        ("swa_block", "SWA cache records a page (dsv41_mono_k2)."),
+        ("comp_block", "Compressed cache records a page (dsv41_mono_k2)."),
+    ):
+        parser.add_argument(f"--{flag}", type=int, default=None, help=text)
     parser.add_argument(
         "--arch",
         choices=list(ARCH_COUNTER_CONFIGS.keys()),
@@ -1602,6 +1636,16 @@ def _extract_dims_for_existing_harness(
     reg = OP_REGISTRY[registry_key]
     cat = reg["category"]
     pp = perf_params or {}
+    if registry_key == "sglang_topk_transform_paged_v2":
+        # Shapes from the traced row; row lengths from the perf_params sums,
+        # the same annotation the perf model is scored with.
+        ns.M, ns.N = input_dims[0]
+        ns.K = input_dims[3][1]
+        ns.page_table_cols = input_dims[2][1] if input_dims[2] else 0
+        ns.with_raw = int(len(input_dims) > 6 and bool(input_dims[6]))
+        ns.page_size = int(concrete_inputs[4])
+        ns.annotation = chunk_stats_annotation(pp)
+        return ns
     if cat == "dsv3_mla_decode":
         # pseudo_mla_decode_fwd carries a whole scheduler batch: c_* describe the
         # context (prefill) requests and g_* the generation requests. Both halves
@@ -1631,6 +1675,23 @@ def _extract_dims_for_existing_harness(
         # dtype in perf_params says bf16 even where the cache is quantised.
         kv_type = str(input_types[1]) if input_types and len(input_types) > 1 else ""
         ns.kv_dtype = "fp8" if "Float8" in kv_type else "bf16"
+        return ns
+    if cat == "dsv41_mono":
+        if registry_key == "dsv41_mono_k1":
+            # The build key fixes every shape the launch runs at.
+            ns.build_key = pp.get("build_key") or reg["defaults"]["build_key"]
+            return ns
+        # the model's own parsed geometry and key counts, so the harness
+        # replays the keys the model predicted for
+        ns.M = int(pp.get("rows") or input_dims[1][0])
+        ns.E = int(pp.get("num_experts") or 384)
+        ns.topk = int(pp.get("topk") or 6)
+        for key in ("tp", "ug_groups", "swa_width", "swa_block", "comp_block"):
+            setattr(ns, key, int(pp[key]))
+        ns.compressed = int(pp["compressed"])
+        ns.index_source = int(pp["index_source"])
+        ns.kv_window = round(float(pp["keys_window"]))
+        ns.kv_topk = round(float(pp["keys_topk"]))
         return ns
     if cat == "dsv3_moe_flydsl":
         ns.M = int(pp.get("num_tokens") or 64)

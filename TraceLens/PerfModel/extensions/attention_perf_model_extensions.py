@@ -623,10 +623,18 @@ class SparseMLAAttention(InferenceAttention):
     Compute precision: the Q dtype.
     """
 
+    @staticmethod
+    def flops_func(pairs, H_Q, d_h_qk, d_h_v):
+        """QK^T over d_h_qk plus P.V over d_h_v, per attended (query, slot)
+        pair and query head."""
+        return pairs * H_Q * 2 * (d_h_qk + d_h_v)
+
     def flops(self):
         if self.param_details.get("_no_perf"):
             return None
-        return self.param_details["pairs"] * self.H_Q * 2 * (self.d_h_qk + self.d_h_v)
+        return self.flops_func(
+            self.param_details["pairs"], self.H_Q, self.d_h_qk, self.d_h_v
+        )
 
     def _sparse_bpe(self, bytes_per_element, kv_bytes_per_element):
         """(bpe_q, bpe_kv, bpe_out). An explicit ``bytes_per_element`` sets every
@@ -2546,6 +2554,221 @@ class sgl_kernel_fast_topk:
 
     def bytes_bwd(self):
         raise NotImplementedError("Backward pass for fast_topk is not defined.")
+
+    def get_compute_precision(self):
+        dtype = self.param_details.get("dtype_score")
+        return torch_dtype_map(dtype) if dtype else None
+
+    def get_maf_type(self):
+        return "vector"
+
+
+def _uniform_row_tokens(stats):
+    """Tokens each query row sees, per phase, assuming uniform requests.
+
+    The annotation carries only sums, so a phase's requests are taken as
+    ``n = round(sq^2 / sqsq)`` equal requests of ``q = sq / n`` rows and
+    ``s = sk / n`` tokens (the convention ``chunk_stats_annotation`` uses);
+    row ``i`` of a request sees ``s - q + i + 1`` tokens (causal). Returns None
+    when the sums do not split into whole requests.
+    """
+    tokens = []
+    for p in ("c", "g"):
+        sq, sk, sqsq = stats[f"{p}_sq"], stats[f"{p}_sk"], stats[f"{p}_sqsq"]
+        if not sq:
+            continue
+        if not sqsq:
+            return None
+        n = max(1, round(sq * sq / sqsq))
+        if sq % n:
+            return None
+        q, s = sq // n, round(sk / n)
+        tokens.extend(max(s - q + i + 1, 0) for _ in range(n) for i in range(q))
+    return tokens
+
+
+class sglang_topk_transform_paged_v2:
+    """
+    Performance model for launcher_shapes::topk_transform_paged_v2.
+
+    Reference implementation:
+        python/sglang/kernels/ops/attention/dsv4/topk.py (topk_transform_paged_v2)
+        python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh (TopKKernel::transform_paged)
+
+    Fused top-k + page-table transform: row ``b`` selects the top ``k`` of
+    ``scores[b, 0:seq_lens[b]]`` and writes them as page-table slots (and raw
+    positions when ``out_raw_indices`` is given), -1 padded. A row with
+    ``seq_lens[b] <= k`` takes the trivial path and reads no scores.
+
+    Signature:
+        def topk_transform_paged_v2(
+            scores: torch.Tensor,            # [0] input, fp32 [rows, W] (capacity; row b valid below seq_lens[b])
+            seq_lens: torch.Tensor,          # [1] input, int32 [rows]
+            page_tables: Optional[torch.Tensor],  # [2] optional input, int32 [rows, P]
+            out_page_indices: torch.Tensor,  # [3] output, int32 [rows, k]
+            page_size: int,                  # [4] scalar, power of two
+            metadata: torch.Tensor,          # [5] input, int32 [rows + 1, 2] (plan_topk_v2)
+            out_raw_indices: Optional[torch.Tensor] = None,  # [6] optional output, int32 [rows, k]
+        ) -> None
+
+    Options:
+        Shape variants (the call sites, told apart by the recorded shapes;
+            t = tokens a query row sees, from the step annotation):
+            paged   -- page_tables [rows, P > 1], W < P * page_size: a FULL or
+                       candidate-producer indexer row. K2i sizes it as
+                       min(P * page_size, bound_max), where bound_max is the
+                       server's longest context in ratio-1 positions
+                       (sgl_amd_mono deepseek_v41/gfx950/indexer/runner.py score,
+                       spec.py enable_k2i), so a row capped below its page-table
+                       capacity scores token positions: seq_len = max(t, 1).
+            paged at full capacity (W == P * page_size) -- the layer's compress
+                       ratio (columns = t // ratio) is not recorded: no-perf.
+            block   -- no page_tables, page_size == 1: level-one candidate-block
+                       top-k (candidate_blocks_hip.select_candidate_blocks_hip);
+                       seq_len = ceil(t / CANDIDATE_BLOCK_SIZE), block size 8
+                       (kernels/ops/attention/dsv4/candidate_table.py).
+            compact -- page_tables [rows, 1], page_size >= W: top-k within the
+                       compact candidate row (topk_compact_candidate_rows,
+                       K2iRunner.select reindex); seq_len = min(t, W).
+            Any other layout: no-perf. Every seq_len is capped at W.
+            The candidate path (block, compact) scores token positions, as
+            low_ratio_decode_rows_fit_candidate_span compares token lengths with
+            the candidate span.
+        Allowed values: k <= 2048, page_size a power of two.
+        Dtypes: fp32 scores; int32 seq_lens, page tables, metadata and outputs.
+
+    Expected Input Dims from trace:
+        [(rows, W), (rows,), (rows, P) or (), (rows, k), (), (rows + 1, 2), (rows, k) or ()]
+        e.g. [(12, 1048704), (12,), (12, 16392), (12, 512), (), (13, 2), (12, 512)]
+
+    Expected Input type from trace:
+        [float, int, int or '', int, Scalar, int, int or '']
+
+    Concrete Inputs[4] = page_size
+
+    Annotation: required, the detailed step form with sq/sk sums (for verify:
+        step[VERIFY bs=N g_sq= g_sqsq= g_sqsk= g_sk= forward_id=N]). Rows guard:
+        c_sq + g_sq must equal rows. Per-row lengths assume uniform requests
+        within a phase (see _uniform_row_tokens). Without the sums the model is
+        no-perf; it never falls back to the buffer width W.
+
+    Roofline -- FLOPs:
+        scored = sum over rows with seq_len > k of seq_len
+        flops  = scored    # one compare / histogram update per scored element
+        Counts: selection over the valid prefix. Leaves out: radix passes,
+        split-path second pass, tie refinement, trivial rows.
+
+    Roofline -- bytes moved:
+        bytes_read_scores  = scored * bpe_score
+        bytes_read_lens    = rows * bpe_int
+        bytes_read_meta    = (rows + 1) * 2 * bpe_int
+        bytes_read_pages   = sum over rows of min(ceil(seq_len / page_size), P, min(seq_len, k)) * bpe_int
+                             (only with page_tables)
+        bytes_write_out    = rows * k * bpe_int * (2 if out_raw_indices else 1)
+        Total              = sum of the above
+
+    Notes:
+        The split path (topk_split_hist + topk_split_select) scans a long row
+        twice and the radix passes may rescan it; those are kernel artifacts and
+        stay out of the model.
+    """
+
+    category = "InferenceAttention"
+    bwd_category = None
+    CANDIDATE_BLOCK_SIZE = 8
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.python_path = python_path
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def _site(width, pt_dims, page_size):
+        if not pt_dims:
+            return "block" if page_size == 1 else None
+        pages = pt_dims[1]
+        if pages == 1 and page_size >= width:
+            return "compact"
+        if pages > 1 and width < pages * page_size:
+            return "paged"
+        return None
+
+    @classmethod
+    def get_param_details(cls, event):
+        try:
+            args = event["args"]
+            dims, types = args["Input Dims"], args["Input type"]
+            rows, width = dims[0]
+            topk = dims[3][1]
+            pt_dims = list(dims[2]) if dims[2] else []
+            has_raw = len(dims) > 6 and bool(dims[6])
+            page_size = int(args["Concrete Inputs"][4])
+            stats = InferenceAttention._parse_chunk_stats(str(event.get("annotation")))
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+        site = cls._site(width, pt_dims, page_size)
+        tokens = _uniform_row_tokens(stats)
+        if site is None or tokens is None or len(tokens) != rows:
+            return {"_no_perf": True, "site": site, **stats}
+        if site == "block":
+            b = cls.CANDIDATE_BLOCK_SIZE
+            lens = [min(-(-t // b), width) for t in tokens]
+        elif site == "compact":
+            lens = [min(t, width) for t in tokens]
+        else:
+            lens = [min(max(t, 1), width) for t in tokens]
+        pages = pt_dims[1] if pt_dims else 0
+        params = {
+            "site": site,
+            "rows": rows,
+            "width": width,
+            "topk": topk,
+            "page_size": page_size,
+            "page_table_cols": pages,
+            "has_raw": has_raw,
+            "seq_lens_sum": sum(lens),
+            "scored": sum(n for n in lens if n > topk),
+            "pages_read": (
+                sum(min(-(-n // page_size), pages, min(n, topk)) for n in lens)
+                if pages
+                else 0
+            ),
+            "dtype_score": types[0],
+            "dtype_int": types[1],
+        }
+        params.update(stats)
+        return params
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        return p["scored"]
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe_score = name2bpe(p["dtype_score"])
+        bpe_int = name2bpe(p["dtype_int"])
+        if bpe_score is None or bpe_int is None:
+            return None
+        rows, topk = p["rows"], p["topk"]
+        outputs = rows * topk * bpe_int * (2 if p["has_raw"] else 1)
+        return (
+            p["scored"] * bpe_score
+            + rows * bpe_int
+            + (rows + 1) * 2 * bpe_int
+            + p["pages_read"] * bpe_int
+            + outputs
+        )
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for top-k transform is not defined.")
+
+    def bytes_bwd(self):
+        raise NotImplementedError("Backward pass for top-k transform is not defined.")
 
     def get_compute_precision(self):
         dtype = self.param_details.get("dtype_score")

@@ -17,6 +17,7 @@ from . import (
     rmsnorm_perf_model_extensions,
     custom_collectives_perf_model_extensions,
     gsplat_perf_model_extensions,
+    dsv41_mono_perf_model_extensions,
 )
 
 
@@ -57,6 +58,9 @@ def _get_moe_mappings():
         "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
         "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,
         "aiter::_topk_softmax": perf_model_extensions.aiter_topk_softmax,
+        # DeepSeek-V4.1 AMD mono decode (sgl-amd-mono): K2, a layer's attention back
+        # + MoE in one launch; the build key is read from the launched kernel.
+        "launcher_shapes::DSV41MonoRunner_k2": dsv41_mono_perf_model_extensions.dsv41_mono_k2,
     }
 
 
@@ -90,6 +94,7 @@ def _get_attention_mappings():
         "launcher_shapes::triton_sparse_mla_decode_splitk": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
         "launcher_shapes::fp8_mqa_logits": attention_perf_model_extensions.sglang_fp8_mqa_logits,
         "launcher_shapes::Gfx950FusedIndexer_run": attention_perf_model_extensions.sglang_gfx950_fused_indexer,
+        "launcher_shapes::topk_transform_paged_v2": attention_perf_model_extensions.sglang_topk_transform_paged_v2,
         "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
         "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
         "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode": attention_perf_model_extensions.sglang_gdn_packed_decode,
@@ -148,6 +153,9 @@ def _get_gemm_mappings():
         "primus_turbo::grouped_gemm_fp4_variable_k_accum_impl": _core_perf_model.primus_turbo_grouped_gemm_variable_k_accum_fp4,
         "primus_flux::a6w4_mm_qa": primus_flux_perf_model_extensions.a6w4_mm_qa,
         "primus_flux::a6w4_mm_qa_prequant_w": primus_flux_perf_model_extensions.a6w4_mm_qa_prequant_w,
+        # DeepSeek-V4.1 AMD mono decode (sgl-amd-mono): K1, a layer's mHC seam +
+        # attention front in one launch; the build key is read from the launched kernel.
+        "launcher_shapes::DSV41MonoRunner_k1": dsv41_mono_perf_model_extensions.dsv41_mono_k1,
     }
 
 
