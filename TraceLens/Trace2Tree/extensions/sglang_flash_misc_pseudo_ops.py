@@ -7,8 +7,10 @@
 """Inject stable Flash SGLang pseudo ops for mHC / MXFP8 / router / RMSNorm.
 
 Python owners (from Flash decode captures) are wrapped so Synthetic Op launches
-gain a FLOPs-capable cpu_op name. Geometry falls back to Flash defaults when
-the owner has no Input Dims (common on graph-capture Synthetic Op paths).
+gain a FLOPs-capable cpu_op name. The injector stamps only what the call itself
+carries: the token count of the step that contains it. Hidden size, expert count
+and stream count are not stamped, so these ops report no FLOPs or bytes until a
+source for them exists (the owner has no Input Dims on graph-capture paths).
 """
 
 import re
@@ -36,102 +38,38 @@ MXFP8_RE = re.compile(
     r"mxfp8_native_amd_gfx95\.py\(\d+\):\s*mxfp8_native_blockscaled_linear\b"
 )
 
-# Geometry defaults when Synthetic Ops lack Input Dims (overridable via args).
-_MISC_DEFAULTS = {
-    "n": 4,
-    "C": 5120,
-    "hidden_dim": 5120,
-    "num_experts": 384,
-    "topk": 6,
-}
-
 
 def create_pseudo_ops_sglang_flash_misc(trace_tree):
-    tokens = _infer_tokens_from_annotation(trace_tree)
-    base = {"num_tokens": tokens, "M": tokens}
-    _wrap(
-        trace_tree,
-        HC_BOUNDARY_RE,
-        "pseudo_hc_boundary",
-        {**base, **_MISC_DEFAULTS},
-    )
-    _wrap(
-        trace_tree,
-        HC_SINKHORN_RE,
-        "pseudo_hc_mix_reduce_sinkhorn",
-        {**base, "n": _MISC_DEFAULTS["n"], "C": 1},
-    )
-    _wrap(
-        trace_tree,
-        RMSNORM_FQ_RE,
-        "pseudo_rmsnorm_fake_quant_fp8",
-        {
-            **base,
-            "N": _MISC_DEFAULTS["hidden_dim"],
-            "hidden_dim": _MISC_DEFAULTS["hidden_dim"],
-        },
-    )
-    _wrap(
-        trace_tree,
-        ROUTER_GEMV_RE,
-        "pseudo_router_gemv_split_k",
-        {
-            **base,
-            "E": _MISC_DEFAULTS["num_experts"],
-            "K": _MISC_DEFAULTS["hidden_dim"],
-            "num_experts": _MISC_DEFAULTS["num_experts"],
-            "hidden_dim": _MISC_DEFAULTS["hidden_dim"],
-        },
-    )
-    _wrap(
-        trace_tree,
-        ROUTER_GATE_RE,
-        "pseudo_router_gate",
-        {
-            **base,
-            "E": _MISC_DEFAULTS["num_experts"],
-            "topk": _MISC_DEFAULTS["topk"],
-            "num_experts": _MISC_DEFAULTS["num_experts"],
-        },
-    )
-    _wrap(
-        trace_tree,
-        MXFP8_RE,
-        "pseudo_mxfp8_gemv",
-        {
-            **base,
-            "N": _MISC_DEFAULTS["hidden_dim"],
-            "K": _MISC_DEFAULTS["hidden_dim"],
-        },
-    )
+    annotation_events = [
+        e for e in trace_tree.events if "user_annotation" in (e.get("cat") or "")
+    ]
+    for pattern, pseudo_name in (
+        (HC_BOUNDARY_RE, "pseudo_hc_boundary"),
+        (HC_SINKHORN_RE, "pseudo_hc_mix_reduce_sinkhorn"),
+        (RMSNORM_FQ_RE, "pseudo_rmsnorm_fake_quant_fp8"),
+        (ROUTER_GEMV_RE, "pseudo_router_gemv_split_k"),
+        (ROUTER_GATE_RE, "pseudo_router_gate"),
+        (MXFP8_RE, "pseudo_mxfp8_gemv"),
+    ):
+        _wrap(trace_tree, pattern, pseudo_name, annotation_events)
 
 
-def _infer_tokens_from_annotation(trace_tree):
-    """Best-effort token count from any annotated attention-like event."""
-    for evt in trace_tree.events:
-        ann = evt.get("annotation")
-        if not ann or ann == "NA":
-            continue
-        try:
-            from TraceLens.TraceUtils.utils.annotation_utils import IterationAnnotation
+def _call_tokens(owner, annotation_events):
+    """Token count of the step that contains ``owner``, or None when it has none."""
+    from TraceLens.Trace2Tree.trace_to_tree import covering_user_annotation
+    from TraceLens.TraceUtils.utils.annotation_utils import IterationAnnotation
 
-            stats = IterationAnnotation(str(ann)).chunk_stats()
-            tokens = stats.get("c_sq", 0) + stats.get("g_sq", 0)
-            if tokens:
-                return int(tokens)
-        except (
-            ValueError,
-            TypeError,
-            KeyError,
-            AttributeError,
-            ImportError,
-            NotImplementedError,
-        ):
-            continue
-    return 1
+    ann = owner.get("annotation")
+    if not ann or ann == "NA":
+        ann = covering_user_annotation(owner, annotation_events)
+    try:
+        stats = IterationAnnotation(str(ann)).chunk_stats()
+    except (ValueError, TypeError, KeyError, AttributeError, NotImplementedError):
+        return None
+    return int(stats.get("c_sq", 0) + stats.get("g_sq", 0)) or None
 
 
-def _wrap(trace_tree, pattern, pseudo_name, extra):
+def _wrap(trace_tree, pattern, pseudo_name, annotation_events):
     owners = []
     for name, uids in trace_tree.name2event_uids.items():
         if not pattern.search(name):
@@ -148,11 +86,12 @@ def _wrap(trace_tree, pattern, pseudo_name, extra):
                 continue
         if not children and not owner.get("gpu_events"):
             continue
+        tokens = _call_tokens(owner, annotation_events)
         inject_pseudo_op_wrap_children(
             trace_tree,
             owner,
             pseudo_name,
             shape_donor_evt=owner,
-            extra_args=dict(extra),
+            extra_args={"M": tokens, "num_tokens": tokens} if tokens else {},
         )
         logger.info("Injected %s under %s", pseudo_name, owner.get("name"))

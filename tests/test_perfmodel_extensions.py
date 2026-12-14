@@ -8673,7 +8673,7 @@ class TestFlashDSv41PseudoOps:
         assert not any(
             e.get("name") == "pseudo_rmsnorm_fake_quant_fp8" for e in t_barren.events
         )
-        # Annotation parse failure → default tokens=1.
+        # Annotation parse failure: the pseudo-op is still injected, with no M stamped.
         bad_ann = self._evt(
             "mxfp8_native_amd_gfx95.py(3): mxfp8_native_blockscaled_linear",
             annotation="not-a-real-annotation",
@@ -8683,7 +8683,9 @@ class TestFlashDSv41PseudoOps:
         bad_ann["children"] = [launch["UID"]]
         launch["parent"] = bad_ann["UID"]
         create_pseudo_ops_sglang_flash_misc(t_bad)
-        assert any(e.get("name") == "pseudo_mxfp8_gemv" for e in t_bad.events)
+        injected = [e for e in t_bad.events if e.get("name") == "pseudo_mxfp8_gemv"]
+        assert injected
+        assert "M" not in injected[0]["args"]
 
         # MoE gemm2 + reduction children under fused_moe_
         fused = self._evt(
@@ -8848,6 +8850,57 @@ class TestFlashDSv41PseudoOps:
         t_b = self._make_tree([barren_mqa])
         create_pseudo_ops_sglang_flash_indexer(t_b)
         assert "pseudo_pa_mqa_logits_fp4" not in {e.get("name") for e in t_b.events}
+
+    def _flash_owner_tree(self, anns):
+        owners, kids = [], []
+        for ann in anns:
+            owner = self._evt(
+                "mhc_boundary_hip.py(403): hc_boundary_fused", annotation=ann
+            )
+            kid = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+            owners.append(owner)
+            kids.append(kid)
+        tree = self._make_tree(owners + kids)
+        for owner, kid in zip(owners, kids):
+            owner["children"] = [kid["UID"]]
+            kid["parent"] = owner["UID"]
+        return tree
+
+    def test_flash_misc_tokens_are_per_call(self):
+        from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_misc,
+        )
+
+        ann_small = (
+            "execute_2_context_0(sq0sk0sqsq0sqsk0)_generation_2(sq2sk10sqsq2sqsk10)"
+        )
+        tree = self._flash_owner_tree([self._ANN, ann_small])
+        create_pseudo_ops_sglang_flash_misc(tree)
+        ms = sorted(
+            e["args"]["M"] for e in tree.events if e.get("name") == "pseudo_hc_boundary"
+        )
+        assert ms == [2, 8]
+
+    def test_flash_misc_no_annotation_stamps_no_tokens(self):
+        from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_misc,
+        )
+
+        tree = self._flash_owner_tree(["NA"])
+        create_pseudo_ops_sglang_flash_misc(tree)
+        pseudo = [e for e in tree.events if e.get("name") == "pseudo_hc_boundary"]
+        assert pseudo and "M" not in pseudo[0]["args"]
+
+    def test_flash_misc_models_fail_closed_without_geometry(self):
+        from TraceLens.PerfModel.extensions.perf_model_extensions import (
+            hc_boundary,
+            hc_mix_reduce_sinkhorn,
+            router_gate,
+        )
+
+        assert hc_boundary({"args": {"M": 8}}).flops() is None
+        assert hc_mix_reduce_sinkhorn({"args": {"M": 8}}).flops() is None
+        assert router_gate({"args": {"M": 4, "E": 384}}).flops() is None
 
     def test_flash_registry_auto_detect(self):
         from TraceLens.Trace2Tree.extensions.pseudo_ops_registry import (

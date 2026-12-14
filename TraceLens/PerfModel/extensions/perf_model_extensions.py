@@ -2951,8 +2951,9 @@ class hc_boundary(_MHCBase):
     (`hc_boundary` / `hc_boundary_fused` / `_hc_boundary_partials`).
 
     Boundary recombines / projects the n-stream residual at layer edges.
-    When Input Dims match aiter::mhc_post layout use that; otherwise accept
-    injector-stamped M/n/C (Flash residual streams).
+    When Input Dims match aiter::mhc_post layout use that; otherwise M, n and C
+    must be in the event args. There is no default for any of them: a missing
+    value gives no FLOPs or bytes.
     """
 
     @staticmethod
@@ -2967,16 +2968,16 @@ class hc_boundary(_MHCBase):
                 n = (
                     dims[0][1]
                     if dims[0] and len(dims[0]) > 1
-                    else int(args.get("n") or 4)
+                    else int(args.get("n") or 0)
                 )
                 dtype_in = types[1] if len(types) > 1 else "c10::BFloat16"
             else:
                 M = int(args.get("M") or args.get("num_tokens") or 0)
-                n = int(args.get("n") or 4)
-                C = int(args.get("C") or 5120)
+                n = int(args.get("n") or 0)
+                C = int(args.get("C") or 0)
                 dtype_in = args.get("dtype_in") or "c10::BFloat16"
-                if M <= 0:
-                    raise ValueError("missing M")
+            if min(M, n, C) <= 0:
+                raise ValueError("missing hc_boundary geometry")
             return {"M": M, "n": n, "C": C, "hc3": None, "dtype_in": dtype_in}
         except (ValueError, IndexError, KeyError, TypeError):
             return {
@@ -3018,13 +3019,13 @@ class hc_mix_reduce_sinkhorn(_MHCBase):
         try:
             if dims and dims[0] and len(dims[0]) >= 2:
                 M, n = dims[0][0], dims[0][1]
-                C = dims[0][2] if len(dims[0]) > 2 else int(args.get("C") or 1)
+                C = dims[0][2] if len(dims[0]) > 2 else int(args.get("C") or 0)
             else:
                 M = int(args.get("M") or args.get("num_tokens") or 0)
-                n = int(args.get("n") or 4)
-                C = int(args.get("C") or 1)
-                if M <= 0:
-                    raise ValueError("missing M")
+                n = int(args.get("n") or 0)
+                C = int(args.get("C") or 0)
+            if min(M, n) <= 0:
+                raise ValueError("missing sinkhorn geometry")
             dtype_in = types[0] if types else args.get("dtype_in") or "float"
             return {"M": M, "n": n, "C": C, "hc3": None, "dtype_in": dtype_in}
         except (ValueError, IndexError, KeyError, TypeError):
@@ -3189,13 +3190,13 @@ class router_gate:
         try:
             if dims and len(dims) >= 3 and dims[2]:
                 M, E = dims[2][0], dims[2][1]
-                topk = dims[0][1] if dims[0] and len(dims[0]) > 1 else 6
+                topk = dims[0][1] if dims[0] and len(dims[0]) > 1 else 0
             else:
                 M = int(args.get("M") or args.get("num_tokens") or 0)
                 E = int(args.get("E") or args.get("num_experts") or 0)
-                topk = int(args.get("topk") or 6)
-                if min(M, E) <= 0:
-                    raise ValueError("missing gate dims")
+                topk = int(args.get("topk") or 0)
+            if min(M, E, topk) <= 0:
+                raise ValueError("missing gate dims")
             return {"M": M, "E": E, "topk": topk}
         except (ValueError, IndexError, KeyError, TypeError):
             return {"_no_perf": True}
