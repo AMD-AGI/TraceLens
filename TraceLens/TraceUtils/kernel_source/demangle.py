@@ -15,10 +15,16 @@ A profiler may report a kernel three ways, all handled by :func:`base_symbol`:
 The mangled form is decoded by :func:`demangle`, which uses the
 ``itanium-demangler`` package when it is installed and otherwise falls back to a
 tiny built-in parser. Anything that can't be decoded returns ``""``.
+
+:func:`canonical_kernel_name` instead gives the exact spelling the HIP runtime
+reports (libstdc++ ``__cxa_demangle``), so names from different profiler
+sources compare equal.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import functools
 import logging
 import re
@@ -35,7 +41,11 @@ except ImportError:  # pragma: no cover - warning path when extra is absent.
         "[kernel_source] extra)."
     )
 
-__all__ = ["base_symbol", "demangle"]
+__all__ = ["base_symbol", "canonical_kernel_name", "cxa_demangle", "demangle"]
+
+# Code-object symbols carry a ``.kd`` kernel-descriptor suffix that runtime names
+# lack; __cxa_demangle renders it as `` [clone .kd]`` or rejects it.
+_KD_SUFFIX_RE = re.compile(r"(?:\.kd| \[clone \.kd\])$")
 
 # A plain C/C++ identifier (used by the length-prefix fallback parser).
 _IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
@@ -70,6 +80,52 @@ def demangle(mangled: str) -> str:
     except Exception as exc:  # noqa: BLE001  # pragma: no cover
         log.debug("itanium demangle failed for %r: %s", mangled, exc)
     return ""  # pragma: no cover
+
+
+@functools.lru_cache(maxsize=8192)
+def cxa_demangle(mangled: str) -> str:
+    """Decode a mangled ``_Z...`` name with libstdc++ ``__cxa_demangle``.
+
+    This is the demangler the HIP runtime uses, so the output matches runtime
+    kernel names exactly (``half``, ``std::bfloat16_t``), which
+    ``itanium-demangler`` does not: it spells ``Dh`` as ``_Float16`` and fails
+    on ``DF16b``. Returns ``""`` when libstdc++ can't decode the name; older
+    libstdc++ (before GCC 13) can't decode ``DF16b`` either.
+
+    Example:
+        ``_Z3fooDF16b`` -> ``foo(std::bfloat16_t)``
+    """
+    try:
+        lib = ctypes.CDLL(ctypes.util.find_library("stdc++") or "libstdc++.so.6")
+        fn = lib.__cxa_demangle
+    except (OSError, AttributeError):  # pragma: no cover - no libstdc++ present.
+        return ""
+    fn.restype = ctypes.c_void_p
+    status = ctypes.c_int()
+    ptr = fn(mangled.encode(), None, None, ctypes.byref(status))
+    if status.value != 0 or not ptr:
+        return ""
+    out = ctypes.string_at(ptr).decode()
+    ctypes.CDLL(None).free(ctypes.c_void_p(ptr))
+    return out
+
+
+@functools.lru_cache(maxsize=8192)
+def canonical_kernel_name(name: str) -> str:
+    """Normalize a kernel name so every profiler source compares equal.
+
+    Strips a trailing ``.kd`` / `` [clone .kd]`` and demangles ``_Z`` names with
+    :func:`cxa_demangle`; a name it can't decode is returned stripped but
+    otherwise unchanged.
+
+    Example:
+        ``_Z3fooPf.kd``, ``foo(float*) [clone .kd]`` and ``foo(float*)`` all
+        -> ``foo(float*)``
+    """
+    name = _KD_SUFFIX_RE.sub("", name)
+    if name.startswith("_Z"):
+        return cxa_demangle(name) or name
+    return name
 
 
 def _strip_trailing_qualifiers(s: str) -> str:

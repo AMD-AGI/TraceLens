@@ -535,12 +535,35 @@ class JaxTraceToTree(BaseTraceToTree):
                     hlo_module = event.get("args").get("hlo_module")
                     if hlo_module not in hlo_module_list:
                         hlo_module_list.append(hlo_module)
-                        self.hlo_ops[hlo_module] = (
-                            JaxProfileProcessor.process_protobuf_file(
-                                pb_file_name, hlo_module
-                            )
-                        )
+        program_ids = self._get_hlo_program_ids(hlo_module_list)
+        for hlo_module in hlo_module_list:
+            ids = program_ids.get(hlo_module, set())
+            # Only pin the program when the trace is unambiguous; otherwise fall
+            # back to matching the HLO proto by module name.
+            program_id = next(iter(ids)) if len(ids) == 1 else None
+            self.hlo_ops[hlo_module] = JaxProfileProcessor.process_protobuf_file(
+                pb_file_name, hlo_module, program_id=program_id
+            )
         self._build_hlo_op_alias_maps()
+
+    def _get_hlo_program_ids(self, hlo_modules) -> Dict[str, set]:
+        """Map each HLO module to the XLA program ids recorded in the trace.
+
+        The "XLA Modules" events are named ``<module>(<program_id>)``. The program
+        id identifies the exact compiled program, which is needed to select the
+        right ``<module>(<program_id>).hlo_proto.pb`` when several xplane files
+        (e.g. from different hardware) share a directory.
+        """
+        modules = set(hlo_modules)
+        program_ids = defaultdict(set)
+        for event in self.events:
+            name = event.get("name")
+            if not isinstance(name, str) or not name.endswith(")"):
+                continue
+            module, sep, program_id = name[:-1].rpartition("(")
+            if sep and program_id.isdigit() and module in modules:
+                program_ids[module].add(program_id)
+        return program_ids
 
     def _build_hlo_op_alias_maps(self) -> None:
         """Build per-module aliases for runtime vs HLO-dump collective names."""

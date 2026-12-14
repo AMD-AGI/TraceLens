@@ -43,6 +43,8 @@ from TraceLens.Reporting.generate_perf_report_pytorch_inference import (
 from tests.fixtures.reporting import _mk_ac2g, _mk_event
 from TraceLens.Trace2Tree.extensions.moe_flydsl_pseudo_ops import (
     FUSED_MOE_PARENT,
+    MFMA_MOE1_PSEUDO_OP,
+    create_pseudo_ops_mfma_moe1,
     create_pseudo_ops_moe_flydsl,
 )
 from TraceLens.Trace2Tree.extensions.moe_gptq_awq_pseudo_ops import (
@@ -54,6 +56,7 @@ from TraceLens.PerfModel.torch_op_mapping import (
     OP_CATEGORY_REGISTRY,
     categorize_torch_op,
     register_perf_model_categories,
+    resolve_perf_model_class,
 )
 from unittest import mock
 from TraceLens.Trace2Tree.extensions.mla_decode_pseudo_ops import (
@@ -1602,3 +1605,84 @@ class TestTraceToTreePhase4:
                 short_kernel_study=True,
             )
             assert (out / "gpu_timeline.csv").exists()
+
+
+class TestMfmaMoe1PseudoOps:
+    """pseudo_op::mfma_moe1_silu_mul isolates the stage-1 kernel of
+    launcher_shapes::run_a4w4 and inherits its shapes."""
+
+    MOE1 = "mfma_moe1_silu_mul_afp4_wfp4_fp4_t64x128x256_pm1_fp4q_sort_async_v33"
+    MOE2 = "mfma_moe2_afp4_wfp4_bf16_cshuffle_t64x256x256"
+    RUN_ARGS = {
+        "Input Dims": [[1362, 4096], [1362, 8], [1362, 8], [4096]],
+        "Input type": ["c10::BFloat16", "float", "int", "c10::BFloat16"],
+        "Input Strides": [[4096, 1], [8, 1], [8, 1], [1]],
+        "Concrete Inputs": ["", "", "", ""],
+    }
+
+    def _events(self):
+        run = _mk_event(
+            "cpu_op",
+            "launcher_shapes::run_a4w4",
+            ts=0,
+            dur=200,
+            pid=1,
+            tid=1,
+            args=dict(self.RUN_ARGS),
+        )
+        events = [run]
+        _add_gpu_chain(events, run, 1, self.MOE1, ts_launch=10, ts_kernel=300)
+        _add_gpu_chain(events, run, 2, self.MOE2, ts_launch=50, ts_kernel=400)
+        # Bare stage-1 launch outside run_a4w4: no shapes, must be skipped.
+        _add_gpu_chain(
+            events, {"pid": 1, "tid": 1}, 3, self.MOE1, ts_launch=500, ts_kernel=600
+        )
+        return events
+
+    @staticmethod
+    def _pseudo_ops(tree):
+        return [e for e in tree.events if e.get("name") == MFMA_MOE1_PSEUDO_OP]
+
+    def test_injects_stage1_pseudo_op_with_run_a4w4_shapes(self):
+        tree = _build_tree(self._events())
+        create_pseudo_ops_mfma_moe1(tree)
+
+        pseudo = self._pseudo_ops(tree)
+        assert len(pseudo) == 1  # the bare launch is skipped
+        pseudo = pseudo[0]
+        run = next(e for e in tree.events if e["name"] == "launcher_shapes::run_a4w4")
+        moe1, moe2 = (
+            next(
+                e
+                for e in tree.events
+                if e.get("cat") == "kernel"
+                and e["name"] == k
+                and e["args"]["correlation"] == c
+            )
+            for k, c in ((self.MOE1, 1), (self.MOE2, 2))
+        )
+        assert pseudo["cat"] == "cpu_op"
+        assert pseudo["args"]["Pseudo op"] is True
+        for key in ("Input Dims", "Input type", "Input Strides"):
+            assert pseudo["args"][key] == self.RUN_ARGS[key]
+        # run_a4w4 -> pseudo op -> launch -> stage-1 kernel; stage-2 untouched.
+        assert pseudo["parent"] == run["UID"]
+        launch1 = tree.get_parent_event(moe1)
+        assert pseudo["children"] == [launch1["UID"]]
+        assert moe1["UID"] in pseudo["gpu_events"]
+        assert tree.get_parent_event(tree.get_parent_event(moe2))["UID"] == run["UID"]
+
+        cls = resolve_perf_model_class(MFMA_MOE1_PSEUDO_OP)
+        assert cls.__name__ == "mfma_moe1_silu_mul"
+        assert cls(pseudo).flops() == 2 * (1362 * 8) * 4096 * (2 * 4096)
+
+    def test_registry_gates_on_run_a4w4(self):
+        tree = _build_tree(self._events())
+        apply_pseudo_op_extensions(tree)
+        assert len(self._pseudo_ops(tree)) == 1
+
+        no_run = [e for e in self._events() if e["name"] != "launcher_shapes::run_a4w4"]
+        tree = _build_tree(no_run)
+        apply_pseudo_op_extensions(tree)
+        create_pseudo_ops_mfma_moe1(tree)  # direct call is a no-op too
+        assert self._pseudo_ops(tree) == []

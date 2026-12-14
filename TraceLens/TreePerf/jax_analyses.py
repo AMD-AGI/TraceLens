@@ -419,6 +419,28 @@ class JaxAnalyses:
         )
 
     @staticmethod
+    def _first_xla_module(metadata, events):
+        """Name and program id of the first module on the XLA Modules thread.
+
+        xprof 2.23 names that derived row "XLA Modules - from #<stream>". The
+        program id is None when the event name has no ``(<program_id>)`` suffix.
+        """
+        xla_module_thread = TraceEventUtils.find_thread_by_item_in_metadata(
+            metadata[1],
+            lambda x: x[0] is not None
+            and TraceEventUtils.matches_jax_derived_thread(
+                x[1].get(TraceEventUtils.MetadataFields.ThreadName),
+                TraceEventUtils.JaxSpecialThreads.XlaModules,
+            ),
+        )
+        module_event_name = events[1][xla_module_thread][0][
+            TraceEventUtils.TraceKeys.Name
+        ]
+        program_match = re.fullmatch(r".+\((\d+)\)", module_event_name)
+        program_id = program_match.group(1) if program_match is not None else None
+        return module_event_name.split("(")[0], program_id
+
+    @staticmethod
     def gemm_performance_from_pb(
         pb_file_name,
         module_name: str = "jit_train_step",
@@ -432,21 +454,12 @@ class JaxAnalyses:
         events = TraceEventUtils.split_events_by_pid_tid(
             TraceEventUtils.non_metadata_events(all_profile_events)
         )
+        program_id = None
         if module_name is None:
-            # extract the first module name from the XLA Modules thread.
-            # xprof 2.23 names that derived row "XLA Modules - from #<stream>".
-            xla_module_thread = TraceEventUtils.find_thread_by_item_in_metadata(
-                metadata[1],
-                lambda x: x[0] is not None
-                and TraceEventUtils.matches_jax_derived_thread(
-                    x[1].get(TraceEventUtils.MetadataFields.ThreadName),
-                    TraceEventUtils.JaxSpecialThreads.XlaModules,
-                ),
-            )
-            module_name = events[1][xla_module_thread][0][
-                TraceEventUtils.TraceKeys.Name
-            ].split("(")[0]
-        hlo_ops = JaxProfileProcessor.process_protobuf_file(pb_file_name, module_name)
+            module_name, program_id = JaxAnalyses._first_xla_module(metadata, events)
+        hlo_ops = JaxProfileProcessor.process_protobuf_file(
+            pb_file_name, module_name, program_id=program_id
+        )
         gemm_ops = JaxProfileProcessor.process_gemm_ops(hlo_ops)
         # the keys in gemm ops start with % while the keys in the events don't - strip out the %
         gemm_ops = dict((x[0][1:], x[1]) for x in gemm_ops.items())

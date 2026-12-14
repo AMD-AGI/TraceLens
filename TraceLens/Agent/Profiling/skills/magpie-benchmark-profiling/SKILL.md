@@ -38,7 +38,7 @@ Follow **[reference.md](reference.md)** for every step (node and environment pro
 ## Rules
 
 - Do **not** guess node names, environments or repo paths — ask the user (see reference Step 0). In unattended mode, ask nothing (see reference **Unattended mode**).
-- Discover supported Docker image tags by **reading** `examples/custom_workflows/inference_analysis/build_docker_vllm.sh` / `build_docker_sglang.sh` / `build_docker_atom.sh` at runtime; do not hardcode version matrices in chat.
+- Discover supported versions at runtime from the patch folders under `examples/custom_workflows/inference_analysis/` (each name carries the version it covers) and the base images from `build_docker_vllm.sh` / `build_docker_sglang.sh` / `build_docker_atom.sh`; do not hardcode version matrices in chat.
 - After Step 6, **print only** the suggested `generate_perf_report_pytorch_inference.py` invocation for the user; the skill does not substitute for their analysis run unless they ask.
 
 ## Primary outputs

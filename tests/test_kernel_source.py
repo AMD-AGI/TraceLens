@@ -51,6 +51,19 @@ def test_base_symbol_pure_python_fallback(monkeypatch):
     demangle.base_symbol.cache_clear()
 
 
+def test_cxa_demangle_matches_runtime_spelling():
+    assert demangle.cxa_demangle("_Z3fooPf") == "foo(float*)"
+    assert demangle.cxa_demangle("_Z3fooDh") == "foo(half)"
+    assert demangle.cxa_demangle("not_mangled") == ""
+
+
+def test_canonical_kernel_name_strips_kd_and_demangles():
+    for name in ("_Z3fooPf.kd", "_Z3fooPf", "foo(float*) [clone .kd]", "foo(float*)"):
+        assert demangle.canonical_kernel_name(name) == "foo(float*)"
+    assert demangle.canonical_kernel_name("my_kernel.kd") == "my_kernel"
+    assert demangle.canonical_kernel_name("_Zxx.kd") == "_Zxx"
+
+
 def test_base_from_demangled_variants():
     # void-return strip, anonymous-namespace strip, and qualifier trimming.
     assert (

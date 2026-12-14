@@ -53,9 +53,11 @@ SGLANG_NATIVE_PATTERN = re.compile(
     r"step\[(?:EXTEND|DECODE|MIXED)\b.*\]", re.IGNORECASE
 )
 
-# Spec-decode roots that replay graphs. The drafter graphs replay directly under
-# the draft / draft_extend stage spans; step[DRAFT bs=N] only wraps eager
-# draft-model forwards, so it is not a root.
+# Spec-decode roots that replay graphs. EAGLE / MTP drafter graphs replay
+# directly under the draft / draft_extend stage spans, and there step[DRAFT]
+# only wraps eager draft-model forwards. DFlash / DSpark emit no stage spans:
+# their drafter graph replays under the decode-shaped step[DRAFT] label, which
+# is a root only in traces without stage spans (find_spec_decode_annotations).
 # Native VERIFY parses as sglang_native but stays out of the backup tier so
 # native-trace splits are unchanged; the detailed label is a primary-tier root.
 # step[VERIFY bs=32]
@@ -64,11 +66,19 @@ SGLANG_VERIFY_PATTERN = re.compile(r"step\[(?:TARGET_)?VERIFY\b[^\]]*\]", re.IGN
 SPEC_ROLE_TARGET = "target"
 SPEC_ROLE_DRAFTER = "drafter"
 SPEC_ROLE_DRAFTER_EXTEND = "drafter_extend"
+SPEC_ROLE_ENCODER = "encoder"
 # SGLang spec-decode drafter annotations.
 # draft          <- drafter decode (graph replay)
 # draft_extend   <- drafter extend (eager, prefill-shaped)
 SGLANG_DRAFT_DECODE_PATTERN = re.compile(r"^draft$")
 SGLANG_DRAFT_EXTEND_PATTERN = re.compile(r"^draft_extend$")
+SGLANG_STAGE_SPAN_PATTERNS = [SGLANG_DRAFT_DECODE_PATTERN, SGLANG_DRAFT_EXTEND_PATTERN]
+# DFlash / DSpark drafter decode. Prefill-shaped labels (toks=) are excluded:
+# they only label a draft_extend stage (parse_draft_prefill_tokens).
+# step[DRAFT bs=1 g_sq=8 g_sqsq=64 g_sqsk=16512 g_sk=2064 forward_id=7]
+SGLANG_DRAFT_STEP_PATTERN = re.compile(
+    r"^step\[DRAFT\b(?![^\]]*\btoks=)[^\]]*\]", re.IGNORECASE
+)
 # vLLM wraps sample_tokens with the execute annotation shape. The HIP graph
 # replays under it are the drafter; the lookup key is generation request count,
 # not the token batch in sq.
@@ -88,6 +98,7 @@ SPEC_VERIFY_PATTERNS = [SGLANG_VERIFY_PATTERN, ATOM_VERIFY_PATTERN]
 SPEC_DRAFT_PATTERNS = [
     (SGLANG_DRAFT_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
     (SGLANG_DRAFT_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
+    (SGLANG_DRAFT_STEP_PATTERN, SPEC_ROLE_DRAFTER),
     (VLLM_SAMPLE_PATTERN, SPEC_ROLE_DRAFTER),
     (ATOM_PROPOSE_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
     (ATOM_PROPOSE_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
@@ -96,6 +107,7 @@ SPEC_DRAFT_PATTERNS = [
 CAPTURE_ROLE_PATTERNS = [
     (re.compile(r"DraftExtend"), SPEC_ROLE_DRAFTER_EXTEND),
     (re.compile(r"Draft|_speculator|draft_step_forward"), SPEC_ROLE_DRAFTER),
+    (re.compile(r"_encoder"), SPEC_ROLE_ENCODER),
 ]
 
 SGLANG_RUNNER_BS_PATTERN = re.compile(r"^\w*CudaGraphRunner_bs_(\d+)_")
@@ -129,7 +141,9 @@ ATOM_DETAILED_PATTERN = re.compile(r"^(prefill|decode)\[.*sqsq=\d+.*\]")
 # capture_128_decode
 # capture_1_prefill
 # capture_256_mixed_prefill
-CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(.*)")
+# capture_64_draft_FULL   <- speculator shard; role comes from the file name
+# capture_512_encoder_default   <- encoder shard; mode is the encoder graph path
+CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(?:draft_|encoder_)?(.*)")
 
 # execute_diffusion_1_1024x1024   (diffusion replay: batch_size, resolution)
 DIFFUSION_NATIVE_PATTERN = re.compile(r"execute_diffusion_(\d+)_(\d+x\d+)")
@@ -519,13 +533,21 @@ def find_spec_decode_annotations(annotations: List[dict]) -> List[dict]:
     """Spec-decode roots (verify + drafter stages), sorted by timestamp.
 
     Untiered, unlike ``find_known_annotations``: these roots coexist with
-    detailed prefill roots, which would otherwise hide them.
+    detailed prefill roots, which would otherwise hide them. ``step[DRAFT]``
+    labels are dropped when the trace has draft / draft_extend stage spans,
+    which then own the drafter graph replays.
     """
     matches = [
         e
         for e in annotations
         if e.get("cat") == ANNOTATION_CAT and spec_decode_role(e.get("name", ""))
     ]
+    if any(
+        p.match(e.get("name", "")) for e in matches for p in SGLANG_STAGE_SPAN_PATTERNS
+    ):
+        matches = [
+            e for e in matches if not SGLANG_DRAFT_STEP_PATTERN.match(e.get("name", ""))
+        ]
     matches.sort(key=lambda x: x.get("ts", 0))
     return matches
 

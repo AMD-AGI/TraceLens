@@ -52,9 +52,11 @@ def _get_moe_mappings():
         "sglang_profiler::fused_moe_triton_kernels_fused_append_shared_experts": moe_perf_model_extensions.sglang_fused_append_shared_experts,
         "aiter::_opus_moe_stage1_a8w4_fwd_raw": moe_perf_model_extensions.moe_opus_stage1_a8w4,
         "aiter::moe_sorting_opus_fwd": moe_perf_model_extensions.moe_sorting_opus_fwd,
+        "sgl_kernel::moe_align_block_size": moe_perf_model_extensions.sgl_kernel_moe_align_block_size,
         "aiter::topk_softplus": perf_model_extensions.topk_softplus,
         "aiter::topk_gating_fwd": perf_model_extensions.topk_gating_fwd,
         "_moe_C::topk_softplus_sqrt": perf_model_extensions.topk_softplus_sqrt,
+        "aiter::_topk_softmax": perf_model_extensions.aiter_topk_softmax,
     }
 
 
@@ -73,6 +75,7 @@ def _get_attention_mappings():
         "pseudo_mla_prefill_fwd": attention_perf_model_extensions.pseudo_mla_prefill_fwd,
         "aiter::pa_decode_gluon": attention_perf_model_extensions.pa_decode_gluon,
         "aiter::mla_decode_v4_asm": attention_perf_model_extensions.mla_decode_v4_asm,
+        "hipModuleLaunchKernel->_sparse_gqa_chunk_prefill (Synthetic Op)": attention_perf_model_extensions.sparse_gqa,
         "hipModuleLaunchKernel->_fwd_kernel_stage2_asm (Synthetic Op)": attention_perf_model_extensions.mla_decode_v4_stage2_asm,
         "pseudo_vllm_sparse_attn_decode": attention_perf_model_extensions.vllm_sparse_attn_decode,
         # DeepSeek-V4 sparse paged decode (mode-specific pseudo ops)
@@ -82,8 +85,14 @@ def _get_attention_mappings():
         "aiter::pa_sparse_prefill_opus_fwd": attention_perf_model_extensions.pa_sparse_prefill_opus_fwd,
         "sglang_profiler::tilelang_kernel_tilelang_sparse_fwd": attention_perf_model_extensions.mla_tilelang_sparse_fwd,
         "sgl_kernel::fast_topk_transform_fused": attention_perf_model_extensions.sgl_kernel_fast_topk_transform_fused,
+        # SGLang DSA (GLM-5.2) launchers recorded by the generic shape profiler
+        "launcher_shapes::_triton_sparse_mla_fwd_splitk": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
+        "launcher_shapes::triton_sparse_mla_decode_splitk": attention_perf_model_extensions.sglang_triton_sparse_mla_fwd,
+        "launcher_shapes::fp8_mqa_logits": attention_perf_model_extensions.sglang_fp8_mqa_logits,
+        "launcher_shapes::Gfx950FusedIndexer_run": attention_perf_model_extensions.sglang_gfx950_fused_indexer,
         "vllm::gdn_attention_core": attention_perf_model_extensions.gdn_attention_core,
         "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
+        "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode": attention_perf_model_extensions.sglang_gdn_packed_decode,
         # DeepSeek-V4 MXFP4 indexer logits
         "aiter::_fwd_sched_raw": attention_perf_model_extensions.pa_mqa_logits_mxfp4,
         "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
@@ -160,6 +169,7 @@ def _get_norm_mappings():
         "sglang_profiler::fused_mxfp4_quant_fused_rms_mxfp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "aiter::_fuse_rmsnorm_fp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm": rmsnorm_perf_model_extensions.GroupedGemmaRMSNorm,
+        "sglang_profiler::minimax_m3_rmsnorm_gemma_fused_add_rmsnorm": rmsnorm_perf_model_extensions.sglang_gemma_fused_add_rmsnorm,
         ## Fused RMSNorm + per-group dynamic FP8 quant.
         "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
         "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
@@ -173,8 +183,10 @@ def _get_collective_mappings():
     return {
         "aiter::fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm,
         "aiter::fused_allreduce_rmsnorm_": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
+        "aiter::fused_allreduce_rmsnorm_quant_per_group": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_quant_per_group,
         "sglang_profiler::communication_op_tensor_model_parallel_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
         "vllm::rocm_aiter_fused_allreduce_rmsnorm": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
+        "launcher_shapes::CustomAllreduce_fused_ar_rms": custom_collectives_perf_model_extensions.aiter_fused_allreduce_rmsnorm_,
         "_C_custom_ar::all_reduce": custom_collectives_perf_model_extensions.custom_ar_all_reduce,
         "aiter::reduce_scatter": custom_collectives_perf_model_extensions.aiter_reduce_scatter,
         "aiter::all_gather_reg": custom_collectives_perf_model_extensions.aiter_all_gather_reg,
@@ -219,6 +231,7 @@ def _get_misc_mappings():
         "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": perf_model_extensions.aiter_fused_dynamic_mxfp4_quant_moe_sort_hip,
         "aiter::dynamic_per_group_scaled_quant_fp4": perf_model_extensions.aiter_dynamic_per_group_scaled_quant_fp4,
         "aiter::mhc_post": perf_model_extensions.mhc_post,
+        "sglang_profiler::hc_combine_hc_combine": perf_model_extensions.sglang_hc_combine,
         "sglang_profiler::hc_combine_hc_combine_split": perf_model_extensions.sglang_hc_combine_split,
         "aiter::mhc_pre_gemm_sqrsum": perf_model_extensions.mhc_pre_gemm_sqrsum,
         "aiter::mhc_pre_big_fuse_rmsnorm": perf_model_extensions.mhc_pre_big_fuse_rmsnorm,
@@ -228,6 +241,14 @@ def _get_misc_mappings():
         "_SphericalHarmonics": gsplat_perf_model_extensions.gsplat_spherical_harmonics,
         "_RasterizeToPixels": gsplat_perf_model_extensions.gsplat_rasterize_to_pixels,
         "primus_flux::quantize_mxfp4_h16_dual": primus_flux_perf_model_extensions.quantize_mxfp4_h16_dual,
+        ## Muse-Spark: launcher_shapes:: cpu_ops recorded by the shape profiler.
+        "launcher_shapes::muse_extend_attention": attention_perf_model_extensions.muse_extend,
+        "launcher_shapes::muse_extend_attention_fly": attention_perf_model_extensions.muse_extend_fly,
+        "launcher_shapes::FusedPostNormResidualPreNorm_forward_triton": rmsnorm_perf_model_extensions.fused_norm_residual_triton,
+        "launcher_shapes::bf16_splitk_gemm_partials": perf_model_extensions.bf16_splitk_gemm_partials,
+        "launcher_shapes::compact_a4_experts": moe_perf_model_extensions.compact_a4_experts,
+        # Stage-1 kernel of launcher_shapes::run_a4w4 (moe_flydsl_pseudo_ops.py).
+        "pseudo_op::mfma_moe1_silu_mul": moe_perf_model_extensions.mfma_moe1_silu_mul,
     }
 
 
@@ -265,6 +286,8 @@ def get_pseudo_op_category_only_mappings():
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
         "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::get_mla_metadata_v1": "InferenceAttention",
+        # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
+        "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
         # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
         "aiter::indexer_score_topk": "InferenceAttention",
         # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).

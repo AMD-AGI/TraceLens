@@ -1110,6 +1110,29 @@ class TestTraceCaptureMergeHelpers:
         )
         assert str(tmp_path / entries[3][0]) in capture_map["target_8_FULL"]
 
+    def test_load_capture_folder_keeps_encoder_shards(self, tmp_path):
+        metadata = [
+            {"file": "graph_capture_rank_0.json.gz", "batch_size": 8, "mode": "FULL"},
+            {
+                "file": "graph_capture_rank_0_encoder.json.gz",
+                "batch_size": 512,
+                "mode": "default",
+                "capture_type": "encoder",
+            },
+            {
+                "file": "graph_capture_rank_0_bad.json.gz",
+                "batch_size": 8,
+                "mode": "default",
+            },
+        ]
+        for entry in metadata:
+            (tmp_path / entry["file"]).write_text("")
+        metadata_path = tmp_path / "execution_details.json"
+        metadata_path.write_text(json.dumps(metadata))
+
+        capture_map, _, _ = load_capture_folder(str(tmp_path), str(metadata_path))
+        assert set(capture_map) == {"target_8_FULL", "encoder_512_default"}
+
     def test_align_streams_multistream(self):
         graph_events = [
             {"name": "k1", "args": {"stream": 1}},
