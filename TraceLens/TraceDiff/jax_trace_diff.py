@@ -14,13 +14,7 @@ import pandas as pd
 
 from .jax_alignment import align_anchors, rollup_regions
 from .jax_op_executions import collect_op_executions
-from .jax_report import (
-    build_coverage,
-    build_diff_stats_df,
-    build_summary_df,
-    build_unique_args_df,
-    render_merged_ops,
-)
+from .jax_report import JaxDiffReport
 
 
 class JaxTraceDiff:
@@ -64,6 +58,7 @@ class JaxTraceDiff:
         self.diff_stats_summary_df = pd.DataFrame()
         self.diff_stats_unique_args_summary_df = pd.DataFrame()
         self.coverage = {}
+        self.report = None
 
     @classmethod
     def from_files(cls, baseline_xplane_path, variant_xplane_path, **selection):
@@ -76,18 +71,17 @@ class JaxTraceDiff:
 
     def generate_tracediff_report(self) -> None:
         """Build the result DataFrames in memory; writes no files."""
-        self.diff_stats_df = build_diff_stats_df(self.pairs, self.regions)
-        self.diff_stats_summary_df = build_summary_df(self.diff_stats_df)
-        self.diff_stats_unique_args_summary_df = build_unique_args_df(
-            self.diff_stats_df
+        self.report = JaxDiffReport(
+            self.pairs, self.regions, self.baseline_selection, self.variant_selection
         )
-        self.coverage = build_coverage(
-            self.diff_stats_df, self.baseline_selection, self.variant_selection
-        )
+        self.diff_stats_df = self.report.diff_stats_df
+        self.diff_stats_summary_df = self.report.summary_df
+        self.diff_stats_unique_args_summary_df = self.report.unique_args_df
+        self.coverage = self.report.coverage
 
     def print_tracediff_report_files(self, output_folder: str) -> None:
         """Write the report files to ``output_folder`` (generated on demand)."""
-        if self.diff_stats_df.empty:
+        if self.report is None or self.diff_stats_df.empty:
             self.generate_tracediff_report()
         os.makedirs(output_folder, exist_ok=True)
         self.diff_stats_df.to_csv(
@@ -101,6 +95,6 @@ class JaxTraceDiff:
             index=False,
         )
         with open(os.path.join(output_folder, "merged_ops_output.txt"), "w") as f:
-            f.write(render_merged_ops(self.diff_stats_df))
+            f.write(self.report.merged_ops_text())
         with open(os.path.join(output_folder, "coverage.json"), "w") as f:
             json.dump(self.coverage, f, indent=2, default=str)

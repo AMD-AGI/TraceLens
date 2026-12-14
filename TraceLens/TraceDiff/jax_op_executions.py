@@ -21,7 +21,11 @@ from typing import Dict, List, Optional, Tuple
 from ..TreePerf.tree_perf import JaxTreePerfAnalyzer
 from ..util import TraceEventUtils
 from .jax_collectives import resolve_collectives, trace_scope
-from .jax_command_buffers import AMBIGUOUS, resolve_command_buffers
+from .jax_command_buffers import (
+    AMBIGUOUS,
+    collective_named_by,
+    resolve_command_buffers,
+)
 from .jax_hlo_schedule import read_hlo_schedule
 from .jax_hlo_scopes import find_hlo_proto, read_hlo_op_scopes
 
@@ -30,15 +34,12 @@ logger = logging.getLogger(__name__)
 UNCATEGORIZED_PREFIX = "Uncategorized"
 XLA_CLASS = "XLA"
 GENERIC_COLLECTIVE = "collective"
+# Resolution of a kernel whose op is only partly known (see _resolved_op).
+SHAPE_ONLY = "shape"
+SCOPE_ONLY = "scope"
 _LAYOUT = re.compile(r"\{[^{}]*\}")
-_COLLECTIVES = {
-    "allgather": "all-gather",
-    "reducescatter": "reduce-scatter",
-    "allreduce": "all-reduce",
-    "alltoall": "all-to-all",
-    "collectivepermute": "collective-permute",
-    "broadcast": "broadcast",
-}
+_ARRAY_SHAPE = re.compile(r"[a-z]+\d*\[[\d,]*\]")
+_SCRATCH_DTYPES = ("s8[", "u8[")
 
 
 def op_class_of(kernel_category: Optional[str]) -> str:
@@ -50,20 +51,11 @@ def op_class_of(kernel_category: Optional[str]) -> str:
 
 def collective_type(hlo_op: Optional[str], kernel_name: str) -> str:
     """Collective flavour from the HLO op name, else from the kernel name."""
-    for text in (hlo_op or "", kernel_name):
-        flat = re.sub(r"[-_.\s]", "", text.lower())
-        for key, canonical in _COLLECTIVES.items():
-            if key in flat:
-                return canonical
-    return GENERIC_COLLECTIVE
-
-
-_ARRAY_SHAPE = re.compile(r"[a-z]+\d*\[[\d,]*\]")
-_SCRATCH_DTYPES = ("s8[", "u8[")
-
-
-def _strip_layout(shape) -> str:
-    return _LAYOUT.sub("", str(shape))
+    return (
+        collective_named_by(hlo_op)
+        or collective_named_by(kernel_name)
+        or GENERIC_COLLECTIVE
+    )
 
 
 def _output_shapes(output) -> Tuple[str, ...]:
@@ -73,7 +65,7 @@ def _output_shapes(output) -> Tuple[str, ...]:
     backend tuning choice (32 MiB on one vendor, 64 MiB on another), so it must
     not make the same GEMM look different.
     """
-    shapes = _ARRAY_SHAPE.findall(_strip_layout(output))
+    shapes = _ARRAY_SHAPE.findall(_LAYOUT.sub("", str(output)))
     data = tuple(s for s in shapes if not s.startswith(_SCRATCH_DTYPES))
     return data or tuple(shapes)
 
@@ -85,7 +77,7 @@ def shapes_of(metadata: Optional[dict]) -> Optional[Tuple[tuple, Tuple[str, ...]
     operands = metadata.get("operands") or []
     return (
         _output_shapes(metadata["output"]),
-        tuple(_strip_layout(operand) for operand in operands),
+        tuple(_LAYOUT.sub("", str(operand)) for operand in operands),
     )
 
 
@@ -270,10 +262,6 @@ def _load_scopes(analyzer, module: str, kernels: list):
         read_hlo_op_scopes(proto),
         read_hlo_schedule(proto),
     )
-
-
-SHAPE_ONLY = "shape"
-SCOPE_ONLY = "scope"
 
 
 def _resolved_op(res, event: dict, schedule, ops: dict):

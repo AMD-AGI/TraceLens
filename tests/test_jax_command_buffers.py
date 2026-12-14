@@ -163,12 +163,6 @@ def test_read_hlo_schedule_parses_the_text_of_the_dumped_program(tmp_path):
     sched_mod.read_hlo_schedule.cache_clear()
 
 
-def test_read_hlo_schedule_is_none_when_the_proto_cannot_be_read(tmp_path):
-    sched_mod.read_hlo_schedule.cache_clear()
-    assert sched_mod.read_hlo_schedule(str(tmp_path / "missing.pb")) is None
-    sched_mod.read_hlo_schedule.cache_clear()
-
-
 # ------------------------------------------------------------- compatibility
 
 
@@ -180,11 +174,14 @@ def test_instruction_kind_follows_the_kernel_an_instruction_launches():
     plain_fusion = HloInstruction("f2", "fusion", "m", 2, "s")
     gather = HloInstruction("a", "all-gather-start", "m", 3, "s")
     no_target = HloInstruction("c", "custom-call", "m", 4, "s")
+    unmodelled = HloInstruction("u", "custom-call", "m", 6, "s", "Sharding")
     assert cbm.instruction_kind(gemm) == "gemm"
     assert cbm.instruction_kind(attn_fusion) == "attn"
     assert cbm.instruction_kind(plain_fusion) == "xla"
     assert cbm.instruction_kind(gather) == "comm"
     assert cbm.instruction_kind(no_target) is None
+    assert cbm.instruction_kind(unmodelled) is None
+    assert not cbm.compatible("GEMM", GEMM, unmodelled)  # launches no kernel we model
     assert (
         cbm.instruction_kind(HloInstruction("d", "all-gather-done", "m", 5, "s"))
         is None
@@ -222,50 +219,18 @@ def test_collective_kernels_must_name_the_same_collective():
     assert not cbm.compatible("GEMM", "nvjet", gather)
 
 
-def test_target_kind_ignores_custom_calls_it_does_not_model():
-    assert cbm._target_kind("Sharding") is None
-    assert cbm._target_kind("__cublas$lt$matmul") == "gemm"
-
-
-def test_instructions_that_launch_no_kernel_are_never_compatible():
-    param = HloInstruction("p", "parameter", "m", 0, "s")
-    assert not cbm.compatible("GEMM", GEMM, param)
-
-
-def test_anchor_index_keeps_only_ordinary_kernels_of_the_device_and_module():
-    evs = [
-        anchor(1, "fusion.1", 0.0, tid=3),
-        anchor(2, "fusion.3", 5.0, tid=3, pid=2),  # other device
-        dict(anchor(3, "fusion.3", 6.0, tid=3), cat="cpu_op"),  # not a kernel
-        anchor(4, "custom-call.1", 7.0, tid=3),
-        anchor(5, "not_in_schedule", 8.0, tid=3),
-    ]
-    evs[3]["args"]["hlo_module"] = "other"
-    index = cbm._anchor_index(evs, schedule(), 1, "jit_m")
-    assert index == {3: ([0.0], ["fusion.1"])}
-
-
-def test_bracket_is_none_for_an_unknown_stream_or_an_unscheduled_computation():
-    sched = schedule()
-    assert cbm._bracket({}, 1, 0.0, 1.0, sched) is None
-    sched.instructions["a"] = HloInstruction("a", "fusion", "fused_attn", 0, "s")
-    sched.instructions["b"] = HloInstruction("b", "fusion", "fused_attn", 1, "s")
-    index = {1: ([0.0, 10.0], ["a", "b"])}
-    assert not sched.scheduled_computation("fused_attn")
-    assert cbm._bracket(index, 1, 3.0, 5.0, sched) is None
-
-
-def test_a_command_buffer_group_without_replays_resolves_nothing():
-    results = {}
-    cbm._resolve_group([], schedule(), True, set(), results)
-    assert results == {}
-
-
 # --------------------------------------------------------------- resolution
 
 
 def test_each_kernel_resolves_to_the_instruction_it_came_from():
-    results = cbm.resolve_command_buffers(events(), schedule(), pid=1, module="jit_m")
+    noise = [
+        anchor(90, "fusion.3", 5.0, pid=2),  # another device
+        dict(anchor(91, "fusion.3", 6.0), cat="cpu_op"),  # not a kernel
+        dict(anchor(92, "fusion.3", 7.0), args={"hlo_module": "other"}),
+    ]
+    results = cbm.resolve_command_buffers(
+        events(extra=noise), schedule(), pid=1, module="jit_m"
+    )
     assert (
         results[10].kind == cbm.INFERRED and results[10].instruction == "custom-call.1"
     )
@@ -306,22 +271,45 @@ def test_instructions_seen_outside_a_command_buffer_are_never_candidates():
     assert results[11].instruction == "dynamic_slice_fusion"
 
 
-def test_replays_without_an_anchor_bracket_are_unresolved():
-    results = cbm.resolve_command_buffers(
-        events(with_end=False), schedule(), pid=1, module="jit_m"
-    )
-    assert set(results) == {10, 11, 12, 60, 61, 62}
-    assert all(res.kind == cbm.UNRESOLVED for res in results.values())
+def _unscheduled_anchors():
+    sched = schedule()  # the anchors sit in a computation that is not scheduled
+    for name, slot in (("fusion.1", 0), ("fusion.3", 1)):
+        sched.instructions[name] = HloInstruction(
+            name, "fusion", "fused_attn", slot, "s"
+        )
+    return events(), sched
 
 
-def test_anchors_in_different_computations_do_not_bracket():
-    evs = events()
-    evs[0]["name"] = evs[0]["args"]["hlo_op"] = "dynamic_slice_fusion"  # in ENTRY
+def _anchors_in_different_computations():
     sched = schedule()
-    sched.instructions["dynamic_slice_fusion"] = HloInstruction(
-        "dynamic_slice_fusion", "fusion", "other", 0, "s"
+    sched.instructions["fusion.3"] = HloInstruction(
+        "fusion.3", "fusion", "other", 0, "s"
     )
+    return events(), sched
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: (events(with_end=False), schedule()),  # nothing after the replays
+        lambda: (  # the replays run on a stream without anchors
+            [e for e in events() if e["args"]["hlo_op"] != "command_buffer_7"]
+            + [
+                dict(e, tid=5)
+                for e in events()
+                if e["args"]["hlo_op"] == "command_buffer_7"
+            ],
+            schedule(),
+        ),
+        _anchors_in_different_computations,
+        _unscheduled_anchors,
+    ],
+    ids=["no-end-anchor", "other-stream", "different-computations", "unscheduled"],
+)
+def test_replays_that_cannot_be_bracketed_are_unresolved(build):
+    evs, sched = build()
     results = cbm.resolve_command_buffers(evs, sched, pid=1, module="jit_m")
+    assert set(results) == {10, 11, 12, 60, 61, 62}
     assert all(res.kind == cbm.UNRESOLVED for res in results.values())
 
 

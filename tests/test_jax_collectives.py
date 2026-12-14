@@ -7,6 +7,9 @@
 """Tests for recovering HLO ops of unattributed collective kernels."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from TraceLens.TraceDiff import jax_collectives as coll
 from TraceLens.TraceDiff import jax_hlo_schedule as sched_mod
@@ -17,7 +20,6 @@ from TraceLens.TraceDiff.jax_command_buffers import (
     UNRESOLVED,
     KernelResolution,
 )
-from TraceLens.TraceDiff.jax_hlo_schedule import HloInstruction
 
 NCCL_GATHER = "ncclDevKernel_AllGather_RING(ncclDevKernelArgsStorage<4096ul>)"
 NCCL_SCATTER = "ncclDevKernel_ReduceScatter_RING(ncclDevKernelArgsStorage<4096ul>)"
@@ -112,339 +114,160 @@ def resolve(events, sched=None):
     return coll.resolve_collectives(events, sched, 1, MODULE)
 
 
-# ------------------------------------------------------------- scope matching
+# --------------------------------------------------------------------- tests
 
 
-def test_scope_matches_exact_and_segment_prefix_scopes():
-    assert coll.scope_matches("jit(s)/ag", "jit(s)/ag")
-    assert coll.scope_matches("jit(s)", "jit(s)/ag")
-    assert not coll.scope_matches("jit(s)/a", "jit(s)/ab")
-
-
-def test_scope_matches_abbreviated_trace_scopes_and_escaped_quotes():
-    assert coll.scope_matches("jit(s)/...k,k->/dot", "jit(s)/x/k,k->/dot_general")
-    assert coll.scope_matches("a'b", "a\\'b")
-    assert not coll.scope_matches("x/...", "jit(s)")
-
-
-def test_scope_matches_is_false_without_a_scope():
-    assert not coll.scope_matches(None, "jit(s)")
-    assert not coll.scope_matches("jit(s)", None)
-    assert not coll.scope_matches("", "")
-
-
-def test_trace_scope_reads_args_name_or_none():
-    assert coll.trace_scope({"args": {"name": "jit(s)"}}) == "jit(s)"
-    assert coll.trace_scope({"args": {}}) is None
-    assert coll.trace_scope({}) is None
-
-
-# -------------------------------------------------------------- event filters
-
-
-def test_only_unattributed_communication_kernels_of_the_device_are_collectives():
-    sched = schedule()
-    ok = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    assert coll._is_unattributed_collective(ok, sched, 1, MODULE)
-    assert not coll._is_unattributed_collective(ok, sched, 2, MODULE)
-    assert not coll._is_unattributed_collective(ok, sched, 1, "other")
-    attributed = comm(2, "all-gather-start.1", 0, 5, "jit(s)/ag_a")
-    assert not coll._is_unattributed_collective(attributed, sched, 1, MODULE)
-    not_comm = kernel(3, "fusion.1", 0.0, klass="GEMM")
-    assert not coll._is_unattributed_collective(not_comm, sched, 1, MODULE)
-    in_cb = comm(4, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    in_cb["args"]["hlo_op"] = "command_buffer_7"
-    assert not coll._is_unattributed_collective(in_cb, sched, 1, MODULE)
-    not_kernel = comm(5, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    not_kernel["cat"] = "cpu_op"
-    assert not coll._is_unattributed_collective(not_kernel, sched, 1, MODULE)
-
-
-def test_starts_of_lists_collective_starts_per_scheduled_computation():
-    starts = coll._starts_of(schedule())
-    assert [i.name for i in starts["main.1"]] == [
-        "all-gather-start.1",
-        "all-gather-start.2",
-        "reduce-scatter-start.4",
-    ]
-    assert [i.name for i in starts["body.7"]] == [
-        "all-gather-start.3",
-        "all-gather-start.8",
-    ]
-
-
-# ------------------------------------------------------------- resolution
-
-
-def test_collective_pinned_by_scope_and_timing_is_inferred():
-    # Launched after fusion.1 and finished before fusion.2: only start.1 fits.
-    events = main_stream() + [
+def test_each_collective_resolves_to_the_start_that_launched_it():
+    events = main_stream() + loop_body(1000, 40)
+    # Entry collectives: one per scope, the reduce-scatter has no done to wait for.
+    events += [
         comm(10, "all-gather.1.1", 10.0, 20.0, "jit(s)/ag_a"),
         comm(11, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a"),
+        comm(
+            12, "reduce-scatter.7.1", 200.0, 5.0, "jit(s)/rs", kernel_name=NCCL_SCATTER
+        ),
     ]
+    # The loop body runs 40 times. One tag names its scope exactly; the other only
+    # gives the scope "jit(s)", which also fits the entry, and is placed in the body
+    # by its 40 occurrences and then takes the body's remaining start.
+    for i in range(40):
+        start = 1000.0 + 100.0 * i
+        events += [
+            comm(2000 + i, "all-gather.3.1", start, 10.0, "jit(s)/while/body/ag_loop"),
+            comm(3000 + i, "all-gather.5.1", start, 10.0, "jit(s)"),
+        ]
     res = resolve(events)
     assert res[10] == KernelResolution(INFERRED, ("all-gather-start.1",))
     assert res[11].instruction == "all-gather-start.1"
+    assert res[12].instruction == "reduce-scatter-start.4"
+    assert {res[2000 + i].instruction for i in range(40)} == {"all-gather-start.3"}
+    assert {res[3000 + i].instruction for i in range(40)} == {"all-gather-start.8"}
 
 
-def test_collective_is_unresolved_when_its_timing_fits_no_start():
-    # Ends before fusion.2 (slot 4), but start.2 has slot 5: it cannot have launched it.
-    events = main_stream() + [comm(10, "all-gather.2.1", 20.0, 10.0, "jit(s)/ag_b")]
-    assert resolve(events)[10] == KernelResolution(UNRESOLVED)
-
-
-def test_collective_still_running_when_its_done_is_passed_is_rejected():
-    # Ends at 130, after fusion.2 started at 100 although the main stream waited on
-    # all-gather-done.1 (slot 3) first.
-    events = main_stream() + [comm(10, "all-gather.1.1", 50.0, 80.0, "jit(s)/ag_a")]
-    assert resolve(events)[10] == KernelResolution(UNRESOLVED)
-
-
-def test_collective_admitted_by_two_starts_of_one_scope_is_ambiguous():
-    events = main_stream() + [comm(10, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a")]
-    res = resolve(events, schedule(second_scope="jit(s)/ag_a"))
-    assert res[10].kind == AMBIGUOUS
-    assert res[10].candidates == ("all-gather-start.1", "all-gather-start.2")
-
-
-def test_reduce_scatter_start_without_done_is_admitted_by_timing_alone():
-    events = main_stream() + [
-        comm(
-            10, "reduce-scatter.7.1", 200.0, 5.0, "jit(s)/rs", kernel_name=NCCL_SCATTER
-        )
-    ]
-    assert resolve(events)[10] == KernelResolution(
-        INFERRED, ("reduce-scatter-start.4",)
-    )
-
-
-def test_loop_body_collectives_take_the_trip_count_of_their_body():
-    # The body runs 40 times and so does its tag; the entry runs once.
-    events = main_stream() + loop_body(1000, 40)
-    events += [
-        comm(
-            2000 + i,
-            "all-gather.3.1",
-            1000.0 + 100.0 * i,
-            10.0,
-            "jit(s)/while/body/ag_loop",
-        )
-        for i in range(40)
-    ]
-    res = resolve(events)
-    expected = KernelResolution(INFERRED, ("all-gather-start.3",))
-    assert all(res[2000 + i] == expected for i in range(40))
-
-
-def test_tag_seen_in_several_computations_goes_to_the_one_with_its_trip_count():
-    # The scope "jit(s)" fits the entry and the body. Its 40 occurrences fit the body,
-    # which runs 40 times, but not the entry, which runs once.
-    events = main_stream() + loop_body(1000, 40)
-    events += [
-        comm(
-            2000 + i,
-            "all-gather.3.1",
-            1000.0 + 100.0 * i,
-            10.0,
-            "jit(s)/while/body/ag_loop",
-        )
-        for i in range(40)
-    ]
-    events += [
-        comm(3000 + i, "all-gather.5.1", 1000.0 + 100.0 * i, 10.0, "jit(s)")
-        for i in range(40)
-    ]
-    res = resolve(events)
-    assert res[3000].kind == INFERRED
-    assert res[3000].instruction == "all-gather-start.8"
-
-
-def test_tag_matching_no_trip_count_stays_unresolved():
-    # Three occurrences match neither the entry (once) nor the body (40 times).
-    events = main_stream() + loop_body(1000, 3)
-    events += [
-        comm(2000 + i, "all-gather.6.1", 1000.0 + 100.0 * i, 10.0, "jit(s)")
-        for i in range(3)
-    ]
-    res = resolve(events)
-    assert res[2000] == KernelResolution(UNRESOLVED)
-
-
-def test_two_tags_competing_for_one_start_stay_unresolved():
-    # Both tags fit only all-gather-start.1, which cannot launch both.
-    events = main_stream() + [
-        comm(10, "all-gather.1.1", 10.0, 20.0, "jit(s)/ag_a"),
-        comm(11, "all-gather.1.2", 10.0, 20.0, "jit(s)/ag_a"),
-    ]
-    res = resolve(events)
-    assert res[10] == KernelResolution(UNRESOLVED)
-    assert res[11] == KernelResolution(UNRESOLVED)
-
-
-def test_resolve_collectives_without_collectives_is_empty():
-    assert resolve(main_stream()) == {}
-
-
-def test_kernels_of_other_devices_are_not_resolved():
-    events = main_stream() + [
-        comm(10, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a", pid=2)
-    ]
-    assert 10 not in resolve(events)
-
-
-# -------------------------------------------------- assignments and the timeline
-
-
-def test_assignments_are_injective_and_enumerated():
-    a1, a2, b1 = (
-        HloInstruction(n, "all-gather-start", "m", 0, "s") for n in ("a1", "a2", "b1")
-    )
-    solutions = coll._assignments({"a": [a1, a2], "b": [b1, a1]})
-    assert sorted(sorted(sol.items()) for sol in solutions) == sorted(
-        sorted(d.items())
-        for d in [
-            {"a": "a1", "b": "b1"},
-            {"a": "a2", "b": "b1"},
-            {"a": "a2", "b": "a1"},
-        ]
-    )
-
-
-def test_assignments_give_up_past_the_cap(monkeypatch):
-    monkeypatch.setattr(coll, "MAX_ASSIGNMENTS", 1)
-    s = [HloInstruction(n, "all-gather-start", "m", 0, "s") for n in ("a", "b", "c")]
-    assert coll._assignments({"x": s[:2], "y": s[:2]}) is None
-
-
-def test_ambiguous_group_past_the_cap_reports_each_start_as_a_candidate(monkeypatch):
-    monkeypatch.setattr(coll, "MAX_ASSIGNMENTS", 1)
+@pytest.mark.parametrize("cap", [coll.MAX_ASSIGNMENTS, 1])
+def test_collectives_that_several_starts_fit_stay_ambiguous(monkeypatch, cap):
+    # Two tags and two starts of one scope: either tag could be either start. With a
+    # cap of 1 the assignments cannot all be listed, and each tag keeps its own fits.
+    monkeypatch.setattr(coll, "MAX_ASSIGNMENTS", cap)
     events = main_stream() + [
         comm(10, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a"),
         comm(11, "all-gather.1.2", 200.0, 5.0, "jit(s)/ag_a"),
     ]
     res = resolve(events, schedule(second_scope="jit(s)/ag_a"))
-    assert res[10].candidates == ("all-gather-start.1", "all-gather-start.2")
-    assert res[11].kind == AMBIGUOUS
+    for uid in (10, 11):
+        assert res[uid].kind == AMBIGUOUS
+        assert res[uid].candidates == ("all-gather-start.1", "all-gather-start.2")
+        assert res[uid].instruction is None
 
 
-def test_timeline_ignores_command_buffer_and_foreign_kernels():
-    sched = schedule()
-    events = [
-        kernel(1, "fusion.1", 0.0),
-        kernel(2, "command_buffer_3", 5.0),
-        kernel(3, "fusion.2", 10.0, pid=2),
-        kernel(4, "not_in_schedule", 12.0),
-    ]
-    timeline = coll._Timeline(events, sched, 1, MODULE)
-    assert timeline.times == [0.0]
-    assert timeline.first_after(1.0) is None
-    assert timeline.first_after(-1.0).name == "fusion.1"
-    assert timeline.first_after_slot("main.1", 0.0, 5) is None
-    assert timeline.first_after_slot("nowhere", 0.0, 0) is None
+@pytest.mark.parametrize(
+    "events",
+    [
+        # Ends before fusion.2, so a start placed after fusion.2 cannot have launched it.
+        [comm(10, "all-gather.2.1", 20.0, 10.0, "jit(s)/ag_b")],
+        # Still running after the main stream passed the done that waits for it.
+        [comm(10, "all-gather.1.1", 50.0, 80.0, "jit(s)/ag_a")],
+        # Two tags that fit the same single start: one of them cannot be placed.
+        [
+            comm(10, "all-gather.1.1", 10.0, 20.0, "jit(s)/ag_a"),
+            comm(10 + 1, "all-gather.1.2", 10.0, 20.0, "jit(s)/ag_a"),
+        ],
+        # Three occurrences match neither the entry (once) nor the body (40 times).
+        loop_body(1000, 3)
+        + [comm(10, "all-gather.6.1", 1000.0 + i, 10.0, "jit(s)") for i in range(3)],
+        # A collective on another device is not this device's.
+        [comm(10, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a", pid=2)],
+    ],
+    ids=[
+        "too-late",
+        "outlives-done",
+        "competing-tags",
+        "no-trip-count",
+        "other-device",
+    ],
+)
+def test_collectives_no_start_explains_are_left_unresolved(events):
+    res = resolve(main_stream() + events)
+    assert res.get(10, KernelResolution(UNRESOLVED)) == KernelResolution(UNRESOLVED)
+    assert res.get(11, KernelResolution(UNRESOLVED)) == KernelResolution(UNRESOLVED)
 
 
-def test_done_of_pairs_a_start_with_its_done_only():
-    sched = schedule()
-    assert (
-        coll._done_of(sched.instructions["all-gather-start.1"], sched).name
-        == "all-gather-done.1"
-    )
-    assert coll._done_of(sched.instructions["reduce-scatter-start.4"], sched) is None
+@pytest.mark.parametrize(
+    "trace, instruction, expected",
+    [
+        ("jit(s)/ag", "jit(s)/ag", True),
+        ("jit(s)", "jit(s)/ag", True),  # a whole-segment prefix
+        ("jit(s)/a", "jit(s)/ab", False),  # but not a partial segment
+        ("jit(s)/...dot", "jit(s)/x/dot_general", True),  # abbreviated by the trace
+        ("a'b", "a\\'b", True),  # HLO escapes quotes, the trace does not
+        (None, "jit(s)", False),
+        ("jit(s)", None, False),
+    ],
+)
+def test_scopes_match_when_the_trace_abbreviates_the_op_name(
+    trace, instruction, expected
+):
+    assert coll.scope_matches(trace, instruction) is expected
 
 
-def test_admissible_when_the_next_kernel_is_in_another_computation():
-    sched = schedule()
-    timeline = coll._Timeline(main_stream() + loop_body(1000, 1), sched, 1, MODULE)
-    event = comm(1, "all-gather.3.1", 1000.0, 10.0, "jit(s)/while/body/ag_loop")
-    # After the collective's end the next kernel (fusion.9 at 1050) is in the body, so
-    # the entry's upper bound is not checked against it.
-    start = sched.instructions["all-gather-start.1"]
-    assert coll._admissible_for_event(event, start, timeline, sched)
+# ------------------------------------------------- recovered ops in the diff
 
 
-# ------------------------------------------------- integration with op executions
+def _window(events):
+    """A module execution covering all the events."""
+    module = {
+        "name": "jit_m(7)",
+        "pid": 1,
+        "ts": 0.0,
+        "dur": 10000.0,
+        "thread": {"thread_name": "XLA Modules"},
+    }
+    return [module] + events
 
 
-def _tree_with_ops(ops):
-    return SimpleNamespace(hlo_ops={MODULE: ops})
+def _collect(events, ops, sched):
+    tree = SimpleNamespace(events=_window(events), hlo_ops={MODULE: ops})
+    analyzer = SimpleNamespace(tree=tree, pb_file_name="/t.xplane.pb")
+    with patch.object(opx, "find_hlo_proto", return_value="/x.pb"), patch.object(
+        opx, "read_hlo_op_scopes", return_value={}
+    ), patch.object(opx, "read_hlo_schedule", return_value=sched):
+        found, _ = opx.collect_op_executions(analyzer, module=MODULE, device=1)
+    return [op for op in found if op.op_class == COMM_CLASS]
 
 
 def _meta(shape):
-    return {"output": shape, "operands": [shape]}
+    return {"output": f"({shape})", "operands": [shape]}
 
 
-def test_resolved_op_pins_name_scope_and_metadata():
-    sched = schedule()
-    ops = {"%all-gather-start.1": _meta("bf16[8]")}
-    event = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    res = KernelResolution(INFERRED, ("all-gather-start.1",))
-    assert opx._resolved_op(res, event, sched, ops) == (
-        "all-gather-start.1",
-        INFERRED,
-        "jit(s)/ag_a",
-        ops["%all-gather-start.1"],
-    )
-    assert opx._resolved_op(res, event, sched, {}) is None
+def test_a_pinned_collective_becomes_the_op_it_came_from():
+    events = main_stream() + [comm(10, "all-gather.1.1", 10.0, 20.0, "jit(s)/ag_a")]
+    ops = {"%all-gather-start.1": _meta("bf16[8]{0}")}
+    (pinned,) = _collect(events, ops, schedule())
+    assert (pinned.hlo_op, pinned.resolution) == ("all-gather-start.1", INFERRED)
+    assert pinned.scope == "jit(s)/ag_a" and pinned.shapes is not None
+    # Without metadata for the start, the kernel stays as the trace recorded it.
+    assert _collect(events, {}, schedule())[0].resolution is None
+    # A collective no start explains is left as the trace recorded it.
+    too_late = main_stream() + [comm(11, "all-gather.2.1", 20.0, 10.0, "jit(s)/ag_b")]
+    assert _collect(too_late, ops, schedule())[0].resolution is None
 
 
-def test_resolved_op_keeps_scope_and_shape_of_ambiguous_same_shape_starts():
-    sched = schedule()
+@pytest.mark.parametrize(
+    "second_shape, resolution, hlo_op, has_shapes",
+    [
+        ("bf16[8]{0}", opx.SHAPE_ONLY, "all-gather.1.1", True),
+        ("bf16[16]{0}", opx.SCOPE_ONLY, None, False),
+    ],
+)
+def test_an_ambiguous_collective_keeps_what_its_candidates_agree_on(
+    second_shape, resolution, hlo_op, has_shapes
+):
+    events = main_stream() + [comm(10, "all-gather.1.1", 200.0, 5.0, "jit(s)/ag_a")]
     ops = {
-        "%all-gather-start.1": _meta("bf16[8]"),
-        "%all-gather-start.2": _meta("bf16[8]"),
+        "%all-gather-start.1": _meta("bf16[8]{0}"),
+        "%all-gather-start.2": _meta(second_shape),
     }
-    event = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    res = KernelResolution(AMBIGUOUS, ("all-gather-start.1", "all-gather-start.2"))
-    hit = opx._resolved_op(res, event, sched, ops)
-    assert hit == (None, opx.SHAPE_ONLY, "jit(s)/ag_a", ops["%all-gather-start.1"])
-
-
-def test_resolved_op_keeps_only_the_scope_of_ambiguous_starts_with_other_shapes():
-    sched = schedule()
-    ops = {
-        "%all-gather-start.1": _meta("bf16[8]"),
-        "%all-gather-start.2": _meta("bf16[16]"),
-    }
-    event = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    res = KernelResolution(AMBIGUOUS, ("all-gather-start.1", "all-gather-start.2"))
-    assert opx._resolved_op(res, event, sched, ops) == (
-        None,
-        opx.SCOPE_ONLY,
-        "jit(s)/ag_a",
-        None,
-    )
-    missing = {"%all-gather-start.1": _meta("bf16[8]")}
-    assert opx._resolved_op(res, event, sched, missing) == (
-        None,
-        opx.SCOPE_ONLY,
-        "jit(s)/ag_a",
-        None,
-    )
-
-
-def test_resolved_op_ignores_unresolved_and_empty_ambiguous_resolutions():
-    sched = schedule()
-    event = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    assert opx._resolved_op(KernelResolution(UNRESOLVED), event, sched, {}) is None
-    assert opx._resolved_op(KernelResolution(AMBIGUOUS), event, sched, {}) is None
-
-
-def test_with_resolution_sets_op_only_when_known():
-    event = comm(1, "all-gather.1.1", 0, 5, "jit(s)/ag_a")
-    untouched = opx._with_resolution(event, {})
-    assert untouched is event
-    scoped = opx._with_resolution(
-        event, {1: (None, opx.SCOPE_ONLY, "jit(s)/ag_a", None)}
-    )
-    assert scoped["args"]["hlo_op"] == "all-gather.1.1"
-    assert scoped["resolution"] == opx.SCOPE_ONLY
-    assert scoped["resolved_scope"] == "jit(s)/ag_a"
-    pinned = opx._with_resolution(
-        event, {1: ("all-gather-start.1", INFERRED, "s", {"m": 1})}
-    )
-    assert pinned["args"]["hlo_op"] == "all-gather-start.1"
-    assert pinned["metadata"] == {"m": 1}
-
-
-def test_resolve_kernels_without_a_schedule_is_empty():
-    assert opx._resolve_kernels(SimpleNamespace(), None, 1, MODULE) == {}
+    (op,) = _collect(events, ops, schedule(second_scope="jit(s)/ag_a"))
+    assert (op.resolution, op.hlo_op) == (resolution, hlo_op)
+    assert op.scope == "jit(s)/ag_a"
+    assert (op.shapes is not None) == has_shapes

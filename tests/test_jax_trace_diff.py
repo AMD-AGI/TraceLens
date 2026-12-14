@@ -237,6 +237,7 @@ def test_op_class_and_collective_type():
     assert opx.op_class_of("Uncategorized Events/XLA") == opx.XLA_CLASS
     assert opx.op_class_of("GEMM") == "GEMM"
     assert opx.collective_type("all-gather.3", "x") == "all-gather"
+    assert opx.collective_type("all-to-all-start.1", "x") == "all-to-all"
     assert (
         opx.collective_type(None, "ncclDevKernel_ReduceScatter_RING")
         == "reduce-scatter"
@@ -641,13 +642,24 @@ def test_print_report_files_writes_every_output(tmp_path):
     assert "=" in text and ">" in text
 
 
-def test_report_builders_handle_empty_input():
-    empty = pd.DataFrame()
-    assert jax_report.build_diff_stats_df([], []).empty
-    assert jax_report.build_summary_df(empty).empty
-    assert jax_report.build_unique_args_df(empty).empty
-    assert jax_report._text(None) == "-" and jax_report._text(float("nan")) == "-"
-    assert jax_report._speedup(1.0, 0.0) != jax_report._speedup(1.0, 0.0)  # nan
+def test_report_of_an_empty_diff_is_empty():
+    selection = SimpleNamespace(
+        module="m",
+        device=1,
+        step=0,
+        n_steps=1,
+        program_id=None,
+        kernel_time_us=0.0,
+        attributed_time_us=0.0,
+        scoped_time_us=0.0,
+    )
+    report = jax_report.JaxDiffReport([], [], selection, selection)
+    assert report.diff_stats_df.empty
+    assert report.summary_df.empty and report.unique_args_df.empty
+    assert report.coverage["baseline"]["pct_matched_one_to_one"] == 0
+    assert report.merged_ops_text().count("\n") == 1  # the header only
+    speedup = jax_report.JaxDiffReport._speedup(1.0, 0.0)
+    assert speedup != speedup  # nan
 
 
 def test_from_files_builds_both_analyzers():

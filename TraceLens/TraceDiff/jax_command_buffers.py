@@ -38,6 +38,7 @@ candidate remains), ``ambiguous`` (several remain, all listed), or
 
 import bisect
 import collections
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -47,18 +48,17 @@ COMMAND_BUFFER_PREFIX = "command_buffer"
 EXACT, INFERRED, AMBIGUOUS, UNRESOLVED = "exact", "inferred", "ambiguous", "unresolved"
 USABLE_KINDS = (EXACT, INFERRED)
 
-_COLLECTIVE_OPCODES = (
-    "all-gather",
-    "reduce-scatter",
-    "all-reduce",
-    "collective-permute",
-)
-# NCCL kernel names that say which collective they implement.
-_COLLECTIVE_KERNEL_NAMES = {
+# The collectives we tell apart: the name an HLO op or an NCCL/RCCL kernel carries
+# (lowercase, without separators) -> the HLO opcode of that collective.
+COLLECTIVE_KEYS = {
     "allgather": "all-gather",
     "reducescatter": "reduce-scatter",
     "allreduce": "all-reduce",
+    "alltoall": "all-to-all",
+    "collectivepermute": "collective-permute",
+    "collectivebroadcast": "collective-broadcast",
 }
+_COLLECTIVE_OPCODES = tuple(COLLECTIVE_KEYS.values())
 
 
 @dataclass(frozen=True)
@@ -129,7 +129,7 @@ def compatible(
         return False
     got = kernel_kind(kernel_class)
     if kind == "comm":
-        wanted = _collective_named_by(kernel_name)
+        wanted = collective_named_by(kernel_name)
         return got == "comm" and (wanted is None or ins.opcode.startswith(wanted))
     if got == kind:
         return True
@@ -138,9 +138,10 @@ def compatible(
     return got == "xla" and ins.opcode == "fusion" and ins.body_target is not None
 
 
-def _collective_named_by(kernel_name: str) -> Optional[str]:
-    flat = kernel_name.lower().replace("_", "")
-    for key, opcode in _COLLECTIVE_KERNEL_NAMES.items():
+def collective_named_by(text: Optional[str]) -> Optional[str]:
+    """The HLO collective opcode an op or kernel name says it is, if it says."""
+    flat = re.sub(r"[-_.\s]", "", (text or "").lower())
+    for key, opcode in COLLECTIVE_KEYS.items():
         if key in flat:
             return opcode
     return None
@@ -307,17 +308,14 @@ def _resolve_group(
     replays, schedule: HloSchedule, use_names: bool, outside: Set[str], results
 ):
     """Intersect the candidates of one command buffer across its replays."""
-    per_index: Optional[List[Set[str]]] = None
-    exact_per_index: List[Optional[str]] = []
-    for kernels, window in replays:
-        sets, exact = replay_candidates(kernels, schedule, window, use_names, outside)
-        if per_index is None:
-            per_index = [set(s) for s in sets]
-            exact_per_index = list(exact)
-        else:
-            per_index = [a & b for a, b in zip(per_index, sets)]
-    if per_index is None:
-        return
+    (first, first_window), *others = replays
+    sets, exact_per_index = replay_candidates(
+        first, schedule, first_window, use_names, outside
+    )
+    per_index: List[Set[str]] = [set(s) for s in sets]
+    for kernels, window in others:
+        sets, _ = replay_candidates(kernels, schedule, window, use_names, outside)
+        per_index = [a & b for a, b in zip(per_index, sets)]
     for j, cands in enumerate(per_index):
         for kernels, _ in replays:
             event = kernels[j]
