@@ -533,7 +533,9 @@ def test_sole_bwd_helper_does_not_borrow_bwd_metrics():
         "Concrete Inputs": [],
     }
     df, analyzer = _build_sole_bwd_rows(
-        "flash_attn::_flash_attn_backward", fa_bwd_args, helper_name="aten::masked_fill_"
+        "flash_attn::_flash_attn_backward",
+        fa_bwd_args,
+        helper_name="aten::masked_fill_",
     )
     _assert_every_kernel_accounted_once(df, analyzer)
     rows = {r["name"]: r for _, r in df.iterrows()}
