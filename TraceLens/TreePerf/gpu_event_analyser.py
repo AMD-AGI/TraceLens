@@ -422,7 +422,9 @@ class JaxGPUEventAnalyser(GPUEventAnalyser):
             gpu_pid=gpu_pid, event_filter=event_filter
         )
         GPUEventAnalyser.verify_dict_gpu_event_lists(dict_gpu_event_lists)
-        return GPUEventAnalyser.compute_metrics_dict(dict_gpu_event_lists)
+        return GPUEventAnalyser.compute_metrics_dict(
+            dict_gpu_event_lists, micro_idle_thresh_us
+        )
 
     def get_breakdown_df_multigpu(self, event_filter=None):
         dict_gpu_event_lists = self.get_gpu_event_lists(event_filter=event_filter)
@@ -439,12 +441,16 @@ class JaxGPUEventAnalyser(GPUEventAnalyser):
             )
         return gpu_frames
 
-    def comput_metrics_multigpu(self, gpu_pid=None, event_filter=None):
+    def comput_metrics_multigpu(
+        self, gpu_pid=None, event_filter=None, micro_idle_thresh_us=None
+    ):
         list_pids = [gpu_pid] if gpu_pid else self.gpu_pids
         return_dict = {}
         for pid in list_pids:
             return_dict[pid] = self.compute_metrics(
-                gpu_pid=pid, event_filter=event_filter
+                gpu_pid=pid,
+                event_filter=event_filter,
+                micro_idle_thresh_us=micro_idle_thresh_us,
             )
         return return_dict
 
@@ -476,7 +482,9 @@ class JaxGPUEventAnalyser(GPUEventAnalyser):
         Similar to get_breakdown_df_multigpu but returns a dataframe for output.
         """
         gpu_metrics = self.comput_metrics_multigpu(
-            gpu_pid=gpu_pid, event_filter=event_filter
+            gpu_pid=gpu_pid,
+            event_filter=event_filter,
+            micro_idle_thresh_us=micro_idle_thresh_us,
         )
         list_dfs = []
         for _pid, cur_metric in gpu_metrics.items():
