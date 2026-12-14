@@ -11,7 +11,7 @@ aiter custom all-reduce needs peer-mapped buffers from every rank, and its
 decode kernel spins until the other ranks write. So these harnesses run one
 process per GPU under ``torchrun`` (the validator passes ``--world_size``),
 build the TP group the way the SGLang server does, and time the call on every
-rank. The validator reads the rocprofv3 output of rank 0 only.
+rank. The validator reads the rocprofv3 output of the fastest rank.
 """
 
 from ._dtypes import resolve_dtype as _resolve_dtype

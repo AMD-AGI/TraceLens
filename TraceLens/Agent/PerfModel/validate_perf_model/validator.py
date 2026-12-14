@@ -299,37 +299,11 @@ def _multirank_command(
     ]
 
 
-def run_rocprofv3(
-    rocprofv3_path,
-    rocprof_args,
-    csv_suffix,
-    runner_argv,
-    out_name,
-    out_dir,
-    timeout,
-    rank=0,
-):
-    """Run ``runner_argv`` under rocprofv3 and return the CSV it writes.
+def _run_logged(cmd, env, out_dir, out_name, timeout):
+    """Run ``cmd``, write its stdout/stderr logs and return their two paths.
 
-    ``rocprof_args`` select the collection mode and the CSV is the file ending
-    in ``csv_suffix``. For a multi-GPU runner (``--world_size`` > 1) the CSV is
-    the one of ``rank``. Raises RuntimeError on a timeout or a non-zero exit,
-    and FileNotFoundError when no such CSV is written.
+    Raises RuntimeError on a timeout or a non-zero exit.
     """
-    out_dir = os.path.abspath(out_dir)
-    result_dir = os.path.join(out_dir, out_name)
-    os.makedirs(result_dir, exist_ok=True)
-    world_size = _world_size_of(runner_argv)
-    if world_size > 1:
-        cmd = _multirank_command(
-            rocprof_args, out_name, runner_argv, world_size, rocprofv3_path, result_dir
-        )
-        csv_root = os.path.join(result_dir, f"rank_{rank}")
-    else:
-        cmd = _rocprof_command(
-            rocprofv3_path, rocprof_args, out_name, runner_argv, result_dir
-        )
-        csv_root = result_dir
     stdout_log = os.path.join(out_dir, f"{out_name}_stdout.log")
     stderr_log = os.path.join(out_dir, f"{out_name}_stderr.log")
     print(f'\n{"============================================================"}')
@@ -337,11 +311,6 @@ def run_rocprofv3(
     print(f"Logs:    {stdout_log}\n         {stderr_log}")
     print(f"Timeout: {timeout}s")
     print(f'{"============================================================"}')
-    env = {
-        **_rocprof_env(out_dir),
-        "TL_ROCPROF": rocprofv3_path,
-        "TL_RESULT_DIR": result_dir,
-    }
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -373,6 +342,46 @@ def run_rocprofv3(
         raise RuntimeError(
             f"rocprofv3 failed with exit code {proc.returncode}. Check logs:\n  {stdout_log}\n  {stderr_log}"
         )
+    return stdout_log, stderr_log
+
+
+def run_rocprofv3(
+    rocprofv3_path,
+    rocprof_args,
+    csv_suffix,
+    runner_argv,
+    out_name,
+    out_dir,
+    timeout,
+    rank=0,
+):
+    """Run ``runner_argv`` under rocprofv3 and return the CSV it writes.
+
+    ``rocprof_args`` select the collection mode and the CSV is the file ending
+    in ``csv_suffix``. For a multi-GPU runner (``--world_size`` > 1) the CSV is
+    the one of ``rank``. Raises RuntimeError on a timeout or a non-zero exit,
+    and FileNotFoundError when no such CSV is written.
+    """
+    out_dir = os.path.abspath(out_dir)
+    result_dir = os.path.join(out_dir, out_name)
+    os.makedirs(result_dir, exist_ok=True)
+    world_size = _world_size_of(runner_argv)
+    if world_size > 1:
+        cmd = _multirank_command(
+            rocprof_args, out_name, runner_argv, world_size, rocprofv3_path, result_dir
+        )
+        csv_root = os.path.join(result_dir, f"rank_{rank}")
+    else:
+        cmd = _rocprof_command(
+            rocprofv3_path, rocprof_args, out_name, runner_argv, result_dir
+        )
+        csv_root = result_dir
+    env = {
+        **_rocprof_env(out_dir),
+        "TL_ROCPROF": rocprofv3_path,
+        "TL_RESULT_DIR": result_dir,
+    }
+    stdout_log, stderr_log = _run_logged(cmd, env, out_dir, out_name, timeout)
     csv_path = _find_csv(
         os.path.join(csv_root, f"{out_name}_{csv_suffix}"), csv_root, csv_suffix
     )
