@@ -929,13 +929,17 @@ class gemm_a16w16_asm(gemm_a16w16_atomic_):
     output Y all BF16/FP16.
 
     The ASM kernel has a distinct argument layout from the Triton atomic variant: the output tensor
-    appears at Input index 2 (shape [M, N]), while Input index 3 is a non-tensor split-K workspace with
+    appears at Input index 2, while Input index 3 is a non-tensor split-K workspace with
     dtype "unsigned int." Using the parent's logic to infer the output dtype from index 3 results in
-    incorrect data movement accounting (Data Moved = NaN); this model explicitly references the correct
-    output tensor and its dtype.
+    incorrect data movement accounting (Data Moved = NaN); this model takes the output dtype from
+    Input type[2], falling back to the input dtype when it is absent. The output shape is not read:
+    M and N come from the inputs.
 
     Expected Input Dims from trace:
-        [[M, K], [N, K], [M, N], [split-K workspace], ...]
+        case 1: [[M, K], [N, K], [M, N], [split-K workspace], ...]
+        case 2: [[B, M, K], [B, N, K], [B, M, N], [split-K workspace], ...]
+    B scales flops and bytes; case 1 is B = 1. Case 2 is selected when Input Dims[0] has three entries.
+    aiter::_opus_gemm_a16w16_launch_raw: index 3 empty, split-K buffer (float [S, M, N]) at index 4.
 
     Expected Input type from trace:
         [dtype_x, dtype_w, dtype_output, ...]
@@ -943,18 +947,40 @@ class gemm_a16w16_asm(gemm_a16w16_atomic_):
 
     @staticmethod
     def get_param_details(event):
+        dims = event["args"]["Input Dims"]
         itype = event["args"]["Input type"]
+        a_shape = dims[0]
+        b_shape = dims[1]
+        if len(a_shape) == 3:
+            batch, m, k = a_shape
+            n = b_shape[1]
+        else:
+            batch, m, k = 1, a_shape[0], a_shape[1]
+            n = b_shape[0]
         out_dtype = (
             itype[2] if len(itype) > 2 and name2bpe(itype[2]) is not None else itype[0]
         )
         return {
-            "B": 1,
-            "M": event["args"]["Input Dims"][0][0],
-            "N": event["args"]["Input Dims"][1][0],
-            "K": event["args"]["Input Dims"][0][1],
+            "B": batch,
+            "M": m,
+            "N": n,
+            "K": k,
             "bias": False,
             "dtype_A_B": (itype[0], itype[1], out_dtype),
         }
+
+    def flops(self):
+        total = super().flops()
+        return None if total is None else self.B * total
+
+    def bytes(self, bpe_mat1=None, bpe_mat2=None, bpe_bias=None, bpe_output=None):
+        total = super().bytes(
+            bpe_mat1=bpe_mat1,
+            bpe_mat2=bpe_mat2,
+            bpe_bias=bpe_bias,
+            bpe_output=bpe_output,
+        )
+        return None if total is None else self.B * total
 
 
 class GroupQuant(BinaryElementwise):
