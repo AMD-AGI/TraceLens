@@ -280,9 +280,15 @@ def get_pseudo_op_category_only_mappings():
         "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": "MoE_aux",
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
         "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
+        # Qwen4 hc_combine_norm (Triton): hyper-connection combine fused with RMSNorm.
+        "hipModuleLaunchKernel->_hc_combine_norm_kernel.kd (Synthetic Op)": "RMSNorm",
         "aiter::get_mla_metadata_v1": "InferenceAttention",
+        # Qwen4 hc_silu (Triton): elementwise SiLU.
+        "hipModuleLaunchKernel->_hc_silu_kernel.kd (Synthetic Op)": "elementwise",
         # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
         "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
+        # Qwen4 QSA sparse paged GQA split-k stage; the merge is a separate kernel.
+        "hipModuleLaunchKernel->_qsa_sparse_paged_gqa_splitk_kernel.kd (Synthetic Op)": "InferenceAttention",
         # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
         "aiter::indexer_score_topk": "InferenceAttention",
         # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
@@ -313,4 +319,8 @@ def get_pseudo_op_category_only_mappings():
         # DeepSeek-V4 fused all-gather (custom collective); one entry per world size/dtype template arg, add new variants as needed.
         "aiter::allgather_lastdim<std::bfloat16_t, 2>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int, int, int) (Synthetic Op)": "CustomCollective",
         "aiter::allgather_lastdim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int, int, int) (Synthetic Op)": "CustomCollective",
+        # Qwen4 hc_gate_mix (Triton): sigmoid-gated mean over HC streams.
+        "hipModuleLaunchKernel->_hc_gate_mix_kernel.kd (Synthetic Op)": "BinaryElementwise",
+        # Qwen GDN decode state update; one kernel of the GDN attention op.
+        "vllm::qwen_gdn_attention_core->fused_rearrange_sigmoid_gated_delta_rule_update_kernel.kd (Synthetic Op)": "InferenceAttention",
     }
