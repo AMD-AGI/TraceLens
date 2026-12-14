@@ -136,6 +136,7 @@ def _get_gemm_mappings():
         "aiter::fused_qk_rope_concat_and_cache_mla": perf_model_extensions.fused_qk_rope_concat_and_cache_mla,
         "aiter::gemm_a16w16_atomic_": perf_model_extensions.gemm_a16w16_atomic_,
         "aiter::_gemm_a16w16_asm": perf_model_extensions.gemm_a16w16_asm,
+        "aiter::_opus_gemm_a16w16_launch_raw": perf_model_extensions.gemm_a16w16_asm,
         "sglang_profiler::gemm_kernels_flydsl_hgemm": perf_model_extensions.gemm_a16w16_atomic_,
         "aiter::gemm_afp4wfp4_": perf_model_extensions.gemm_afp4wfp4,
         "aiter::_opus_bmm_a8w8_mxscale_raw": perf_model_extensions.opus_bmm_a8w8_mxscale_raw,
@@ -168,6 +169,7 @@ def _get_norm_mappings():
         "aiter::_fuse_rmsnorm_fp4_quant": rmsnorm_perf_model_extensions.fused_rms_mxfp4_quant,
         "sglang_profiler::grouped_gemma_rmsnorm_grouped_gemma_rmsnorm": rmsnorm_perf_model_extensions.GroupedGemmaRMSNorm,
         "sglang_profiler::minimax_m3_rmsnorm_gemma_fused_add_rmsnorm": rmsnorm_perf_model_extensions.sglang_gemma_fused_add_rmsnorm,
+        "sglang_profiler::hc_triton_hc_combine_norm": rmsnorm_perf_model_extensions.sglang_hc_combine_norm,
         ## Fused RMSNorm + per-group dynamic FP8 quant.
         "aiter::rmsnorm_quant": rmsnorm_perf_model_extensions.aiter_rmsnorm_quant,
         "aiter::fused_add_rmsnorm_pad_": rmsnorm_perf_model_extensions.vllm_rocm_aiter_triton_add_rmsnorm_pad,
@@ -279,6 +281,8 @@ def get_pseudo_op_category_only_mappings():
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
         "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::get_mla_metadata_v1": "InferenceAttention",
+        # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
+        "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
         # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
         "aiter::indexer_score_topk": "InferenceAttention",
         # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
