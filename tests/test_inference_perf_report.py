@@ -835,6 +835,70 @@ class TestInferenceZipPhase8:
         assert details[0]["token"] == 8
         assert details[0]["num_captures"] == 1
 
+    @pytest.mark.parametrize(
+        "name,annotation,num_captures,expected",
+        [
+            # V2 model runner: no _dummy_run frame; annotation disagrees with
+            # both the tensor shape and the StreamBeginCapture count.
+            (
+                "graph_capture_rank_0.json.gz",
+                "capture_40_PIECEWISE",
+                1,
+                ("target", 40, "PIECEWISE"),
+            ),
+            (
+                "graph_capture_rank_0_speculator.json.gz",
+                "capture_64_draft_FULL",
+                2,
+                ("drafter", 64, "FULL"),
+            ),
+            # Encoder graph: the mode is the encoder path name.
+            (
+                "graph_capture_rank_0_encoder.json.gz",
+                "capture_512_encoder_default",
+                1,
+                ("encoder", 512, "default"),
+            ),
+        ],
+    )
+    def test_classify_capture_annotation_without_dummy_run(
+        self, tmp_path, name, annotation, num_captures, expected
+    ):
+        capture_dir = tmp_path / "cap"
+        capture_dir.mkdir()
+        events = [_mk_event("user_annotation", annotation, 0, 100, 1, 1, {})]
+        events += [
+            _mk_event("cuda_runtime", "cudaStreamBeginCapture", 10 + i, 1, 1, 1, {})
+            for i in range(num_captures)
+        ]
+        events.append(
+            _mk_event("cpu_op", "aten::mm", 50, 5, 1, 1, {"Input Dims": [[7, 8]]})
+        )
+        with gzip.open(capture_dir / name, "wt", encoding="utf-8") as f:
+            json.dump({"traceEvents": events}, f)
+        classify_graph_capture_trace(str(capture_dir))
+        (detail,) = json.loads((capture_dir / "execution_details.json").read_text())
+        assert (
+            detail["capture_type"],
+            detail["batch_size"],
+            detail["mode"],
+        ) == expected
+
+    def test_classify_conflicting_capture_annotations_fall_back(self, tmp_path):
+        capture_dir = tmp_path / "cap"
+        capture_dir.mkdir()
+        events = [
+            _mk_event("user_annotation", "capture_16_FULL", 0, 10, 1, 1, {}),
+            _mk_event("user_annotation", "capture_32_FULL", 20, 10, 1, 1, {}),
+            _mk_event("cuda_runtime", "cudaStreamBeginCapture", 5, 1, 1, 1, {}),
+            _mk_event("cpu_op", "aten::mm", 6, 1, 1, 1, {"Input Dims": [[7, 8]]}),
+        ]
+        with gzip.open(capture_dir / "graph_capture_rank_0.json.gz", "wt") as f:
+            json.dump({"traceEvents": events}, f)
+        classify_graph_capture_trace(str(capture_dir))
+        (detail,) = json.loads((capture_dir / "execution_details.json").read_text())
+        assert (detail["batch_size"], detail["mode"]) == (7, "FULL")
+
     def test_classify_sglang_spec_decode_captures(self, tmp_path):
         """Filename request count is bs; batch_size is the leading token dim."""
         capture_dir = tmp_path / "cap"

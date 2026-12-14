@@ -11,7 +11,7 @@ Steps 1 and 2 group every annotation into families, known and unknown alike.
 tree-based detection path for traces no annotation family explains.
 """
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from collections import deque
 
@@ -449,7 +449,9 @@ def _annotation_root_set(
 _KNOWN_PATTERNS = ITERATION_PATTERNS + ITERATION_BACKUP_PATTERNS
 
 
-def _enrich_unmatched_roots(roots: list[dict], annotations: Sequence[dict]) -> None:
+def _enrich_unmatched_roots(
+    roots: list[dict], annotations: Sequence[dict]
+) -> List[Tuple[dict, str, str]]:
     """Inherit a contained known annotation's name when a root has no metadata.
 
     When the preferred-tier selects a root whose name does not parse as a
@@ -458,7 +460,12 @@ def _enrich_unmatched_roots(roots: list[dict], annotations: Sequence[dict]) -> N
     that root.  If exactly one is found, graft its name onto the root so
     that ``IterationAnnotation`` parses it with full metadata (batch size,
     sq/sk aggregates, phase).
+
+    The rename is in place on the trace's own events. Returns
+    ``(root, original_name, inherited_name)`` per renamed root so a rejected
+    detection can undo it with ``_set_enriched_names``.
     """
+    renamed = []
     annot_by_ts = sorted(
         (
             a
@@ -482,7 +489,23 @@ def _enrich_unmatched_roots(roots: list[dict], annotations: Sequence[dict]) -> N
                 if any(p.match(a.get(TK.Name, "")) for p in _KNOWN_PATTERNS):
                     contained_known.append(a)
         if len(contained_known) == 1:
-            root[TK.Name] = contained_known[0][TK.Name]
+            inherited = contained_known[0][TK.Name]
+            renamed.append((root, root[TK.Name], inherited))
+            root[TK.Name] = inherited
+    return renamed
+
+
+def _set_enriched_names(root_set: Optional[RootSet], enriched: bool) -> None:
+    """Give a detection's enriched roots their inherited or original names.
+
+    A rejected detection must restore the originals: later detectors group
+    annotations by name, and an inherited name would merge each enriched
+    root into the family of the annotation it contains.
+    """
+    if root_set is None:
+        return
+    for root, original, inherited in root_set.diagnostics.get("_enriched_roots", ()):
+        root[TK.Name] = inherited if enriched else original
 
 
 def _detect_from_known_annotations(
@@ -492,14 +515,16 @@ def _detect_from_known_annotations(
     known = find_known_annotations(annotations)
     if not known:
         return None
-    _enrich_unmatched_roots(known, annotations)
-    return _annotation_root_set(
+    renamed = _enrich_unmatched_roots(known, annotations)
+    root_set = _annotation_root_set(
         known,
         attribution,
         method="annotation:tier",
         phase_confidence=PhaseConfidence.HIGH,
         root_family_known=True,
     )
+    root_set.diagnostics["_enriched_roots"] = renamed
+    return root_set
 
 
 def _detect_from_unknown_annotations(
@@ -659,6 +684,7 @@ def find_iteration_roots(
     step1 = _detect_from_known_annotations(annotations, attribution)
     if _check("1 known annotations", step1):
         return step1
+    _set_enriched_names(step1, enriched=False)
 
     # --- 2. Unknown annotation families ---------------------------------------
     step2 = _detect_from_unknown_annotations(annotations, attribution)
@@ -673,6 +699,7 @@ def find_iteration_roots(
         print(f"TraceToTree build failed ({exc}), skipping tree detectors.")
         if all_candidates:
             best = max(all_candidates, key=_candidate_coverage)
+            _set_enriched_names(best, enriched=True)
             print("Returning annotation family with best coverage as fallback")
             return best
         return RootSet(
@@ -714,10 +741,12 @@ def find_iteration_roots(
     usable = [c for c in all_candidates if c.status is not DetectStatus.NOT_SPLITTABLE]
     if usable:
         best = max(usable, key=_candidate_coverage)
+        _set_enriched_names(best, enriched=True)
         _log_attempt("fallback (best usable)", best)
         return best
     if all_candidates:
         best = max(all_candidates, key=_candidate_coverage)
+        _set_enriched_names(best, enriched=True)
         _log_attempt("fallback (last resort)", best)
         return best
     return RootSet(

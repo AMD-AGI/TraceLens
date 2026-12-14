@@ -63,6 +63,14 @@ Options:
 - `--output_xlsx_path` and `--output_csvs_dir` control output paths. (JAX
   currently supports only these output options.)
 
+**Attention rooflines.** Transformer Engine fused-attention work is computed from
+the compile-time shapes and the op's mask type (causal masks halve the work).
+Padding masks (`mask_type` 1, 3 and 5) take the real sequence lengths from runtime
+data that is not in the trace, so every sequence is assumed to have the full
+maximum length. For these ops `param: work_is_upper_bound` is `True`, and a
+`Pct Roofline` above 100% means the sequences were shorter than the maximum rather
+than that the GPU exceeded its peak.
+
 For bandwidth analysis of JAX collective operations from XPlane traces, see the
 [`jax_nccl_analyser_example.ipynb`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/jax_nccl_analyser_example.ipynb)
 notebook.

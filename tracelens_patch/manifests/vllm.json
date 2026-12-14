@@ -1,0 +1,167 @@
+{
+  "schema": 1,
+  "framework": "vllm",
+  "package": "vllm",
+  "dists": [
+    "vllm"
+  ],
+  "patch_sets": [
+    {
+      "dir": "vllm_patches",
+      "covers": "minor"
+    }
+  ],
+  "tools": [
+    "generic_shape_profiler"
+  ],
+  "capabilities": {
+    "detailed_annotations": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "detailed_trace_annotation"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "detailed_trace_annotation": true
+          }
+        }
+      }
+    ],
+    "graph_capture_trace": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler"
+          },
+          {
+            "files": [
+              "vllm/profiler/graph_capture.py"
+            ],
+            "contains": "capture_torch_profiler"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "capture_torch_profiler": true
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler"
+          },
+          {
+            "files": [
+              "vllm/v1/worker/gpu_model_runner.py"
+            ],
+            "contains": "capture_torch_profiler"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "capture_torch_profiler": true
+          }
+        }
+      },
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "capture_torch_profiler_dir"
+          },
+          {
+            "files": [
+              "vllm/v1/worker/*.py",
+              "vllm/v1/worker/gpu/*.py"
+            ],
+            "contains": "capture_torch_profiler_dir"
+          }
+        ],
+        "enable": {
+          "profiler_config_dirs": {
+            "capture_torch_profiler_dir": "capture_traces"
+          }
+        }
+      }
+    ],
+    "record_shapes": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "torch_profiler_record_shapes"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "torch_profiler_record_shapes": true
+          }
+        }
+      }
+    ],
+    "with_stack": [
+      {
+        "requires": [
+          {
+            "files": [
+              "vllm/config/profiler.py",
+              "vllm/config/__init__.py",
+              "vllm/config.py"
+            ],
+            "field": "torch_profiler_with_stack"
+          }
+        ],
+        "enable": {
+          "profiler_config": {
+            "torch_profiler_with_stack": true
+          }
+        }
+      }
+    ],
+    "kernel_shapes": [
+      {
+        "requires": [
+          {
+            "tool": "generic_shape_profiler"
+          }
+        ],
+        "enable": {
+          "env": {
+            "TRACELENS_SHAPE_DISCOVERY": "1"
+          },
+          "env_prepend": {
+            "PYTHONPATH": [
+              "{tool:generic_shape_profiler}"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

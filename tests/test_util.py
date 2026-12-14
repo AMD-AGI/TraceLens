@@ -6,7 +6,7 @@
 
 """Unit tests for TraceLens.util helpers."""
 
-import contextlib, gzip, json, os, struct, sys, types, pytest, pandas as pd
+import contextlib, glob, gzip, json, os, shutil, struct, sys, types, pytest, pandas as pd
 from unittest.mock import patch
 from TraceLens.util import (
     DataLoader,
@@ -703,6 +703,158 @@ def test_process_protobuf_file_requests_graph_viewer(
 
     assert calls[0][1] == "graph_viewer"
     assert "%x" in hlo_ops
+
+
+def test_get_dict_parses_te_fused_attn_config():
+    line = (
+        "%te_fused_attn_forward_ffi.0 = (bf16[1,8,2,4]{3,2,1,0}) custom-call("
+        "bf16[1,8,2,4]{3,2,1,0} %q), "
+        'custom_call_target="te_fused_attn_forward_ffi", '
+        'backend_config={"mask_type = 2 : i64, window_size_left = -1 : i64, '
+        'window_size_right = -1 : i64"}'
+    )
+    _, parsed = JaxProfileProcessor.get_dict({}, line)
+    assert parsed["te_fused_attn_config"] == {
+        "mask_type": 2,
+        "window_size_left": -1,
+        "window_size_right": -1,
+    }
+
+
+def test_get_dict_has_no_te_config_for_other_custom_calls():
+    line = (
+        "%gemm.1 = f32[128,256]{1,0} custom-call(f32[128,512]{1,0} %arg0, "
+        'f32[512,256]{1,0} %arg1), custom_call_target="cublasLt", '
+        "backend_config={mask_type = 2 : i64}"
+    )
+    _, parsed = JaxProfileProcessor.get_dict(
+        {
+            "%arg0": {"output": "f32[128,512]{1,0}"},
+            "%arg1": {"output": "f32[512,256]{1,0}"},
+        },
+        line,
+    )
+    assert "te_fused_attn_config" not in parsed
+
+
+def _fake_xprof_converter(programs, graph_requests):
+    """Mimic xprof: protos are only dumped into a dir that has none yet."""
+
+    def xspace_to_tool_names(paths, *args, **kwargs):
+        pb_path = paths[0]
+        dir_name = os.path.dirname(pb_path)
+        if not glob.glob(os.path.join(glob.escape(dir_name), "*hlo_proto.pb")):
+            program_id = programs[os.path.basename(pb_path)]
+            if program_id is None:  # legacy xplane: no program-id named protos
+                return
+            with open(
+                os.path.join(dir_name, f"jit_m({program_id}).hlo_proto.pb"), "wb"
+            ):
+                pass
+
+    def xspace_to_tool_data(paths, tool, params):
+        module = params["graph_viewer_options"]["module_name"]
+        graph_requests.append(module)
+        return (f"%{module.split('(')[0]}_op = bf16[4,8]{{1,0}} parameter(0)\n", None)
+
+    mock_mod = types.ModuleType("xprof.convert.raw_to_tool_data")
+    mock_mod.xspace_to_tool_names = xspace_to_tool_names
+    mock_mod.xspace_to_tool_data = xspace_to_tool_data
+    fake_convert = types.ModuleType("xprof.convert")
+    fake_convert.raw_to_tool_data = mock_mod
+    fake_xprof = types.ModuleType("xprof")
+    fake_xprof.convert = fake_convert
+    return {
+        "xprof": fake_xprof,
+        "xprof.convert": fake_convert,
+        "xprof.convert.raw_to_tool_data": mock_mod,
+    }
+
+
+@patch("TraceLens.util.suppress_native_hlo_logs")
+def test_process_protobuf_file_pins_program_id_in_shared_dir(mock_suppress, tmp_path):
+    """Two runs share a dir and a module name; each must get its own program."""
+    mock_suppress.side_effect = lambda *a, **k: contextlib.nullcontext()
+    (tmp_path / "run_a.xplane.pb").write_bytes(b"a")
+    (tmp_path / "run_b.xplane.pb").write_bytes(b"b")
+    programs = {"run_a.xplane.pb": 111, "run_b.xplane.pb": 222}
+    graph_requests = []
+    modules = _fake_xprof_converter(programs, graph_requests)
+
+    with patch.dict(sys.modules, modules):
+        JaxProfileProcessor.process_protobuf_file(
+            str(tmp_path / "run_a.xplane.pb"), "jit_m", program_id="111"
+        )
+        # run_a's proto now exists, which makes xprof skip dumping run_b's
+        JaxProfileProcessor.process_protobuf_file(
+            str(tmp_path / "run_b.xplane.pb"), "jit_m", program_id="222"
+        )
+
+    assert graph_requests == ["jit_m(111)", "jit_m(222)"]
+    assert (tmp_path / "jit_m(222).hlo_proto.pb").exists()
+
+
+@patch("TraceLens.util.suppress_native_hlo_logs")
+def test_process_protobuf_file_program_id_falls_back_to_module_name(
+    mock_suppress, tmp_path
+):
+    """Legacy sidecar protos have no program id in their name."""
+    mock_suppress.side_effect = lambda *a, **k: contextlib.nullcontext()
+    (tmp_path / "run.xplane.pb").write_bytes(b"a")
+    (tmp_path / "jit_m.hlo_proto.pb").write_bytes(b"hlo")
+    graph_requests = []
+    modules = _fake_xprof_converter({"run.xplane.pb": None}, graph_requests)
+
+    with patch.dict(sys.modules, modules):
+        hlo_ops = JaxProfileProcessor.process_protobuf_file(
+            str(tmp_path / "run.xplane.pb"), "jit_m", program_id="999"
+        )
+
+    assert graph_requests == ["jit_m"]
+    assert "%jit_m_op" in hlo_ops
+
+
+@patch("TraceLens.util.suppress_native_hlo_logs")
+def test_dump_hlo_protos_in_isolation_tolerates_copy_problems(
+    mock_suppress, tmp_path, caplog
+):
+    """No symlinks, an existing proto and a failing copy must not lose the rest."""
+    mock_suppress.side_effect = lambda *a, **k: contextlib.nullcontext()
+    xplane = tmp_path / "run.xplane.pb"
+    xplane.write_bytes(b"x")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "jit_a(1).hlo_proto.pb").write_bytes(b"keep")
+    seen = {}
+
+    class FakeConvert:
+        @staticmethod
+        def xspace_to_tool_names(paths):
+            scratch_dir = os.path.dirname(paths[0])
+            seen["scratch_is_copy"] = not os.path.islink(paths[0])
+            for name in ("jit_a(1)", "jit_b(2)", "jit_c(3)"):
+                with open(os.path.join(scratch_dir, name + ".hlo_proto.pb"), "wb") as f:
+                    f.write(b"new")
+
+    real_copy = shutil.copy
+
+    def flaky_copy(src, dst, *args, **kwargs):
+        if "jit_c(3)" in dst:
+            raise OSError("disk full")
+        return real_copy(src, dst, *args, **kwargs)
+
+    with patch("TraceLens.util.os.symlink", side_effect=OSError("no symlinks")):
+        with patch("TraceLens.util.shutil.copy", side_effect=flaky_copy):
+            with caplog.at_level("WARNING"):
+                JaxProfileProcessor._dump_hlo_protos_in_isolation(
+                    FakeConvert, str(xplane), str(out_dir) + "/"
+                )
+
+    assert seen["scratch_is_copy"]
+    assert (out_dir / "jit_a(1).hlo_proto.pb").read_bytes() == b"keep"
+    assert (out_dir / "jit_b(2).hlo_proto.pb").read_bytes() == b"new"
+    assert not (out_dir / "jit_c(3).hlo_proto.pb").exists()
+    assert "Could not save HLO proto" in caplog.text
 
 
 def test_dataloader_load_json(tmp_path):

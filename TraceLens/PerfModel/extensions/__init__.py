@@ -54,6 +54,7 @@ from .rmsnorm_perf_model_extensions import (
 from .custom_collectives_perf_model_extensions import (
     aiter_fused_allreduce_rmsnorm,
     aiter_fused_allreduce_rmsnorm_,
+    aiter_fused_allreduce_rmsnorm_quant_per_group,
     custom_ar_all_reduce,
     custom_ar_qr_all_reduce,
     aiter_reduce_scatter,
@@ -114,6 +115,7 @@ __all__ = [
     # Collective classes
     "aiter_fused_allreduce_rmsnorm",
     "aiter_fused_allreduce_rmsnorm_",
+    "aiter_fused_allreduce_rmsnorm_quant_per_group",
     "custom_ar_all_reduce",
     "aiter_reduce_scatter",
     "aiter_all_gather_reg",

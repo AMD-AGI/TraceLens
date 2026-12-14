@@ -271,8 +271,10 @@ class TestInferenceAttention:
         model.param_details = {
             "dtype_Q": BF16,
             "dtype_KV": FP8,
-            "prefill_pairs": 1000,
-            "d_h_v": 64,
+            "dtype_out": BF16,
+            "pairs": 1000,
+            "kv_rows": 1000,
+            "index_bytes": 0,
         }
         model.N_Q, model.H_Q, model.d_h_qk, model.d_h_v = 16, 8, 64, 64
         qo = 2 * 16 * 8 * 64

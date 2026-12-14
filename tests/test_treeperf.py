@@ -2057,8 +2057,225 @@ def test_gemm_performance_from_pb_accepts_derived_xla_module_row():
         return_value={},
     ) as process_pb:
         df = JaxAnalyses.gemm_performance_from_pb("trace.xplane.pb", module_name=None)
-    process_pb.assert_called_once_with("trace.xplane.pb", "jit_train_step")
+    process_pb.assert_called_once_with(
+        "trace.xplane.pb", "jit_train_step", program_id=None
+    )
     assert df.empty
+
+
+def test_gemm_performance_from_pb_passes_program_id_of_module_row():
+    events = [
+        {"ph": "M", "pid": 1, "name": "process_name", "args": {"name": "gpu"}},
+        {
+            "ph": "M",
+            "pid": 1,
+            "tid": 4,
+            "name": "thread_name",
+            "args": {"name": "XLA Modules"},
+        },
+        {"ph": "X", "pid": 1, "tid": 4, "name": "jit_train_step(35193)"},
+    ]
+    with patch(
+        "TraceLens.TreePerf.jax_analyses.DataLoader.load_data",
+        return_value={"traceEvents": events},
+    ), patch(
+        "TraceLens.TreePerf.jax_analyses.JaxProfileProcessor.process_protobuf_file",
+        return_value={},
+    ) as process_pb:
+        JaxAnalyses.gemm_performance_from_pb("trace.xplane.pb", module_name=None)
+    process_pb.assert_called_once_with(
+        "trace.xplane.pb", "jit_train_step", program_id="35193"
+    )
+
+
+def _te_attn_kernel(uid, name, ts, dur, scope=1, mask_type=2, hlo_op="te_attn.0"):
+    """A kernel launched by a TE fused-attention custom call."""
+    qkv = "bf16[1,1024,8,64]{3,2,1,0}"
+    return {
+        "UID": uid,
+        "name": name,
+        "cat": "kernel",
+        "pid": 1,
+        "tid": 7,
+        "ts": ts,
+        "dur": dur,
+        "gpu_kernel_op_cat": "FA FWD",
+        "args": {
+            "hlo_module": "jit_m",
+            "hlo_op": hlo_op,
+            "scope_range_id": scope,
+        },
+        "metadata": {
+            "custom_call_target": 'custom_call_target="te_fused_attn_forward_ffi"',
+            "operands": [qkv, qkv, qkv, "bf16[0]{0}"],
+            "te_fused_attn_config": {"mask_type": mask_type},
+        },
+    }
+
+
+def _jax_analyzer_with_kernels(kernels):
+    analyzer = JaxTreePerfAnalyzer(TraceToTree([]), rebuild_tree=False)
+    analyzer.tree.events = kernels
+    return analyzer
+
+
+class TestJaxOpExecutionRoofline:
+    def test_helper_kernels_fold_into_one_row_timed_over_the_whole_op(self):
+        helper = _te_attn_kernel(1, "populate_rng_state_kernel", ts=0, dur=10)
+        main = _te_attn_kernel(2, "fprop_kernel", ts=5, dur=100)
+        analyzer = _jax_analyzer_with_kernels([helper, main])
+        df = analyzer.build_df_perf_metrics([helper, main], include_kernel_details=True)
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["name"] == "fprop_kernel"
+        # union of [0, 10) and [5, 105) -> 105, not the 100 of the main kernel alone
+        assert row["Kernel Time (µs)"] == pytest.approx(105)
+        assert [k["name"] for k in row["kernel_details"]] == [
+            "populate_rng_state_kernel",
+            "fprop_kernel",
+        ]
+
+    def test_kernels_of_different_executions_or_models_are_not_merged(self):
+        first = _te_attn_kernel(1, "fprop_kernel", ts=0, dur=100, scope=1)
+        second = _te_attn_kernel(2, "fprop_kernel", ts=200, dur=100, scope=2)
+        # same scope, but no perf model: must not be folded into the attention op
+        unrelated = {
+            "UID": 3,
+            "name": "loop_fusion",
+            "cat": "kernel",
+            "pid": 1,
+            "tid": 7,
+            "ts": 0,
+            "dur": 500,
+            "gpu_kernel_op_cat": "Uncategorized Events/XLA",
+            "args": {"hlo_module": "jit_m", "hlo_op": "te_attn.0", "scope_range_id": 1},
+        }
+        analyzer = _jax_analyzer_with_kernels([first, second, unrelated])
+        df = analyzer.build_df_perf_metrics([first, second, unrelated])
+        assert len(df) == 2
+        assert set(df["Kernel Time (µs)"]) == {100}
+
+    def test_causal_mask_halves_attention_flops(self):
+        causal = _te_attn_kernel(1, "k", ts=0, dur=100, mask_type=2)
+        padding_only = _te_attn_kernel(2, "k", ts=0, dur=100, mask_type=1, scope=2)
+        analyzer = _jax_analyzer_with_kernels([causal, padding_only])
+        df = analyzer.build_df_perf_metrics([causal, padding_only])
+        by_causal = df.set_index("param: causal")["GFLOPS"]
+        assert bool(df.loc[0, "param: causal"]) is True
+        assert by_causal[True] == pytest.approx(by_causal[False] / 2)
+
+    @pytest.mark.parametrize(
+        "mask_type, upper_bound",
+        [(0, False), (2, False), (4, False), (1, True), (3, True), (5, True)],
+    )
+    def test_padding_mask_marks_work_as_upper_bound(self, mask_type, upper_bound):
+        # Padding masks take the real sequence lengths from runtime data, so the
+        # work computed from the compile-time shapes is only an upper bound.
+        kernel = _te_attn_kernel(1, "k", ts=0, dur=100, mask_type=mask_type)
+        analyzer = _jax_analyzer_with_kernels([kernel])
+        df = analyzer.build_df_perf_metrics([kernel])
+        assert bool(df.loc[0, "param: work_is_upper_bound"]) is upper_bound
+
+    def test_te_mask_type_is_propagated_to_event_args(self):
+        event = _te_attn_kernel(1, "k", ts=0, dur=1, mask_type=3)
+        meta = JaxTreePerfAnalyzer.parse_te_fused_attn_metadata(event)
+        assert meta["mask_type"] == 3
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            None,
+            "not-a-dict",
+            {"hlo_module": "m"},
+            {"hlo_op": "op"},
+            {"scope_range_id": 1},
+        ],
+    )
+    def test_op_execution_key_requires_hlo_op_and_scope(self, args):
+        event = {"pid": 1, "args": args}
+        assert JaxTreePerfAnalyzer._op_execution_key(event) is None
+
+    def test_op_execution_key_identifies_module_op_and_scope(self):
+        event = _te_attn_kernel(1, "k", ts=0, dur=1, scope=7)
+        assert JaxTreePerfAnalyzer._op_execution_key(event) == (
+            1,
+            "jit_m",
+            "te_attn.0",
+            7,
+        )
+
+    def test_busy_time_is_union_of_disjoint_and_nested_spans(self):
+        spans = [
+            {"ts": 0, "dur": 10},
+            {"ts": 2, "dur": 3},  # nested in the first span
+            {"ts": 20, "dur": 5},  # gap before it: counted separately
+        ]
+        assert JaxTreePerfAnalyzer._busy_time_us(spans) == pytest.approx(15)
+
+    def test_op_execution_groups_ignore_non_kernels_and_unkeyed_kernels(self):
+        helper = _te_attn_kernel(1, "helper", ts=0, dur=10)
+        main = _te_attn_kernel(2, "main", ts=5, dur=100)
+        host_event = dict(_te_attn_kernel(3, "launch", ts=0, dur=1), cat="cpu_op")
+        no_hlo_op = dict(_te_attn_kernel(4, "memset", ts=0, dur=1), args={})
+        analyzer = _jax_analyzer_with_kernels([helper, main, host_event, no_hlo_op])
+        groups = analyzer._get_op_execution_groups()
+        assert list(groups.values()) == [[helper, main]]
+
+    def test_prepare_event_kernels_for_event_without_op_execution(self):
+        event = {"name": "k", "dur": 4, "pid": 1}
+        analyzer = _jax_analyzer_with_kernels([])
+        assert analyzer._prepare_event_kernels(event, "jax_gemm", {}) == (True, None)
+        assert event["kernel_details"] == [{"name": "k", "dur": 4}]
+
+    def test_store_event_metadata_creates_missing_args(self):
+        event = {"name": "k"}
+        with patch.object(
+            JaxTreePerfAnalyzer, "get_event_metadata", return_value={"Input Dims": [1]}
+        ):
+            JaxTreePerfAnalyzer._store_event_metadata(event)
+        assert event["args"] == {"Input Dims": [1]}
+
+    def test_perf_metric_failure_is_reported_with_the_event(self):
+        kernel = _te_attn_kernel(1, "k", ts=0, dur=1)
+        analyzer = _jax_analyzer_with_kernels([kernel])
+        with patch.object(
+            analyzer, "compute_perf_metrics", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(ValueError, match="boom"):
+                analyzer.build_df_perf_metrics([kernel])
+
+    def test_include_args_adds_requested_arg_columns(self):
+        kernel = _te_attn_kernel(1, "k", ts=0, dur=100)
+        analyzer = _jax_analyzer_with_kernels([kernel])
+        df = analyzer.build_df_perf_metrics(
+            [kernel], include_args=True, args_cols=["Input type", "missing_arg"]
+        )
+        assert "Input type" in df.columns
+        assert df.loc[0, "missing_arg"] is None
+
+    def test_zero_kernel_time_with_flops_is_still_reported(self):
+        kernel = _te_attn_kernel(1, "k", ts=0, dur=0)
+        analyzer = _jax_analyzer_with_kernels([kernel])
+        with patch.object(analyzer, "_show_warnings") as show_warnings:
+            df = analyzer.build_df_perf_metrics([kernel])
+        assert len(df) == 1
+        zero_time_warnings = show_warnings.call_args.args[0]
+        assert zero_time_warnings == [kernel]
+
+
+def test_jax_trace_to_tree_pins_hlo_proto_to_program_id():
+    from TraceLens.Trace2Tree.trace_to_tree import JaxTraceToTree
+
+    tree = JaxTraceToTree.__new__(JaxTraceToTree)
+    tree.events = [
+        {"name": "jit_train_step(35193)"},
+        {"name": "jit_other(7)"},  # module not used by any kernel: ignored
+        {"name": "not_a_module"},
+        {"name": "jit_multi(1)"},
+        {"name": "jit_multi(2)"},
+    ]
+    ids = tree._get_hlo_program_ids(["jit_train_step", "jit_multi"])
+    assert ids == {"jit_train_step": {"35193"}, "jit_multi": {"1", "2"}}
 
 
 class TestTreePerfFromFileCapture:
