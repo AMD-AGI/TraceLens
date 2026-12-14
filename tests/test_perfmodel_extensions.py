@@ -1840,6 +1840,129 @@ class TestPerfModelExtensions:
             (64 + 4 + 4 / 64) / 4 + 4
         )
 
+    @staticmethod
+    def _sparse_mla_event(mode, annotation, tokens=4):
+        # Index and KV buffers are capacities; only q, out and the mode vary.
+        event = {
+            "args": {
+                "Input Dims": [
+                    [tokens, 128, 512],
+                    [tokens, 128, 64],
+                    [188122880, 512],
+                    [188122880, 64],
+                    [589824],
+                    [tokens + 1],
+                    [188122880, 512],
+                    [188122880, 64],
+                    [0],
+                    [tokens + 1],
+                    [128],
+                    [tokens, 128, 512],
+                    [],
+                ],
+                "Input type": [
+                    "c10::Float8_e4m3fn",
+                    "c10::BFloat16",
+                    "c10::Float8_e4m3fn",
+                    "c10::BFloat16",
+                    "int",
+                    "int",
+                    "c10::Float8_e4m3fn",
+                    "c10::BFloat16",
+                    "int",
+                    "int",
+                    "float",
+                    "c10::BFloat16",
+                    "Scalar",
+                ],
+            },
+            "annotation": annotation,
+        }
+        if mode is not None:
+            event["args"]["v4_mode"] = mode
+        return event
+
+    @pytest.mark.parametrize(
+        "mode, ctx, per_query",
+        [
+            ("csa", 32768, 128 + 1024),
+            ("csa", 100, 100 + 25),
+            ("hca", 32768, 128 + 32768 // 128),
+        ],
+    )
+    def test_sparse_mla_v4_kv_from_annotation(self, mode, ctx, per_query):
+        # Three live requests in a four-token CUDA graph.
+        event = self._sparse_mla_event(mode, self._decode_annotation(3, ctx))
+        model = aext.mla_sparse_prefill_fp8_asm_fwd(event)
+        num_kv = 3 * per_query
+        assert model.param_details["N_KV"] == num_kv
+        assert model.param_details["kv_mode"] == mode
+        # The 512-byte NoPE row holds 448 values and their scales, plus 64 RoPE.
+        assert model.flops() == 128 * 2 * num_kv * (512 + 512)
+        assert model.bytes() == (
+            4 * 128 * (512 + 64 * 2)
+            + num_kv * (512 + 64 * 2 + 4)
+            + (5 + 5 + 128) * 4
+            + 4 * 128 * 512 * 2
+        )
+        assert model.get_compute_precision() == "fp8"
+
+    @pytest.mark.parametrize(
+        "mode, annotation",
+        [
+            ("csa", "NA"),
+            (
+                None,
+                "execute_3_context_0(sq0sk0sqsq0sqsk0)_generation_3(sq3sk300sqsq3sqsk300)",
+            ),
+            (
+                "csa",
+                "execute_1_context_1(sq8sk8sqsq64sqsk64)_generation_0(sq0sk0sqsq0sqsk0)",
+            ),
+        ],
+    )
+    def test_sparse_mla_v4_no_perf_without_decode_context(self, mode, annotation):
+        model = aext.mla_sparse_prefill_fp8_asm_fwd(
+            self._sparse_mla_event(mode, annotation)
+        )
+        assert model.param_details["_no_perf"] is True
+        assert model.flops() is None
+        assert model.bytes() is None
+        assert model.get_maf_type() is None
+
+    def test_sparse_mla_v4_prefill_pairs_from_index_buffers(self):
+        # gfx1250 prefill: dims[4] is the HCA count, dims[8] the causal window.
+        event = self._sparse_mla_event(None, None, tokens=14336)
+        event["args"]["Input Dims"][4] = [50288]
+        event["args"]["Input Dims"][8] = [1721216]
+        model = aext.mla_sparse_prefill_fp8_asm_fwd(event)
+        pairs = 50288 + 1721216
+        assert model.param_details["N_KV"] == pairs
+        assert model.param_details["d_h_qk"] == 512
+        assert model.param_details["d_h_v"] == 512
+        assert model.flops() == 128 * 2 * pairs * (512 + 512)
+        assert model.bytes() == (
+            14336 * 128 * (512 + 64 * 2)
+            + pairs * (512 + 64 * 2 + 4)
+            + (14337 + 14337 + 128) * 4
+            + 14336 * 128 * 512 * 2
+        )
+
+        # A decode annotation still uses the annotation, not those lengths.
+        decode = self._sparse_mla_event(
+            "csa", self._decode_annotation(3, 100), tokens=4
+        )
+        decode["args"]["Input Dims"][4] = [50288]
+        decode["args"]["Input Dims"][8] = [1721216]
+        assert aext.mla_sparse_prefill_fp8_asm_fwd(decode).param_details[
+            "N_KV"
+        ] == 3 * (100 + 25)
+
+    def test_sparse_mla_v4_unknown_dtype_bytes(self):
+        mla = self._sparse_mla_event("csa", self._decode_annotation(3, 1000))
+        mla["args"]["Input type"][2] = "c10::Unknown"
+        assert aext.mla_sparse_prefill_fp8_asm_fwd(mla).bytes() is None
+
     def test_mqa_logits_mxfp4_unknown_dtype_bytes(self):
         logits = self._mqa_logits_event(self._decode_annotation(3, 1000))
         logits["args"]["Input type"][6] = "c10::Unknown"
