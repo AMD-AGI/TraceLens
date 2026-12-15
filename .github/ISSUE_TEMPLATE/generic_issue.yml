@@ -5,7 +5,7 @@
 ###############################################################################
 
 name: Other Issue
-description: Request a feature or enhancement, or raise a non-bug issue
+description: Request a feature or enhancement
 body:
   - type: markdown
     attributes:
