@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-name: Other Issue
+name: Enhancement or Feature Request
 description: Request a feature or enhancement
 body:
   - type: markdown
