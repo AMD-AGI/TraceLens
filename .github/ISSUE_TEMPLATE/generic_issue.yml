@@ -6,8 +6,6 @@
 
 name: Other Issue
 description: Request a feature or enhancement, or raise a non-bug issue
-title: ""
-labels: []
 body:
   - type: markdown
     attributes:
