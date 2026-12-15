@@ -4,4 +4,4 @@
 # See LICENSE for license information.
 ###############################################################################
 
-blank_issues_enabled: true
+blank_issues_enabled: false

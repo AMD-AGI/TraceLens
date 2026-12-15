@@ -12,17 +12,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Note to AMDers:** This is a public repository. Do NOT add any private,
-        confidential, or customer-related data, code, or information to this repo.
-  - type: dropdown
-    id: type
-    attributes:
-      label: Issue Type
-      options:
-        - Bug
-      default: 0
-    validations:
-      required: true
+        **Note to AMDers:** This is a public repository. Do NOT add any private, confidential, or customer-related data, code, or information to this repo.
   - type: textarea
     id: description
     attributes:
