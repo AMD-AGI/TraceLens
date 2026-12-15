@@ -32,7 +32,7 @@ else:
 
 # Test modules searched for ``test_<op>``, in order. Add a module here when a
 # new op family gets its own file.
-MODULES = ("gemm", "moe", "attention", "rmsnorm", "other", "rope")
+MODULES = ("gemm", "moe", "attention", "rmsnorm", "other", "rope", "dsv41_mono")
 
 # Larger than the L2 and on-package cache of the supported GPUs.
 L2_FLUSH_BYTES = 512 * 1024 * 1024
@@ -59,6 +59,18 @@ INT_FLAGS = (
     "prefill_seq_len",
     "n_ctx",
     "ctx_qlen",
+    "page_size",
+    "page_table_cols",
+    "with_raw",
+    "tp",
+    "ug_groups",
+    "swa_width",
+    "compressed",
+    "index_source",
+    "kv_window",
+    "kv_topk",
+    "swa_block",
+    "comp_block",
 )
 STR_FLAGS = (
     "in_dtype",
@@ -70,6 +82,7 @@ STR_FLAGS = (
     "activation",
     "kv_dtype",
     "bias_dtype",
+    "build_key",
 )
 
 

@@ -1530,6 +1530,58 @@ class TestTreePerfCollectPhase12:
         collected = analyzer.collect_unified_perf_events()
         assert isinstance(collected, list)
 
+    def test_is_leaf_cpu_op_through_deep_python_stack(self):
+        """A launcher whose kernel sits under many python frames (a shape-profiler
+        launcher calling a JIT dispatcher: 11 frames in the DSV4.1 mono trace) is
+        still a leaf, so it is collected as one row, not as a synthetic op."""
+        corr, depth = 610, 12
+        events = [
+            _make_gpu_event("launcher", 1000, 100, "cpu_op", "launcher_shapes::Mono")
+        ]
+        events += [
+            _make_gpu_event(f"py{i}", 1001 + i, 90 - i, "python_function", f"f{i}")
+            for i in range(depth)
+        ]
+        events += [
+            _make_gpu_event(
+                "rt",
+                1050,
+                5,
+                "cuda_runtime",
+                "hipModuleLaunchKernel",
+                args={"correlation": corr},
+            ),
+            _make_gpu_event(
+                "k",
+                1060,
+                40,
+                "kernel",
+                "mono_kernel",
+                pid=0,
+                tid=7,
+                args={"correlation": corr, "stream": 7},
+            ),
+            _mk_ac2g(corr, 0, 7, 1060, "s"),
+            _mk_ac2g(corr, 0, 7, 1100, "f"),
+        ]
+        analyzer = _build_analyzer(events)
+        by_name = {e["name"]: e for e in analyzer.tree.events if "name" in e}
+        chain = (
+            [by_name["launcher_shapes::Mono"]]
+            + [by_name[f"f{i}"] for i in range(depth)]
+            + [by_name["hipModuleLaunchKernel"], by_name["mono_kernel"]]
+        )
+        for parent, child in zip(chain, chain[1:]):
+            parent["children"] = [child["UID"]]
+            child["parent"] = parent["UID"]
+        launcher = chain[0]
+        launcher["gpu_events"] = [by_name["mono_kernel"]["UID"]]
+
+        assert analyzer._is_leaf_cpu_op(launcher)
+        names = [e["name"] for e in analyzer.collect_unified_perf_events()]
+        assert "launcher_shapes::Mono" in names
+        assert not any("(Synthetic Op)" in n for n in names)
+
     def test_synthetic_op_registered_in_events_by_uid(self):
         """Synthetic ops fabricated by collect_unified_perf_events must be
         registered in tree.events_by_uid, or get_UID2event(synthetic_uid)

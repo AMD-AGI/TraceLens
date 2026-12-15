@@ -1639,7 +1639,9 @@ class TreePerfAnalyzer:
 
         A leaf cpu_op directly launches GPU kernels...
         - cpu_op -> runtime -> kernel
-        - cpu_op -> python_function -> runtime -> kernel
+        - cpu_op -> python_function -> ... -> python_function -> runtime -> kernel
+          (any number of python frames, e.g. a shape-profiler launcher calling a
+          JIT dispatcher)
         ...and has NO nested cpu_op that launches kernels. If a finer cpu_op below
         it launches kernels, this op is not the innermost owner of its kernels, so
         it is not a leaf (the traversal recurses instead, giving the nested cpu_op
@@ -1651,25 +1653,20 @@ class TreePerfAnalyzer:
         if self._has_descendant_cpu_op_with_kernels(event):
             return False
 
-        # Check if any descendant is a kernel within 3 levels
-        # Patterns: cpu_op -> runtime -> kernel OR cpu_op -> python_function -> runtime -> kernel
-        def has_kernel_descendant(evt, max_depth=10):
-            if max_depth <= 0:
-                return False
-            for child_uid in evt.get("children", []):
-                child = self.tree.get_UID2event(child_uid)
-                if not child:
-                    continue
-                child_cat = self.event_to_category(child)
-                if child_cat in {"kernel", "gpu_memcpy", "gpu_memset"}:
-                    return True
-                # Continue traversing through runtime and python_function categories
-                if child_cat in {"cuda_runtime", "python_function"}:
-                    if has_kernel_descendant(child, max_depth - 1):
-                        return True
-            return False
-
-        return has_kernel_descendant(event)
+        # A kernel reached through runtime and python_function nodes only. The walk
+        # stops at nested cpu_ops, so it is bounded by the python stack depth and
+        # needs no depth cap.
+        stack = list(event.get("children", []))
+        while stack:
+            child = self.tree.get_UID2event(stack.pop())
+            if not child:
+                continue
+            child_cat = self.event_to_category(child)
+            if child_cat in {"kernel", "gpu_memcpy", "gpu_memset"}:
+                return True
+            if child_cat in {"cuda_runtime", "python_function"}:
+                stack.extend(child.get("children", []))
+        return False
 
     def _launches_gpu_kernels(self, event):
         """

@@ -718,3 +718,67 @@ def test_dsv3_mla_decode_fwd(
         )
 
     return _call
+
+
+def test_sglang_topk_transform_paged_v2(
+    M, N, K, page_size, page_table_cols, with_raw, annotation, **_
+):
+    """SGLang ``topk_transform_paged_v2`` (DeepSeek-V4 top-k v2) on ``M`` rows of
+    ``N`` fp32 scores, top ``K``.
+
+    Row lengths follow the call site, as SGLang builds ``seq_lens`` from each
+    row's visible tokens ``t`` (from ``annotation``, uniform requests):
+    a paged FULL/producer row (``page_table_cols > 1``) scores ``max(t, 1)``
+    positions; a level-one block row (no page table, ``page_size == 1``)
+    ``ceil(t / 8)`` candidate blocks (candidate_blocks_hip); a compact
+    candidate row (one page) ``min(t, N)`` columns. ``metadata`` comes from
+    ``plan_topk_v2`` outside the measured call, as in ``topk_transform_paged_hip``.
+    """
+    import torch
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        plan_topk_v2,
+        topk_transform_paged_v2,
+    )
+
+    from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
+        _uniform_row_tokens,
+    )
+
+    tokens = _uniform_row_tokens(IterationAnnotation(annotation).chunk_stats())
+    if tokens is None or len(tokens) != M:
+        raise ValueError(f"annotation rows {tokens and len(tokens)} != M {M}")
+    if page_table_cols == 0:
+        lens = [min(-(-t // 8), N) for t in tokens]
+    elif page_table_cols == 1:
+        lens = [min(t, N) for t in tokens]
+    else:
+        lens = [min(max(t, 1), N) for t in tokens]
+
+    dev = "cuda"
+    gen = torch.Generator(device=dev).manual_seed(0)
+    scores = torch.randn((M, N), dtype=torch.float32, device=dev, generator=gen)
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
+    if page_table_cols:
+        page_table = torch.randint(
+            0,
+            1 << 20,
+            (M, page_table_cols),
+            dtype=torch.int32,
+            device=dev,
+            generator=gen,
+        )
+        if page_table_cols == 1:
+            page_table.zero_()
+    else:
+        page_table = None
+    out = torch.empty((M, K), dtype=torch.int32, device=dev)
+    raw = torch.empty((M, K), dtype=torch.int32, device=dev) if with_raw else None
+    metadata = plan_topk_v2(seq_lens)
+    torch.cuda.synchronize()
+
+    def call():
+        topk_transform_paged_v2(
+            scores, seq_lens, page_table, out, page_size, metadata, raw
+        )
+
+    return call

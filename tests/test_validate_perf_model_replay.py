@@ -295,6 +295,27 @@ def test_unknown_trace_name_has_no_perf_model():
         run_perf_model_from_event("unknown::op", [], [], None, None)
 
 
+def test_case_kernels_reach_the_model():
+    """A launcher-keyed model that reads its build key from the launched kernel
+    (DSV41MonoRunner) scores a case only when the case's traced kernels are
+    passed through."""
+    S = 12
+    case = (
+        "launcher_shapes::DSV41MonoRunner_k1",
+        [[S, 5120], [S, 4, 5120], [S, 4], [S, 4, 4], [S, 4], [S], [S],
+         [551, 149760], [], [[S, 128], [S], [S, 512], [S]], []],
+        ["c10::BFloat16", "c10::BFloat16", "float", "float", "float", "long int",
+         "long int", "unsigned char", "Scalar", "TensorList", "Scalar"],
+        None,
+        [""] * 8 + ["256", "", "False"],
+    )  # fmt: skip
+    assert run_perf_model_from_event(*case)[0] is None
+    flops, _, precision = run_perf_model_from_event(
+        *case, trace_kernels=["aiter::dsv41_mono_k1_s12_tp4_kt1_f1_i0"]
+    )
+    assert flops == 487096320 and precision == "fp8"
+
+
 @pytest.mark.parametrize(
     "params, expected",
     [

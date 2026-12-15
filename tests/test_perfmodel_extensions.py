@@ -15,6 +15,7 @@ from TraceLens.PerfModel.extensions import (
     attention_perf_model_extensions as aext,
     attention_perf_model_extensions as attn_ext,
     custom_ar_all_reduce,
+    dsv41_mono_perf_model_extensions as mono_ext,
     gdn_attention_core,
     get_pseudo_op_category_only_mappings,
     get_pseudo_op_mappings,
@@ -8900,3 +8901,246 @@ class TestGlm52DsaPerfModels:
         )
         assert model.flops() is None
         assert model.bytes() is None
+
+
+class TestDsv41MonoK1:
+    _NAME = "launcher_shapes::DSV41MonoRunner_k1"
+
+    @classmethod
+    def _event(cls, key="s12_tp4_kt1_f1_i0", S=12, fold=True, index=False, w=128):
+        mixes = ([S, 5120], [S, 4], [S, 4, 4]) if fold else ([], [], [])
+        return {
+            "name": cls._NAME,
+            "kernel_details": [{"name": f"aiter::dsv41_mono_k1_{key}"}],
+            "args": {
+                "Input Dims": [
+                    mixes[0], [S, 4, 5120], mixes[1], mixes[2], [S, 4], [S], [S],
+                    [551, 149760], [], [[S, w], [S], [S, 512], [S]], [],
+                ],  # fmt: skip
+                "Input type": [
+                    "c10::BFloat16" if fold else "", "c10::BFloat16",
+                    "float" if fold else "", "float" if fold else "", "float",
+                    "long int", "long int", "unsigned char", "Scalar", "TensorList",
+                    "Scalar",
+                ],  # fmt: skip
+                "Concrete Inputs": [""] * 8
+                + ["256", "", str(index)],
+            },
+        }
+
+    def test_mapped_on_launcher(self):
+        mappings = get_pseudo_op_mappings()
+        assert mappings[self._NAME] is mono_ext.dsv41_mono_k1
+        assert not any("dsv41_mono_k1_" in k for k in mappings)
+
+    def test_fold_key_table(self):
+        model = mono_ext.dsv41_mono_k1(self._event())
+        S, H = 12, 5120
+        wqkv, wqb = 1792 * H, 16 * 512 * 1280
+        assert model.flops() == (
+            2 * S * wqkv + 2 * S * wqb + 2 * S * 24 * 4 * H + 2 * S * 4 * H * 7
+        )
+        weights = (wqkv + wqb) * (1 + 1 / 1024) + 24 * 4 * H * 4 + 27 * 4
+        weights += (H + 1280 + 512) * 2
+        acts = S * 4 * H * 2 + S * 4 * 4 + S * (H * 2 + 20 * 4) + S * (16 + 256)
+        keys = S * (128 + 512 + 2) * 4
+        writes = S * 4 * H * 2 + S * 24 * 4 + S * 584 + S * 8192 * 2 + S * 642 * 4
+        assert model.bytes() == pytest.approx(weights + acts + keys + writes)
+        assert model.param_details["build_key"] == "s12_tp4_kt1_f1_i0"
+        assert model.get_compute_precision() == "fp8"
+        assert model.get_maf_type() == "matrix"
+        assert model.category == "GEMM"
+
+    def test_stages_sum_to_totals(self):
+        model = mono_ext.dsv41_mono_k1(self._event())
+        p = model.param_details
+        assert set(p["stage_flops"]) == set(p["stage_bytes"]) == {
+            "mhc_seam", "wqkv_a", "wq_b", "kv_store", "key_table", "index_out",
+        }  # fmt: skip
+        assert model.flops() == sum(p["stage_flops"].values())
+        assert model.bytes() == sum(p["stage_bytes"].values())
+        S, H = 12, 5120
+        assert p["stage_flops"]["wqkv_a"] == perf_model.GEMM.flops_func(
+            S, 1792, H, False
+        )
+        assert p["stage_flops"]["mhc_seam"] == (
+            pext.mhc_post.flops_func(S, 4, H)
+            + pext.mhc_pre_gemm_sqrsum.flops_func(S, 24, 4 * H)
+            + 4 * S * 4 * H
+        )
+
+    def test_variants(self):
+        base = mono_ext.dsv41_mono_k1(self._event())
+        settled = mono_ext.dsv41_mono_k1(self._event("s12_tp4_kt1_f0_i0", fold=False))
+        assert base.flops() - settled.flops() == 2 * 12 * 4 * 5120 * 5
+        assert base.bytes() - settled.bytes() == 12 * (5120 * 2 + 20 * 4)
+        index = mono_ext.dsv41_mono_k1(self._event("s12_tp4_kt0_f1_i1", index=True))
+        assert index.param_details["index"] and not index.param_details["kt"]
+        assert index.bytes() - base.bytes() == 12 * (5120 + 1280) * 2 - 12 * (
+            (128 + 512 + 2) * 4 + 642 * 4
+        )
+        draft = mono_ext.dsv41_mono_k1(
+            self._event("s10_tp4_kt1_f0_i0_e128_k3_u1_w192", S=10, fold=False, w=192)
+        )
+        assert draft.param_details["swa_width"] == 192
+        assert draft.param_details["build_key"] == "s10_tp4_kt1_f0_i0_e128_k3_u1_w192"
+
+    @pytest.mark.parametrize(
+        "kernel_details",
+        [None, [], [{"name": "aiter::dsv41_mono_k2_s12_tp4_c1_i0"}]],
+        ids=["missing", "empty", "other_kernel"],
+    )
+    def test_no_k1_kernel_is_no_perf(self, kernel_details):
+        event = self._event()
+        if kernel_details is None:
+            del event["kernel_details"]
+        else:
+            event["kernel_details"] = kernel_details
+        model = mono_ext.dsv41_mono_k1(event)
+        assert model.flops() is None and model.bytes() is None
+        assert model.get_compute_precision() is None
+
+    def test_build_key_rows_mismatch_is_no_perf(self):
+        event = self._event()
+        event["kernel_details"] = [{"name": "aiter::dsv41_mono_k1_s10_tp4_kt1_f1_i0"}]
+        assert mono_ext.dsv41_mono_k1(event).flops() is None
+
+
+class TestDsv41MonoK2:
+    """sgl-amd-mono DeepSeek-V4.1 K2 decode launch (attention back + MoE)."""
+
+    _NAME = "launcher_shapes::DSV41MonoRunner_k2"
+
+    def _event(self, key="s12_tp4_c1_i0", rows=12, comp_block=128, width=128):
+        compressed = "_c1_" in key
+        topk_rows = rows if compressed else 48
+        return {
+            "name": self._NAME,
+            "kernel_details": [{"name": f"aiter::dsv41_mono_k2_{key}"}],
+            "args": {
+                "Input Dims": [
+                    [],
+                    [rows],
+                    [551, 149760],
+                    [],
+                    [223102, 74880] if compressed else [],
+                    [],
+                    [],
+                    [rows],
+                    [[rows, width], [rows], [topk_rows, 512], [topk_rows]],
+                    [],
+                ],
+                "Input type": [
+                    "Scalar",
+                    "long int",
+                    "unsigned char",
+                    "Scalar",
+                    "unsigned char" if compressed else "",
+                    "Scalar",
+                    "",
+                    "long int",
+                    "TensorList",
+                    "Scalar",
+                ],
+                "Concrete Inputs": [
+                    str(rows),
+                    "",
+                    "",
+                    "256",
+                    "",
+                    str(comp_block if compressed else 0),
+                    "",
+                    "",
+                    "",
+                    str("_i1" in key),
+                ],
+            },
+        }
+
+    def test_mapping(self):
+        from TraceLens.PerfModel.torch_op_mapping import categorize_torch_op
+
+        mappings = get_pseudo_op_mappings()
+        assert mappings[self._NAME] is mono_ext.dsv41_mono_k2
+        assert not any("dsv41_mono_k2_" in k for k in mappings)
+        assert categorize_torch_op({"name": self._NAME}) == "MoE_fused"
+
+    def test_key_budget_without_annotation(self):
+        m = mono_ext.dsv41_mono_k2(self._event())
+        p = m.param_details
+        assert (p["keys_window"], p["keys_topk"], p["keys_source"]) == (
+            128,
+            512,
+            "budget",
+        )
+        assert p["compress_ratio"] == 2 and p["heads"] == 16 and p["inter"] == 576
+        S, H, D, O, N, I = 12, 16, 512, 2048, 5120, 576
+        assert m.flops() == (
+            4 * S * H * D * 640
+            + 2 * S * O * 4096
+            + 2 * S * N * O
+            + 2 * S * 24 * 4 * N
+            + 52 * S * N
+            + 2 * S * 384 * N
+            + 6 * S * N * I
+            + S * N  # shared expert output
+            + 6 * S * 6 * N * I
+            + S * N * (2 * 6 - 1)  # weighted sum of the 6 routed outputs
+        )
+        e_act = 384 * (1 - (1 - 6 / 384) ** 12)
+        assert p["stage_bytes"]["routed"] == pytest.approx(
+            e_act * 3 * I * N * (1 / 2 + 1 / 32)
+        )
+        assert m.get_compute_precision() == "fp8"
+        assert m.get_maf_type() == "matrix"
+
+    def test_stages_reuse_family_formulas(self):
+        m = mono_ext.dsv41_mono_k2(self._event())
+        p = m.param_details
+        S, N, I = 12, 5120, 576
+        assert m.flops() == sum(p["stage_flops"].values())
+        assert m.bytes() == sum(p["stage_bytes"].values())
+        assert p["stage_flops"]["attention"] == aext.SparseMLAAttention.flops_func(
+            S * 640, 16, 512, 512
+        )
+        assert p["stage_flops"]["routed"] == FusedMoE.flops_func(S, N, I, 6, True)
+        assert p["stage_bytes"]["shared"] == pytest.approx(
+            FusedMoE.bytes_func(S, N, I, 1, 1, True, 0, 1 + 1 / 1024, 0)
+        )
+
+    def test_annotation_caps_keys(self):
+        event = self._event()
+        event["annotation"] = (
+            "step[TARGET_VERIFY bs=2 c_sq=12 c_sqsq=72 c_sqsk=6000 c_sk=1000]"
+        )
+        p = mono_ext.dsv41_mono_k2(event).param_details
+        # ctx 500 a row: the full window, ctx / ratio 2 = 250 top-k rows
+        assert (p["keys_window"], p["keys_topk"], p["keys_source"]) == (
+            128,
+            250,
+            "annotation",
+        )
+        # an annotation for other rows than this launch's is not used
+        event["annotation"] = (
+            "step[TARGET_VERIFY bs=2 c_sq=6 c_sqsq=18 c_sqsk=6000 c_sk=1000]"
+        )
+        assert mono_ext.dsv41_mono_k2(event).param_details["keys_source"] == "budget"
+
+    def test_draft_route(self):
+        event = self._event("s10_tp4_c0_i0_e128_k3_u1_w192", rows=10, width=192)
+        m = mono_ext.dsv41_mono_k2(event)
+        p = m.param_details
+        assert (p["num_experts"], p["topk"], p["ug_groups"]) == (128, 3, 1)
+        assert (p["keys_window"], p["keys_topk"], p["compressed"]) == (192, 0, 0)
+        assert p["stage_flops"]["routed"] == 6 * 10 * 3 * 5120 * 576 + 10 * 5120 * 5
+
+    def test_mismatched_build_key_is_no_perf(self):
+        # rows 10 against the kernel's s12
+        m = mono_ext.dsv41_mono_k2(self._event(rows=10))
+        assert m.flops() is None and m.bytes() is None
+
+    def test_no_kernel_details_is_no_perf(self):
+        event = self._event()
+        del event["kernel_details"]
+        m = mono_ext.dsv41_mono_k2(event)
+        assert m.flops() is None and m.bytes() is None
