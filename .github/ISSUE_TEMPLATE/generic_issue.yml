@@ -12,20 +12,7 @@ body:
       value: |
         **Note to AMDers:** This is a public repository. Do NOT add any private, confidential, or customer-related data, code, or information to this repo.
 
-        Filing a bug? Use the **Bug Report** template instead so you can attach a reproducer.
-  - type: dropdown
-    id: type
-    attributes:
-      label: Issue Type
-      options:
-        - Feature Request
-        - Enhancement
-        - Documentation
-        - Question
-        - Other
-      default: 0
-    validations:
-      required: true
+        Filing a bug? Use the **Bug Report** template instead.
   - type: textarea
     id: description
     attributes:
