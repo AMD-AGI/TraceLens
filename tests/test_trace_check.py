@@ -1043,7 +1043,8 @@ class TestTraceConstantsAvailable:
         assert finding.status == Status.WARN
         assert finding.message == (
             "Performance models need model constants. Pass --model with the "
-            "model's HF id, checkpoint directory, or config.json"
+            "model's HF id, checkpoint directory, or config.json, or pass the "
+            "constants with --model-constant key=value"
         )
         missing = {
             "fused_k_norm_rope_q_flashmla": ["head_dim", "qk_rope_head_dim"],
@@ -1062,7 +1063,8 @@ class TestTraceConstantsAvailable:
             "status": "WARN",
             "message": (
                 "Performance models need model constants. Pass --model with the "
-                "model's HF id, checkpoint directory, or config.json"
+                "model's HF id, checkpoint directory, or config.json, or pass the "
+                "constants with --model-constant key=value"
             ),
             "details": f"Affected performance models and their model constants: {missing}",
         }

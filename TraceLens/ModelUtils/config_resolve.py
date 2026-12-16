@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import logging
@@ -139,22 +140,94 @@ class TraceConstants:
     # Multi-token prediction
     NUM_MTP_LAYERS = ("num_mtp_layers", "num_nextn_predict_layers")
 
-    def __init__(self, config: dict[str, Any] | None = None, source: str = ""):
-        self._config = config or {}
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        source: str = "",
+        overrides: dict[str | tuple[str, ...], Any] | None = None,
+    ):
+        # ``overrides`` (constant -> value, from :meth:`parse_overrides`) are
+        # written over a copy of the config. Every key the constant may be stored
+        # under is dropped first, so the override wins whichever key the config
+        # uses; a None override leaves the constant unstated.
+        self._config = dict(config or {})
+        for constant, value in (overrides or {}).items():
+            for key in self.keys(constant):
+                self._config.pop(key, None)
+            if value is not None:
+                self._config[self.keys(constant)[0]] = value
         self.source = source
 
     @classmethod
-    def from_model(cls, model, revision=None) -> TraceConstants:
+    def from_model(cls, model, revision=None, overrides=None) -> TraceConstants:
         """Constants from a Hugging Face model id, checkpoint directory or ``config.json``.
 
-        ``model`` None (no ``--model``) gives constants that state nothing.
+        ``model`` None (no ``--model``) gives constants that state nothing but
+        ``overrides``. ``overrides`` is what :meth:`parse_overrides` accepts --
+        ``key=value`` strings or a mapping of config keys -- and wins over the
+        model's config.
         """
-        if not model:
-            return cls()
-        config, source = load_checkpoint_config(model, revision=revision)
-        constants = cls(config, source)
-        logger.info(f"Model constants from {source}: {constants.as_dict()}")
+        parsed = cls.parse_overrides(overrides)
+        config, source = (
+            load_checkpoint_config(model, revision=revision) if model else ({}, "")
+        )
+        if parsed:
+            source = f"{source} with --model-constant" if source else "--model-constant"
+        constants = cls(config, source, parsed)
+        if model or parsed:
+            logger.info(f"Model constants from {source}: {constants.as_dict()}")
         return constants
+
+    @staticmethod
+    def _split(item: str) -> tuple[str, Any]:
+        """``"key=value"`` -> ``(key, value)``, the value read as JSON first, so
+        ``true``, ``64`` and ``null`` mean what they do in ``config.json``; other
+        text stays a string."""
+        key, separator, raw = item.partition("=")
+        if not separator:
+            raise ValueError(f"expected key=value, got {item!r}")
+        try:
+            return key.strip(), json.loads(raw)
+        except ValueError:
+            return key.strip(), raw
+
+    @classmethod
+    def parse_overrides(cls, items) -> dict[str | tuple[str, ...], Any]:
+        """User-supplied constants, by constant.
+
+        ``items`` is a sequence of ``key=value`` strings (``--model-constant``,
+        repeatable) or a mapping of key to value (a run YAML's
+        ``model_constants``). A key is any config key a constant is stored
+        under, so ``sliding_window_size=128`` sets ``SLIDING_WINDOW``; a value
+        of None (``null``) makes the constant unstated. An unknown key raises
+        ``ValueError`` naming the valid ones.
+        """
+        if not items:
+            return {}
+        if not isinstance(items, dict) and not (
+            isinstance(items, (list, tuple))
+            and all(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                "model constants must be a mapping of config keys to values or a "
+                f"list of key=value, got {items!r}"
+            )
+        # Every config key any constant is stored under -> that constant.
+        known = {
+            key: constant
+            for constant in cls.all().values()
+            for key in cls.keys(constant)
+        }
+        pairs = items.items() if isinstance(items, dict) else map(cls._split, items)
+        parsed: dict[str | tuple[str, ...], Any] = {}
+        for key, value in pairs:
+            if key not in known:
+                raise ValueError(
+                    f"unknown model constant {key!r}; valid keys: "
+                    + ", ".join(sorted(known))
+                )
+            parsed[known[key]] = value
+        return parsed
 
     @staticmethod
     def keys(constant: str | tuple[str, ...]) -> tuple[str, ...]:
@@ -724,3 +797,13 @@ def load_checkpoint_config(
 
 # The constants of a run without ``--model``: every lookup is None.
 NO_TRACE_CONSTANTS = TraceConstants()
+
+
+def model_constant_arg(item: str) -> str:
+    """argparse ``type`` for ``--model-constant``: rejects a malformed item or an
+    unknown key as a usage error, before any trace is loaded."""
+    try:
+        TraceConstants.parse_overrides([item])
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return item

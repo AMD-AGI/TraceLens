@@ -445,7 +445,8 @@ def _check_trace_constants_available(ctx) -> List[TraceCheck]:
     """Warn when ops use perf models whose model constants the run does not have.
 
     ``missing_trace_constants`` maps each such op to the config keys it lacks;
-    ``model_config_source`` is the ``--model`` config it was checked against.
+    ``model_config_source`` is where the run's constants came from: the
+    ``--model`` config, ``--model-constant`` or both.
     """
     missing_by_op = ctx["missing_trace_constants"]
     if not missing_by_op:
@@ -458,7 +459,8 @@ def _check_trace_constants_available(ctx) -> List[TraceCheck]:
     else:
         message = (
             "Performance models need model constants. Pass --model with the "
-            "model's HF id, checkpoint directory, or config.json"
+            "model's HF id, checkpoint directory, or config.json, or pass the "
+            "constants with --model-constant key=value"
         )
     return [
         TraceCheck(

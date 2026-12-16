@@ -78,7 +78,9 @@ default is `trace_index_reports/`.
 
 `--model` passes the traced model's Hugging Face id, checkpoint directory, or
 `config.json` to those generated reports, so perf models that need model
-architecture constants report numbers. See
+architecture constants report numbers. `--model-constant KEY=VALUE`
+(repeatable) passes individual constants, overriding the same constant from
+`--model`. See
 [TraceLens model constants for performance models](../reference/trace-constants.md).
 
 A failed trace is recorded and the rest of the list still runs. For inference,

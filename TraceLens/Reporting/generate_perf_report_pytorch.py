@@ -10,7 +10,7 @@ import importlib.util
 import os
 import re
 import warnings
-from typing import Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -19,7 +19,7 @@ from TraceLens import NcclAnalyser, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.IdleTimeAnalyser import IdleThresholds, IdleTimeAnalyser
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
-from TraceLens.ModelUtils.config_resolve import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants, model_constant_arg
 from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Reporting.reporting_utils import (
     add_gpu_arch_cli_args,
@@ -483,6 +483,8 @@ def generate_perf_report_pytorch(
     inductor_cache_dir: Optional[str] = None,
     # Hugging Face model id, checkpoint directory or config.json for model constants
     model: Optional[str] = None,
+    # ``key=value`` strings or a mapping of config keys; overrides ``model``'s config
+    model_constants: Optional[Union[Sequence[str], Mapping[str, Any]]] = None,
     group_by_num_kernels: bool = False,
     enable_origami_gemm: bool = False,
     enable_origami_sdpa_tile: bool = False,
@@ -510,7 +512,7 @@ def generate_perf_report_pytorch(
         enable_origami_gemm=enable_origami_gemm,
         inductor_cache_dir=inductor_cache_dir,
         enable_origami_sdpa_tile=enable_origami_sdpa_tile,
-        trace_constants=TraceConstants.from_model(model),
+        trace_constants=TraceConstants.from_model(model, overrides=model_constants),
     )
 
     ## Apply annotation for vLLM eager and replay phase
@@ -1314,6 +1316,15 @@ def main():
         "model. Used to populate model architecture constants in performance models.",
     )
     parser.add_argument(
+        "--model-constant",
+        dest="model_constants",
+        action="append",
+        type=model_constant_arg,
+        default=None,
+        metavar="KEY=VALUE",
+        help="A model constant for performance models. See list of config keys in docs/reference/trace-constants.md. Pass --model-constant per model constant. Example: --model-constant qk_rope_head_dim=64 --model-constant is_causal=true",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1380,6 +1391,7 @@ def main():
         detect_recompute=args.detect_recompute,
         inductor_cache_dir=args.inductor_cache_dir,
         model=args.model,
+        model_constants=args.model_constants,
         include_call_stack=args.include_call_stack,
         enable_idle_analysis=args.enable_idle_analysis,
         enable_augmented_trace=args.enable_augmented_trace,

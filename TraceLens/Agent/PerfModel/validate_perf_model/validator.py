@@ -66,7 +66,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.replay.attention import (
     compute_varlen_annotation_stats,
     make_varlen_seqlens,
 )
-from TraceLens.ModelUtils.config_resolve import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants, model_constant_arg
 
 # Constants
 
@@ -1414,8 +1414,19 @@ def main():
         "validated model. Used to populate model architecture constants in "
         "performance models; without it, ops that need them predict no perf.",
     )
+    parser.add_argument(
+        "--model-constant",
+        dest="model_constants",
+        action="append",
+        type=model_constant_arg,
+        default=None,
+        metavar="KEY=VALUE",
+        help="A model constant for performance models. See list of config keys in docs/reference/trace-constants.md. Pass --model-constant per model constant. Example: --model-constant qk_rope_head_dim=64 --model-constant is_causal=true",
+    )
     args = parser.parse_args()
-    args.trace_constants = TraceConstants.from_model(args.model)
+    args.trace_constants = TraceConstants.from_model(
+        args.model, overrides=args.model_constants
+    )
     if os.sep in args.rocprofv3_path:
         args.rocprofv3_path = os.path.abspath(args.rocprofv3_path)
 

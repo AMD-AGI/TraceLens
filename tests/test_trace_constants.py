@@ -149,3 +149,94 @@ def test_analyzer_builds_models_with_its_constants():
     assert model.trace_constants is constants
     assert model.param_details["d_h"] == 512
     assert model.flops() == 4 * (2 * 512 + 6 * 64)
+
+
+def test_model_constant_overrides_win_over_the_config(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_DSV4_CONFIG))
+    constants = TraceConstants.from_model(
+        str(tmp_path), overrides=["qk_rope_head_dim=32", "is_causal=true"]
+    )
+    assert constants.get(TraceConstants.QK_ROPE_HEAD_DIM) == 32
+    assert constants.get(TraceConstants.IS_CAUSAL) is True
+    # Constants the overrides do not name still come from the config.
+    assert constants.get(TraceConstants.HEAD_DIM) == 512
+    assert constants.source.endswith("config.json with --model-constant")
+
+
+def test_model_constant_override_replaces_the_constant_under_any_of_its_keys():
+    # The config states the window as ``sliding_window``; an override named by
+    # the other key still replaces it rather than losing to the preferred key.
+    constants = TraceConstants(
+        {"sliding_window": 128},
+        overrides=TraceConstants.parse_overrides(["sliding_window_size=256"]),
+    )
+    assert constants.get(TraceConstants.SLIDING_WINDOW) == 256
+    assert constants.as_dict()["sliding_window"] == 256
+
+
+def test_model_constants_without_a_model():
+    constants = TraceConstants.from_model(None, overrides={"index_topk": 1024})
+    assert constants.as_dict() == {"index_topk": 1024}
+    assert constants.source == "--model-constant"
+    assert TraceConstants.from_model(None).source == ""
+
+
+def test_parse_overrides_reads_values_as_json():
+    parsed = TraceConstants.parse_overrides(
+        [
+            "head_dim=128",
+            "attention_bias=false",
+            "torch_dtype=bfloat16",
+            "index_topk=null",
+        ]
+    )
+    assert parsed == {
+        TraceConstants.HEAD_DIM: 128,
+        TraceConstants.ATTENTION_BIAS: False,
+        TraceConstants.TORCH_DTYPE: "bfloat16",
+        TraceConstants.INDEX_TOPK: None,
+    }
+    # ``null`` unsets the constant even when the config states it.
+    constants = TraceConstants({"index_topk": 512}, overrides=parsed)
+    assert constants.get(TraceConstants.INDEX_TOPK) is None
+
+
+def test_parse_overrides_rejects_unknown_keys_and_malformed_items():
+    for bad in (["head_dims=128"], ["head_dim"], ["=128"], "head_dim=128"):
+        try:
+            TraceConstants.parse_overrides(bad)
+        except ValueError as error:
+            if bad == ["head_dims=128"]:
+                assert "unknown model constant 'head_dims'" in str(error)
+                assert "head_dim" in str(error)
+        else:
+            raise AssertionError(f"{bad!r} was accepted")
+
+
+def test_a_repeated_override_takes_the_last_value():
+    parsed = TraceConstants.parse_overrides(["head_dim=64", "head_dim=128"])
+    assert parsed == {TraceConstants.HEAD_DIM: 128}
+
+
+def test_missing_constants_honor_overrides():
+    from types import SimpleNamespace
+
+    tree = SimpleNamespace(
+        events=[{"name": "sgl_kernel::deepseek_v4_topk_transform_512"}]
+    )
+    assert tree_perf.missing_trace_constants(tree, TraceConstants()) == {
+        "sgl_kernel::deepseek_v4_topk_transform_512": ["index_topk"]
+    }
+    supplied = TraceConstants.from_model(None, overrides=["index_topk=512"])
+    assert tree_perf.missing_trace_constants(tree, supplied) == {}
+
+
+def test_parse_overrides_rejects_inputs_that_are_not_a_mapping_or_strings():
+    for bad in (64, "head_dim=64", [64], {"head_dim"}):
+        try:
+            TraceConstants.parse_overrides(bad)
+        except ValueError as error:
+            assert "must be a mapping" in str(error)
+        else:
+            raise AssertionError(f"{bad!r} was accepted")
+    assert TraceConstants.parse_overrides(("head_dim=64",)) == {"head_dim": 64}

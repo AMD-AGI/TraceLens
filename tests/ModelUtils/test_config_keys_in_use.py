@@ -86,14 +86,21 @@ RETIRED = {
 def _multi_key_reads() -> set[tuple[str, ...]]:
     text = SOURCE.read_text(encoding="utf-8")
     found: set[tuple[str, ...]] = set()
-    for match in re.finditer(r"_get\(config,\s*((?:\"[^\"]+\"\s*,?\s*)+)\)", text):
+    # Each list is "item (, item)* ,?" so whitespace has one parse; an optional
+    # comma between two ``\s*`` inside the repeat backtracks exponentially.
+    for match in re.finditer(
+        r'_get\(config,\s*("[^"]+"(?:\s*,\s*"[^"]+")*)\s*(?:,\s*)?\)', text
+    ):
         names = tuple(re.findall(r'"([^"]+)"', match.group(1)))
         if len(names) > 1:
             found.add(names)
     # ``_get(config, TraceConstants.A, TraceConstants.B, ...)`` reads several
     # different constants, first one stated.
     for match in re.finditer(
-        r"_get\(\s*config,\s*((?:TraceConstants\.[A-Z_0-9]+\s*,?\s*)+)\)", text
+        r"_get\(\s*config,\s*"
+        r"(TraceConstants\.[A-Z_0-9]+(?:\s*,\s*TraceConstants\.[A-Z_0-9]+)*)"
+        r"\s*(?:,\s*)?\)",
+        text,
     ):
         names = re.findall(r"TraceConstants\.([A-Z_0-9]+)", match.group(1))
         keys = tuple(

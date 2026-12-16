@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 import yaml
 
 from TraceLens.Agent.Analysis.utils.arch_utils import list_platforms
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.Reporting.aggregate_perf_reports import (
     POLICIES,
     POLICY_BY_NODE,
@@ -67,6 +68,7 @@ _JOB_KEYS = frozenset(
         "platform",
         "gpu_arch_json_path",
         "model",
+        "model_constants",
         "capture_folder",
         "compare_to",
         "precomputed_diff_stats",
@@ -121,6 +123,7 @@ class PlannedJob:
     compare_capture_folder: Optional[str]
     precomputed_diff_stats: Optional[str]
     model: Optional[str]
+    model_constants: Any
     output_xlsx_path: str
     output_csvs_dir: str
     kwargs: Dict[str, Any] = field(default_factory=dict)
@@ -164,6 +167,10 @@ def plan_reports(config: Mapping[str, Any]) -> List[PlannedJob]:
 
     accepted = _accepted_params(_report_targets()[mode])
     kwargs = _report_kwargs(config, accepted, _CLI_DEFAULTS[mode])
+    if "model_constants" in kwargs:
+        kwargs["model_constants"] = _model_constants(
+            kwargs["model_constants"], "model_constants"
+        )
     policy = _aggregation_policy(config)
 
     multi = len(jobs) > 1
@@ -184,12 +191,13 @@ def plan_reports(config: Mapping[str, Any]) -> List[PlannedJob]:
             parsed["name"] = parsed["name"] or node_id
         # ``model`` is either top-level, for every job, or set per job when the
         # jobs' traces come from different models -- never both.
-        if parsed["model"] is not None and "model" in kwargs:
-            raise ConfigError(
-                f"model is set both at the top level and on jobs[{index}]; set it at "
-                "the top level when every job runs the same model, or on each job "
-                "when they differ."
-            )
+        for key in ("model", "model_constants"):
+            if parsed[key] is not None and key in kwargs:
+                raise ConfigError(
+                    f"{key} is set both at the top level and on jobs[{index}]; set it "
+                    "at the top level when every job runs the same model, or on each "
+                    "job when they differ."
+                )
         name = parsed["name"]
         if name is not None:
             if name in names:
@@ -251,6 +259,8 @@ def run_config(
             call["gpu_arch_json_path"] = plan.gpu_arch_json_path
         if plan.model is not None:
             call["model"] = plan.model
+        if plan.model_constants is not None:
+            call["model_constants"] = plan.model_constants
         if plan.capture_folder is not None:
             call["augmented_tree"] = merge(plan.capture_folder, plan.trace_path)
         if plan.compare_trace_path is not None:
@@ -307,6 +317,8 @@ def _resolved_from_plans(plans: List[PlannedJob], policy: Optional[str]) -> dict
             job["gpu_arch_json_path"] = plan.gpu_arch_json_path
         if plan.model is not None:
             job["model"] = plan.model
+        if plan.model_constants is not None:
+            job["model_constants"] = plan.model_constants
         if plan.capture_folder is not None:
             job["capture_folder"] = plan.capture_folder
         if plan.compare_trace_path is not None:
@@ -528,6 +540,9 @@ def _validate_job(
             f"{where}.model must be a Hugging Face model id, checkpoint directory "
             "or config.json path."
         )
+    model_constants = _model_constants(
+        job.get("model_constants"), f"{where}.model_constants"
+    )
 
     return {
         "name": name,
@@ -541,7 +556,18 @@ def _validate_job(
         "compare_capture_folder": compare_capture,
         "precomputed_diff_stats": diff_stats,
         "model": model,
+        "model_constants": model_constants,
     }
+
+
+def _model_constants(value: Any, where: str) -> Any:
+    """``value`` once :meth:`TraceConstants.parse_overrides` accepts it, so a bad
+    ``model_constants`` fails before any report runs."""
+    try:
+        TraceConstants.parse_overrides(value)
+    except ValueError as error:
+        raise ConfigError(f"{where}: {error}") from None
+    return value
 
 
 def _is_name(value: Any) -> bool:

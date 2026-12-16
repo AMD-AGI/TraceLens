@@ -92,7 +92,7 @@ Ex:
   "_check_gpu_idle":        { "status": "INFO", "message": "GPU idle 88.8% — not necessarily a defect (expected for CPU-bound or graph-replay workloads).", "details": "" },
   "_check_trace_constants_available": {
     "status": "WARN",
-    "message": "Performance models need model constants. Pass --model with the model's HF id, checkpoint directory, or config.json",
+    "message": "Performance models need model constants. Pass --model with the model's HF id, checkpoint directory, or config.json, or pass the constants with --model-constant key=value",
     "details": "Affected performance models and their model constants: {'fused_k_norm_rope_q_flashmla': ['head_dim', 'qk_rope_head_dim']}"
   }
 }

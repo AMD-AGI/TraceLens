@@ -10,7 +10,7 @@ import json
 import os
 import sys
 import warnings
-from typing import Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 
 import numpy as np
@@ -23,7 +23,7 @@ from TraceLens import NcclAnalyser, TraceToTree, TraceDiff, TreePerfAnalyzer
 from TraceLens.TraceUtils.utils import trace_check
 from TraceLens.util import DataLoader, most_common_first_dim
 from TraceLens.PerfModel.torch_op_mapping import build_sheet_category_to_op_names
-from TraceLens.ModelUtils.config_resolve import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants, model_constant_arg
 from TraceLens.TreePerf.tree_perf import missing_trace_constants
 from TraceLens.Reporting.generate_perf_report_pytorch import _find_entry_point
 from TraceLens.Reporting.reporting_utils import (
@@ -484,13 +484,15 @@ def generate_perf_report_pytorch(
     include_call_stack: bool = False,
     # Hugging Face model id, checkpoint directory or config.json for model constants
     model: Optional[str] = None,
+    # ``key=value`` strings or a mapping of config keys; overrides ``model``'s config
+    model_constants: Optional[Union[Sequence[str], Mapping[str, Any]]] = None,
 ) -> Dict[str, pd.DataFrame]:
     gpu_arch_json = resolve_gpu_arch(
         gpu_arch_json_path=gpu_arch_json_path,
         gpu_arch_platform=gpu_arch_platform,
         gpu_arch=gpu_arch,
     )
-    trace_constants = TraceConstants.from_model(model)
+    trace_constants = TraceConstants.from_model(model, overrides=model_constants)
     add_python_func = (
         True
         if (
@@ -1292,6 +1294,15 @@ def main():
         "model. Used to populate model architecture constants in performance models.",
     )
     parser.add_argument(
+        "--model-constant",
+        dest="model_constants",
+        action="append",
+        type=model_constant_arg,
+        default=None,
+        metavar="KEY=VALUE",
+        help="A model constant for performance models. See list of config keys in docs/reference/trace-constants.md. Pass --model-constant per model constant. Example: --model-constant qk_rope_head_dim=64 --model-constant is_causal=true",
+    )
+    parser.add_argument(
         "--include_overlap_info",
         action="store_true",
         default=False,
@@ -1361,6 +1372,7 @@ def main():
         group_by_num_kernels=args.group_by_num_kernels,
         include_call_stack=args.include_call_stack,
         model=args.model,
+        model_constants=args.model_constants,
     )
 
 

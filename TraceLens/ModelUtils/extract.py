@@ -2688,42 +2688,21 @@ def parse_architecture(
         architectures[0] if architectures else model_type.replace("_", " ").title()
     )
 
+    def dim(constant: str) -> int | None:
+        return _as_int(_declared_get(config, constant, declared))
+
     spec = ArchitectureSpec(
         name=display_name,
         model_type=model_type,
         architectures=[str(a) for a in architectures],
-        hidden_size=_as_int(
-            _declared_get(config, TraceConstants.HIDDEN_SIZE, declared)
-        ),
-        num_hidden_layers=_as_int(
-            _declared_get(config, TraceConstants.NUM_HIDDEN_LAYERS, declared)
-        ),
-        intermediate_size=_as_int(
-            _declared_get(
-                config,
-                TraceConstants.INTERMEDIATE_SIZE,
-                declared,
-            )
-        ),
-        vocab_size=_as_int(_declared_get(config, TraceConstants.VOCAB_SIZE, declared)),
-        max_position_embeddings=_as_int(
-            _declared_get(config, TraceConstants.MAX_POSITION_EMBEDDINGS, declared)
-        ),
-        num_attention_heads=_as_int(
-            _declared_get(
-                config,
-                TraceConstants.NUM_ATTENTION_HEADS,
-                declared,
-            )
-        ),
-        num_key_value_heads=_as_int(
-            _declared_get(
-                config,
-                TraceConstants.NUM_KEY_VALUE_HEADS,
-                declared,
-            )
-        ),
-        head_dim=_as_int(_declared_get(config, TraceConstants.HEAD_DIM, declared)),
+        hidden_size=dim(TraceConstants.HIDDEN_SIZE),
+        num_hidden_layers=dim(TraceConstants.NUM_HIDDEN_LAYERS),
+        intermediate_size=dim(TraceConstants.INTERMEDIATE_SIZE),
+        vocab_size=dim(TraceConstants.VOCAB_SIZE),
+        max_position_embeddings=dim(TraceConstants.MAX_POSITION_EMBEDDINGS),
+        num_attention_heads=dim(TraceConstants.NUM_ATTENTION_HEADS),
+        num_key_value_heads=dim(TraceConstants.NUM_KEY_VALUE_HEADS),
+        head_dim=dim(TraceConstants.HEAD_DIM),
         tie_word_embeddings=_as_bool(
             constants.read(TraceConstants.TIE_WORD_EMBEDDINGS)
         ),

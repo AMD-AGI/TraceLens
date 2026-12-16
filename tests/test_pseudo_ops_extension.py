@@ -17,6 +17,7 @@ import os, json, pytest, gzip
 
 from typing import Dict, List
 from copy import deepcopy
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.Trace2Tree.trace_to_tree import TraceToTree
 from TraceLens.TreePerf.tree_perf import TreePerfAnalyzer
 from TraceLens.PerfModel.extensions.megatron_perf_model_extensions import (
@@ -1674,7 +1675,10 @@ class TestMfmaMoe1PseudoOps:
 
         cls = resolve_perf_model_class(MFMA_MOE1_PSEUDO_OP)
         assert cls.__name__ == "mfma_moe1_silu_mul"
-        assert cls(pseudo).flops() == 2 * (1362 * 8) * 4096 * (2 * 4096)
+        # moe_intermediate_size comes from the model config (--model).
+        constants = TraceConstants({"moe_intermediate_size": 4096})
+        model = cls(pseudo, trace_constants=constants)
+        assert model.flops() == 2 * (1362 * 8) * 4096 * (2 * 4096)
 
     def test_registry_gates_on_run_a4w4(self):
         tree = _build_tree(self._events())

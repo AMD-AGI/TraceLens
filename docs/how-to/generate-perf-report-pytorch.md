@@ -425,6 +425,7 @@ The following table describes all optional arguments.
 | `--short_kernel_histogram_bins B` | `100` | Number of bins for the short-kernel histogram. |
 | `--enable_pseudo_ops` | `False` | Augment the tree with pseudo-ops to isolate kernels (for example, `FusedMoE`). |
 | `--model MODEL` | `None` | Hugging Face model id, local checkpoint directory, or `config.json` of the traced model. Used to populate model architecture constants (head dim, sliding window, index top-k, ...) in performance models; without it, ops that need them report no perf and `trace_checks.json` lists them. See [TraceLens model constants for performance models](../reference/trace-constants.md). |
+| `--model-constant KEY=VALUE` | `None` | A model constant for performance models. See list of config keys in [docs/reference/trace-constants.md](../reference/trace-constants.md#available-constants). Example: `qk_rope_head_dim=64` or `is_causal=true`. Repeatable. Overrides the same constant from `--model`; also works without `--model`. |
 | `--include_overlap_info` | `False` | Add kernel-overlap sheets. |
 | `--include_unlinked_kernels` | `False` | Include kernels not linked to a host call stack in the GPU timeline. |
 | `--micro_idle_thresh_us X` | `None` | Split idle gaps shorter than this into a separate micro-idle category. Also the noise threshold for `--enable_idle_analysis` (`5` µs when unset). |

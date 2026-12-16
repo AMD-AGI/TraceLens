@@ -71,6 +71,7 @@ Inference-oriented variant of the PyTorch report.
 | `--comparison_capture_folder` | None | Path to the capture-trace folder for the comparison trace. |
 | `--include_overlap_info` | off | Add `*_kl_overlap` sheets when data exists. |
 | `--model` | None | Hugging Face model id, local checkpoint directory, or `config.json` of the traced model; supplies model constants to perf models, as in `TraceLens_generate_perf_report_pytorch`. |
+| `--model-constant KEY=VALUE` | None | A model constant for performance models. See list of config keys in [docs/reference/trace-constants.md](trace-constants.md#available-constants). Example: `qk_rope_head_dim=64` or `is_causal=true`. Repeatable. Overrides the same constant from `--model`; also works without `--model`. |
 
 Shares most options with `TraceLens_generate_perf_report_pytorch` (output
 paths, short-kernel study, roofline/Origami, comparison, call stack). Run with
