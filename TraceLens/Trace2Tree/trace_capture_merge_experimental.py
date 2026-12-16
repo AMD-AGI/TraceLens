@@ -693,7 +693,10 @@ def build_execution_graph_root_map(graph_tree):
     assigned = {id(g) for _, g_roots in result for g in g_roots}
     orphans = [g for g in graphlaunch_events if id(g) not in assigned]
     root_ids = {id(r) for r in execution_roots}
-    for step in find_step_annotations(graph_tree.events) if orphans else ():
+    # Step labels nest too (a renamed scheduler.run_batch around its step), so
+    # the innermost label takes a launch, as above.
+    steps = find_step_annotations(graph_tree.events) if orphans else []
+    for step in sorted(steps, key=lambda e: e.get("dur", 0)):
         if id(step) in root_ids:
             continue
         g_roots = find_graph_roots_under_execution(step, orphans)
@@ -704,6 +707,8 @@ def build_execution_graph_root_map(graph_tree):
                 )
             )
             result.append((step, g_roots))
+            taken = {id(g) for g in g_roots}
+            orphans = [g for g in orphans if id(g) not in taken]
     result.sort(key=lambda item: item[0].get("ts", 0))
     return result
 
