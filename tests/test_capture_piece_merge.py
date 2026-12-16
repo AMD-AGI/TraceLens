@@ -122,6 +122,23 @@ def test_launch_belongs_only_to_innermost_root():
     ]
 
 
+def test_launch_under_nested_step_labels_maps_to_the_inner_one():
+    # An idle batch's run_batch keeps its name, so the split's renamed run_batch
+    # spans are no execution roots; a renamed span and the step it wraps then
+    # both hold the launch, which is merged once, under the step.
+    idle = _span(1, "scheduler.run_batch", 0, 50)
+    idle_step = _span(2, "step[IDLE bs=0]", 10, 30)
+    renamed = _span(3, "step[DECODE bs=8]", 100, 300)
+    step = _span(4, "step[DECODE bs=8]", 110, 200)
+    launch = _span(5, "hipGraphLaunch", 150, 20)
+    events = [idle, idle_step, renamed, step, launch]
+    root_map = build_execution_graph_root_map(SimpleNamespace(events=events))
+    assert [(r[UID], [g[UID] for g in gs]) for r, gs in root_map] == [
+        (1, []),
+        (4, [5]),
+    ]
+
+
 def test_step_annotations_keep_only_cpu_labels():
     cpu = _span(1, "step[VERIFY bs=8 forward_id=4]", 0, 100)
     gpu = dict(cpu, **{UID: 2, "cat": "gpu_user_annotation"})
