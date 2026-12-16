@@ -25,6 +25,8 @@ def append_trace(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
+    model_constants: Optional[Sequence[str]] = None,
     report_root: Optional[Path] = None,
 ) -> int:
     store = SQLiteTraceIndexStore(db_path)
@@ -36,6 +38,8 @@ def append_trace(
             root=root,
             force=force,
             enable_pseudo_ops=enable_pseudo_ops,
+            model=model,
+            model_constants=model_constants,
             report_root=report_root,
         )
     finally:
@@ -49,6 +53,8 @@ def build_traces(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
+    model_constants: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     store = SQLiteTraceIndexStore(db_path)
     try:
@@ -59,6 +65,8 @@ def build_traces(
             root=root,
             force=force,
             enable_pseudo_ops=enable_pseudo_ops,
+            model=model,
+            model_constants=model_constants,
         )
     finally:
         store.close()
@@ -71,6 +79,8 @@ def generate_report_and_import(
     root: Optional[Path] = None,
     force: bool = False,
     enable_pseudo_ops: bool = False,
+    model: Optional[str] = None,
+    model_constants: Optional[Sequence[str]] = None,
 ) -> int:
     store = SQLiteTraceIndexStore(db_path)
     try:
@@ -81,6 +91,8 @@ def generate_report_and_import(
             root=root,
             force=force,
             enable_pseudo_ops=enable_pseudo_ops,
+            model=model,
+            model_constants=model_constants,
         )
     finally:
         store.close()

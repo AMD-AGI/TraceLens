@@ -81,6 +81,7 @@ section that has STANDALONE / COMPARATIVE variants. Delete the unused variant.
 <!-- report-begin kind=report_mode mode=comparative -->
 <!-- report-end -->
 
+{{LIMITED_ANALYSIS_WARNING}}
 <!-- Warning markers (one per flagged item). Omit entirely if nothing flagged. -->
 
 <!-- report-begin kind=warning -->

@@ -90,6 +90,8 @@ subtrees:
     title: API reference
   - file: reference/perf-report-columns
     title: Performance report columns
+  - file: reference/trace-constants
+    title: Model constants for performance models
   - file: reference/idle-time-columns
     title: Idle time sheets
   - file: reference/trace-index-schema

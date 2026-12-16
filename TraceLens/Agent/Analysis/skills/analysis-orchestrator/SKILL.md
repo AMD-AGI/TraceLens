@@ -29,7 +29,7 @@ Follow **[reference.md](reference.md)** for every step (user prompts, `<prefix>`
 ```
 0. Query User Inputs (interactive answers or a run YAML, Environment Setup) → cache/run_config.yaml
 1. Generate Performance Report (one wrapper call on cache/run_config.yaml; semantic pre-processing first)
-2. Trace-Quality Gate → Deterministic fallback analysis
+2. Trace-Quality Gate → report missing model constants; deterministic fallback analysis
 3-6. Prepare Category Data (GPU Util, Top Ops, Multi-Kernel Data, Category Filtering)
 7. System-Level Analysis (PARALLEL) → system_findings/
 8. Compute Kernel Subagents (PARALLEL) → category_findings/

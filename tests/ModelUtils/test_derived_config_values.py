@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import pytest
 
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.ModelUtils.extract import (
     _config_has_per_layer_typing,
     _with_derived_config_values,
@@ -89,11 +90,11 @@ class TestAConfigKeyIsNotAlwaysAString:
 
     def test_an_int_keyed_entry_does_not_raise(self) -> None:
         config = {"id2label": {0: "LABEL_0"}, "num_hidden_layers": 2}
-        assert _config_has_per_layer_typing(config) is False
+        assert _config_has_per_layer_typing(config, TraceConstants(config)) is False
 
     def test_and_a_real_per_layer_list_is_still_found(self) -> None:
         config = {"id2label": {0: "LABEL_0"}, "moe_layer_freq": [0, 1, 1]}
-        assert _config_has_per_layer_typing(config) is True
+        assert _config_has_per_layer_typing(config, TraceConstants(config)) is True
 
 
 def _patched(monkeypatch, config, live):
