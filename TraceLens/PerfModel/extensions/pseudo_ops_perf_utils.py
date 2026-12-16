@@ -324,4 +324,9 @@ def get_pseudo_op_category_only_mappings():
         "hipModuleLaunchKernel->_hc_gate_mix_kernel.kd (Synthetic Op)": "BinaryElementwise",
         # Qwen GDN decode state update; one kernel of the GDN attention op.
         "vllm::qwen_gdn_attention_core->fused_rearrange_sigmoid_gated_delta_rule_update_kernel.kd (Synthetic Op)": "InferenceAttention",
+        # Qwen4 n-gram embedding (Engram): integer hash of each token's suffix n-grams.
+        "hipModuleLaunchKernel->_ple_ngram_ids_kernel.kd (Synthetic Op)": "elementwise",
+        "sglang_profiler::qwen4_ngram_fused_qwen4_ngram_hash": "elementwise",
+        # Qwen4 n-gram embedding row gather from a pinned host table.
+        "hipModuleLaunchKernel->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
     }
