@@ -663,3 +663,26 @@ def test_model_constants_are_checked_before_any_report_runs(tmp_path):
     }
     with pytest.raises(ConfigError, match="model_constants is set both"):
         plan_reports(_config(tmp_path, jobs=[job], model_constants={"head_dim": 64}))
+
+
+def test_a_job_model_reaches_its_report_and_the_resolved_config(tmp_path):
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model": "deepseek-ai/DeepSeek-V4-Flash",
+    }
+    calls, _ = _run(_config(tmp_path, jobs=[job]))
+    assert calls[0]["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+    resolved = resolve_config(_config(tmp_path, jobs=[job]))
+    assert resolved["jobs"][0]["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+
+
+@pytest.mark.parametrize("model", ["", "   ", 64])
+def test_a_job_model_must_name_a_model(tmp_path, model):
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model": model,
+    }
+    with pytest.raises(ConfigError, match=r"jobs\[0\]\.model must be"):
+        plan_reports(_config(tmp_path, jobs=[job]))

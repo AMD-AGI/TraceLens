@@ -6,10 +6,13 @@
 
 """Unit tests for TraceLens.ModelUtils.config_resolve.TraceConstants."""
 
+import argparse
 import json
 
+import pytest
+
 from TraceLens.PerfModel.extensions import attention_perf_model_extensions as aext
-from TraceLens.ModelUtils.config_resolve import TraceConstants
+from TraceLens.ModelUtils.config_resolve import TraceConstants, model_constant_arg
 from TraceLens.TreePerf import tree_perf
 
 # A multimodal wrapper: the text model's keys sit under ``text_config``.
@@ -57,6 +60,14 @@ def test_get_ignores_values_that_are_not_integers_or_booleans():
     assert constants.get(TraceConstants.INDEX_TOPK) is None
     assert constants.get(TraceConstants.HEAD_DIM) is None
     assert constants.as_dict() == {}
+
+
+def test_get_keeps_a_fraction_and_reads_a_whole_float_as_an_int():
+    constants = TraceConstants({"rms_norm_eps": 1e-6, "hidden_size": 4096.0})
+    # A norm epsilon stays a float; a dimension saved as 4096.0 is an int.
+    assert constants.get(TraceConstants.RMS_NORM_EPS) == 1e-6
+    assert constants.get(TraceConstants.HIDDEN_SIZE) == 4096
+    assert isinstance(constants.get(TraceConstants.HIDDEN_SIZE), int)
 
 
 def test_get_returns_flags_as_booleans():
@@ -240,3 +251,11 @@ def test_parse_overrides_rejects_inputs_that_are_not_a_mapping_or_strings():
         else:
             raise AssertionError(f"{bad!r} was accepted")
     assert TraceConstants.parse_overrides(("head_dim=64",)) == {"head_dim": 64}
+
+
+def test_model_constant_arg_accepts_a_known_key_and_rejects_others_as_usage_errors():
+    assert model_constant_arg("sliding_window_size=128") == "sliding_window_size=128"
+    with pytest.raises(argparse.ArgumentTypeError, match="head_dims"):
+        model_constant_arg("head_dims=64")
+    with pytest.raises(argparse.ArgumentTypeError):
+        model_constant_arg("head_dim")
