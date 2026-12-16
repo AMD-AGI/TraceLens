@@ -1252,8 +1252,26 @@ def main():
     parser.add_argument(
         "--ple_mode",
         default=None,
-        choices=["decode", "prefill"],
+        choices=["decode", "prefill", "spec"],
         help="ple_conv mode (default decode)",
+    )
+    parser.add_argument(
+        "--spec_query_len",
+        type=int,
+        default=None,
+        help="Tokens per request (ple_conv spec mode)",
+    )
+    parser.add_argument(
+        "--token_map",
+        type=int,
+        default=None,
+        help="1: ple_conv reads every other row of a 2x batch through token_indices",
+    )
+    parser.add_argument(
+        "--fuse_residual",
+        type=int,
+        default=None,
+        help="0: ple_conv without outer_residual (default 1)",
     )
     parser.add_argument(
         "--annotation",
@@ -1712,6 +1730,9 @@ def _extract_dims_for_existing_harness(
         ns.dilation = int(pp["dilation"])
         ns.num_reqs = int(pp["num_reqs"])
         ns.ple_mode = pp["mode"]
+        ns.spec_query_len = int(pp["spec_query_len"])
+        ns.token_map = int(len(input_dims) > 11 and bool(input_dims[11]))
+        ns.fuse_residual = int(bool(pp["fuse_residual"]))
         return ns
     if cat in ("norm", "vllm_norm"):
         ns.M = input_dims[0][0] if len(input_dims) > 0 and input_dims[0] else 2048

@@ -61,6 +61,9 @@ INT_FLAGS = (
     "ctx_qlen",
     "dilation",
     "num_reqs",
+    "spec_query_len",
+    "token_map",
+    "fuse_residual",
 )
 STR_FLAGS = (
     "in_dtype",

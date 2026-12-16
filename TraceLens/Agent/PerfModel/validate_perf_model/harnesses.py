@@ -1434,57 +1434,58 @@ def _vllm_qwen4_ple_gate_event(args):
         "dilation": 3,
         "num_reqs": 32,
         "ple_mode": "decode",
+        "spec_query_len": 1,
+        "token_map": 0,
+        "fuse_residual": 1,
     },
     required_args=["M", "N", "K"],
     trace_names=("launcher_shapes::ple_conv",),
     csv_harness=True,
 )
 def _vllm_qwen4_ple_conv_event(args):
-    """Event for ``launcher_shapes::ple_conv`` in decode or prefill mode.
+    """Event for ``launcher_shapes::ple_conv`` in decode, prefill or spec mode.
 
-    Decode has one token per request and no query_start_loc; prefill passes
-    query_start_loc for ``num_reqs`` requests. outer_residual is passed.
+    Decode has one token per request and no query_start_loc; prefill and spec
+    pass query_start_loc for ``num_reqs`` requests, spec also
+    num_accepted_tokens and ``spec_query_len``. ``token_map`` reads M rows of
+    a 2M-row batch through token_indices; ``fuse_residual`` passes
+    outer_residual.
     """
     M, N, K, dil = args.M, args.N, args.K, args.dilation
-    prefill = args.ple_mode == "prefill"
-    R = args.num_reqs if prefill else M
-    S = (K - 1) * dil
+    mode = args.ple_mode
+    R = M if mode == "decode" else args.num_reqs
+    q = args.spec_query_len if mode == "spec" else 1
+    W = (K - 1) * dil + q - 1
+    rows = 2 * M if args.token_map else M
     t = _dtype_from_args(args, "in_dtype", "c10::BFloat16")
-    qsl = (R + 1,) if prefill else ()
+    qsl = (R + 1,) if mode != "decode" else ()
+    num_acc = (R,) if mode == "spec" else ()
+    has_init = () if mode == "spec" else (R,)
+    outer = (rows, N) if args.fuse_residual else ()
+    tok = (M,) if args.token_map else ()
+
+    def stride(shape):
+        return (1,) if len(shape) == 1 else (N, 1) if shape else ()
+
+    dims = [(rows, N), (rows, N), (R + 1, N, W), (N, K), (R,), outer]
+    dims += [(), qsl, num_acc, has_init, (), tok]
+    types = [t, t, t, t, "int", t if outer else "", "Scalar"]
+    types += [
+        "int" if qsl else "",
+        "int" if num_acc else "",
+        "bool" if has_init else "",
+    ]
+    types += ["Scalar", "int" if tok else ""]
+    strides = [stride(d) for d in dims]
+    strides[2] = (W * N, 1, N)
+    strides[3] = (K, 1)
     return {
         "name": "launcher_shapes::ple_conv",
         "args": {
-            "Input Dims": [
-                (M, N),
-                (M, N),
-                (R + 1, N, S),
-                (N, K),
-                (R,),
-                (M, N),
-                (),
-                qsl,
-                (),
-                (R,),
-                (),
-                (),
-            ],
-            "Input type": [t, t, t, t, "int", t, "Scalar"]
-            + ["int" if prefill else "", "", "bool", "Scalar", ""],
-            "Input Strides": [
-                (N, 1),
-                (N, 1),
-                (S * N, 1, N),
-                (K, 1),
-                (1,),
-                (N, 1),
-                (),
-                (1,) if prefill else (),
-                (),
-                (1,),
-                (),
-                (),
-            ],
-            "Concrete Inputs": [""] * 6 + [str(dil), "", "", "", "1", ""],
+            "Input Dims": dims,
+            "Input type": types,
+            "Input Strides": strides,
+            "Concrete Inputs": [""] * 6 + [str(dil), "", "", "", str(q), ""],
         },
     }
 
