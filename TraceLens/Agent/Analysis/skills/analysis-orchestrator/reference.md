@@ -51,7 +51,7 @@ The prompt selects the input mode:
 - **YAML mode**: the prompt says "from config `<config_path>`", optionally with a scope (`standalone`, `comparative`, `semantic` or `multi_trace`). Resolve `<config_path>` to an absolute path. Read `output_dir` from the file and ask only the environment questions (item 5), unless the prompt answers them. Skip the other items. Items 8 and 9 are not asked; apply their YAML-mode rules.
 - **Interactive mode**: the prompt names no config.
 
-**In Interactive mode, when this skill is invoked, immediately ask the user for:**
+**In Interactive mode, when this skill is invoked, immediately ask the user for every item below that the prompt does not explicitly answer. A missing answer is never a skip: only the user can skip an item.**
 
 ### Required Information:
 
@@ -116,29 +116,29 @@ The prompt selects the input mode:
        - Ask "Are you working in a containerized environment (e.g. Docker)?" → if yes, ask for container name → `<container>`
        - Ask "Are you using a virtual environment?" → if yes, ask for venv path → `<venv_path>`
 
-6. **Output Directory** (Optional)
+6. **Output Directory**
    - Ask: "Where should we save analysis results? (Press Enter for default: <trace_directory>/analysis_output)"
    - Default: Same directory as trace file, in `analysis_output/` subdirectory
 
-7. **Extension File** (Optional) → `<extension_file>`
+7. **Extension File** → `<extension_file>`
    - Ask: "Do you have a TraceLens extension file to apply? Press Enter to skip."
    - If provided, resolve to an absolute path and assign to `<extension_file>`.
    - If skipped, set `<extension_file>` to empty (no `extension_file` is set in the config).
 
-8. **Analytical Roofline Augmentation** (Optional) → `<augment_analytical_roofline>`
+8. **Analytical Roofline Augmentation** → `<augment_analytical_roofline>`
    - Ask: "Would you like to augment the roofline with one derived from the model config? Note this will involve additional runtime. Press Enter to skip."
    - If the user agrees, set `<augment_analytical_roofline>`.
    - If skipped, leave `<augment_analytical_roofline>` empty. Step 10.2 does not run.
    - In YAML mode, do not ask. Set `<augment_analytical_roofline>` only when the invoking prompt requests this augmentation; otherwise leave it empty. Do not put this flag in the run YAML.
 
-9. **Model** (Optional, strongly recommended) → `<model>`
+9. **Model** → `<model>`
    - If the user's prompt names the model's Hugging Face id, checkpoint directory or `config.json`, use that without asking.
    - If the answer is a local path (a checkpoint directory or `config.json`), resolve it to an absolute path; a Hugging Face id stays as given.
    **`standalone`, `multi_trace`**
      - Ask: "Which model produced this trace? Give its Hugging Face model id (ex. `deepseek-ai/DeepSeek-V4-Flash`), a local checkpoint directory, or a path to the model's `config.json`. Providing it may give better analysis and is strongly recommended. Press Enter to skip."
      - One model for the run.
    **`comparative`, `semantic`**
-     - Ask: "Which model produced each trace? If both traces come from the same model, give it once."
+     - Ask: "Which model produced each trace? If both traces come from the same model, give it once. Providing it may give better analysis and is strongly recommended. Press Enter to skip."
      - If there's one model → `<model>` for both traces. If two different models → `<model>` for the primary trace (trace1) and `<model2>` for the comparison trace (trace2).
    - If skipped, leave `<model>` (and `<model2>`) empty and continue; the model is not required.
    - In YAML mode, do not ask. If it has no top-level `model:` and some jobs have no `model:`, warn the user once, without asking for it, naming those jobs: "Jobs <jobs> in the run config have no `model`. Providing it may give better analysis and is strongly recommended. Add a top-level `model:` key with the model's Hugging Face id, checkpoint directory or `config.json`, or a `model:` key on each job if their models differ." Then continue.
@@ -635,7 +635,7 @@ If the plot fails (extension-absent branch), retry once. If still failing, proce
 
 **Write order (one heredoc per step):**
 
-   a. **Initialize** — truncate and write the title line, the `report_mode` + any `kind=warning` markers (see the template title block and the Warnings rule below), then `## Executive Summary` (metrics table, `{{PERF_PLOT}}` placeholder). Use `<prefix> tee <output_dir>/analysis.md << 'SECTION_EOF'` (truncating `tee`, not append) for this first write only.
+   a. **Initialize** — truncate and write the title line, the `report_mode` marker, the `{{LIMITED_ANALYSIS_WARNING}}` line + any `kind=warning` markers (see the template title block and the Warnings rule below), then `## Executive Summary` (metrics table, `{{PERF_PLOT}}` placeholder). Use `<prefix> tee <output_dir>/analysis.md << 'SECTION_EOF'` (truncating `tee`, not append) for this first write only.
       - Data sources: `category_data/category_manifest.json` (`gpu_utilization` keys), `priority_data.json` (top bottleneck).
       - `multi_trace`: use the template's MULTI_TRACE Executive Summary.
 
@@ -660,6 +660,16 @@ If the plot fails (extension-absent branch), retry once. If still failing, proce
    f. **Appendix** — append `## Appendix` with `### Model Architecture` and `### Hardware Reference`. Use `<prefix> tee -a <output_dir>/analysis.md << 'SECTION_EOF'`.
       - `cache/model_info.json` — substitute `<model>`, `<architecture>`, `<scale>`, `<precision>` with the four field values.
       - Hardware peaks — read `platform` and `platform_specs` from `category_manifest.json`. For `### Hardware Reference`: substitute `<platform>`, Peak Memory BW = `platform_specs.peak_mem_bw_tbs` TB/s, Peak MAF (BF16) = `platform_specs.max_achievable_tflops.matrix_bf16` TFLOPS, Peak MAF (FP8) = `platform_specs.max_achievable_tflops.matrix_fp8` TFLOPS if present.
+
+After the last write, fill the `{{LIMITED_ANALYSIS_WARNING}}` placeholder:
+
+```bash
+<prefix> python3 -c \"
+import sys
+from TraceLens.Agent.Analysis.utils.report_utils import fill_limited_analysis_warning
+fill_limited_analysis_warning(sys.argv[1])
+\" '<output_dir>'
+```
 
 **Failure exclusion:** Skip any category listed in `load_findings()` output as `failed_system` or `failed_compute`; emit one top `kind=warning` marker per failure and per `high_variance` operation (CoV > 1.0 in `*_metrics.json`) instead. No mid-document `## Warnings` section — validation rejects it.
 
