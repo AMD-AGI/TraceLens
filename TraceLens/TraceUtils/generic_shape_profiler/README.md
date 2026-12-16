@@ -47,9 +47,9 @@ in the trace.
 
 Every other aiter `compile_ops` op is registered as a `torch.ops.aiter.*`
 dispatcher op, so those kernels are already shaped natively and are left
-alone. A `cpp_itfs` entry point or an aiter FlyDSL executable is called with
-raw pointers, so its operands are read from the calling Python wrapper's
-arguments instead.
+alone. A `cpp_itfs` entry point, an aiter FlyDSL executable, or a `@flyc.jit`
+launch that receives no tensor is called with raw pointers, so its operands are
+read from the calling Python wrapper's arguments instead.
 
 TileLang needs its own hook even though it is built on TVM: it compiles TIR to a
 HIP/CUDA library and calls it through its own runtime adapter, never through a

@@ -274,6 +274,24 @@ class TestJaxGPUEventAnalyser:
         )
         assert set(analyser.get_breakdown_df()["gpu_pid"]) == {1, 2}
 
+    def test_idle_threshold_reaches_jax_metrics_and_breakdown(self):
+        events = [
+            _make_jax_gpu_event(1, 1, 0, 10),
+            _make_jax_gpu_event(1, 1, 15, 10),
+            _make_jax_gpu_event(2, 1, 0, 10),
+            _make_jax_gpu_event(2, 1, 20, 10),
+        ]
+        analyser = JaxGPUEventAnalyser(events)
+        assert analyser.compute_metrics(gpu_pid=1)["idle_time"] == 5
+        metrics = analyser.compute_metrics(gpu_pid=1, micro_idle_thresh_us=10)
+        assert metrics["micro_idle_time"] == 5
+        assert metrics["macro_idle_time"] == 0
+
+        df = analyser.get_breakdown_df(micro_idle_thresh_us=10)
+        times = df.set_index(["gpu_pid", "type"])["time ms"]
+        assert times.loc[1, "micro_idle_time"] == pytest.approx(0.005)
+        assert times.loc[2, "macro_idle_time"] == pytest.approx(0.010)
+
     def test_multigpu_breakdown_helpers(self):
         events = [
             _make_jax_gpu_event(1, 1, 0, 100),
