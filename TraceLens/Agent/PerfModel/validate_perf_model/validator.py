@@ -148,8 +148,7 @@ PRECISION_GATED_CATEGORIES = (
 REPORT_MATCH_RTOL = 1e-3
 VALIDATION_CSV = "validation_report.csv"
 # Kernel family: the name before template arguments or Triton tuning suffixes.
-# A HIP-launched kernel is traced with its code-object symbol suffix ".kd".
-KERNEL_FAMILY_RE = re.compile(r"^(?:void\s+)?([^<(]*?)(?:_BLOCK_|<|\(|\.kd$|$)")
+KERNEL_FAMILY_RE = re.compile(r"^(?:void\s+)?([^<(]*?)(?:_BLOCK_|<|\(|$)")
 
 REPLAY_RUNNER = Path(__file__).resolve().parent / "replay" / "_runner.py"
 # Kernel replay/_runner.measure() launches right before the measured call.
@@ -1244,36 +1243,6 @@ def main():
         "--head_dim", type=int, default=None, help="Head dimension (attention ops)"
     )
     parser.add_argument(
-        "--dilation", type=int, default=None, help="Tap spacing (short-conv ops)"
-    )
-    parser.add_argument(
-        "--num_reqs", type=int, default=None, help="Requests (short-conv prefill)"
-    )
-    parser.add_argument(
-        "--ple_mode",
-        default=None,
-        choices=["decode", "prefill", "spec"],
-        help="ple_conv mode (default decode)",
-    )
-    parser.add_argument(
-        "--spec_query_len",
-        type=int,
-        default=None,
-        help="Tokens per request (ple_conv spec mode)",
-    )
-    parser.add_argument(
-        "--token_map",
-        type=int,
-        default=None,
-        help="1: ple_conv reads every other row of a 2x batch through token_indices",
-    )
-    parser.add_argument(
-        "--fuse_residual",
-        type=int,
-        default=None,
-        help="0: ple_conv without outer_residual (default 1)",
-    )
-    parser.add_argument(
         "--annotation",
         default=None,
         help="Detailed step annotation passed through to ops that accept it "
@@ -1620,24 +1589,6 @@ def _populate_varlen_attention_args(op_name, effective_args):
     return None
 
 
-def _ple_dims(ns, registry_key, input_dims, pp):
-    """Fill harness dims for the Qwen4 n-gram gate and conv from perf_params."""
-    ns.M = int(pp["num_tokens"])
-    if registry_key == "vllm_qwen4_ple_gate":
-        ns.head_dim = int(pp["head_dim"])
-        ns.N = int(pp["hc_count"]) * ns.head_dim
-        return ns
-    ns.N = int(pp["channels"])
-    ns.K = int(pp["kernel_size"])
-    ns.dilation = int(pp["dilation"])
-    ns.num_reqs = int(pp["num_reqs"])
-    ns.ple_mode = pp["mode"]
-    ns.spec_query_len = int(pp["spec_query_len"])
-    ns.token_map = int(len(input_dims) > 11 and bool(input_dims[11]))
-    ns.fuse_residual = int(bool(pp["fuse_residual"]))
-    return ns
-
-
 def _extract_dims_for_existing_harness(
     registry_key,
     input_dims,
@@ -1737,8 +1688,6 @@ def _extract_dims_for_existing_harness(
             return ns
         ns.N = 7168
         return ns
-    if cat == "vllm_ple":
-        return _ple_dims(ns, registry_key, input_dims, pp)
     if cat in ("norm", "vllm_norm"):
         ns.M = input_dims[0][0] if len(input_dims) > 0 and input_dims[0] else 2048
         ns.N = (

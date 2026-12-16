@@ -167,10 +167,9 @@ def test_kernel_match_compares_kernel_families():
             ),
             _row("rms_norm", trace_kernels=["_k"], kernel_name="void other<int>(x)"),
             _row("rms_norm", kernel_name="_k"),
-            _row("rms_norm", trace_kernels=["_k.kd"], kernel_name="_k"),
         ]
     )
-    assert [r["kernel_match"] for r in rows] == ["match", "mismatch", "", "match"]
+    assert [r["kernel_match"] for r in rows] == ["match", "mismatch", ""]
 
 
 def test_arch_is_required():

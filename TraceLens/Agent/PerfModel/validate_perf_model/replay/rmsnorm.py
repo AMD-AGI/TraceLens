@@ -294,31 +294,3 @@ def test_fused_rms_mxfp4_quant(M, N, in_dtype="bf16", w_dtype="bf16", **_):
             ) from exc
 
     return _call
-
-
-def test_vllm_qwen4_ple_gate(M, N, head_dim, in_dtype="bf16", w_dtype="bf16", **_):
-    """vLLM Qwen4 n-gram embedding gate (``ple_gate``, Triton).
-
-    M is the token count, N = HC * head_dim. key and value are column slices
-    of one [M, N + head_dim] projection output, as the merged kv_proj
-    produces them, so both keep its row stride.
-    """
-    import torch
-    from vllm.models.qwen4_exp.common.ops.ple import ple_gate
-
-    act_t = _resolve_dtype(in_dtype)
-    w_t = _resolve_dtype(w_dtype)
-    device = "cuda"
-    print(f"test: ple_gate M={M} N={N} head_dim={head_dim}", flush=True)
-
-    kv = torch.randn(M, N + head_dim, dtype=act_t, device=device)
-    key, value = kv[:, :N], kv[:, N:]
-    hidden = torch.randn(M, N, dtype=act_t, device=device)
-    norm_key_w, norm_query_w, norm_conv_w = (
-        0.1 * torch.randn(N, dtype=w_t, device=device) for _ in range(3)
-    )
-
-    def call():
-        return ple_gate(key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, 1e-6)
-
-    return call

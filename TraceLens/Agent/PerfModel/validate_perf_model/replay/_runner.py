@@ -59,11 +59,6 @@ INT_FLAGS = (
     "prefill_seq_len",
     "n_ctx",
     "ctx_qlen",
-    "dilation",
-    "num_reqs",
-    "spec_query_len",
-    "token_map",
-    "fuse_residual",
 )
 STR_FLAGS = (
     "in_dtype",
@@ -75,7 +70,6 @@ STR_FLAGS = (
     "activation",
     "kv_dtype",
     "bias_dtype",
-    "ple_mode",
 )
 
 
