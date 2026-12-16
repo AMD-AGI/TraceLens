@@ -439,3 +439,24 @@ def test_origami_time_is_none_without_a_usable_arch_or_a_note_it_can_time(monkey
     # A gemm note on an Attention op, and an sdpa note missing its shape.
     sim = [("gemm", (8, 8, 8, 1)), ("sdpa", {})]
     assert rp._origami_time_us("Attention", "fp16", _BF16, 1.0, _ARCH_FULL, sim) is None
+
+
+@pytest.mark.parametrize(
+    "raw_config, expected",
+    [
+        # transformers >= 4.56 saves the checkpoint dtype as ``dtype``. Before
+        # TraceConstants.TORCH_DTYPE the roofline read only ``torch_dtype`` and
+        # priced this float32 checkpoint at bf16's 2 bytes.
+        ({"dtype": "float32"}, (4.0, "float32")),
+        ({"text_config": {"dtype": "float32"}}, (4.0, "float32")),
+        # Checkpoints saved by older transformers still read ``torch_dtype``.
+        ({"torch_dtype": "float32"}, (4.0, "float32")),
+        # No dtype stated: bf16.
+        ({}, (2.0, "bfloat16")),
+    ],
+)
+def test_activation_bytes_read_the_dtype_key_newer_transformers_save(
+    raw_config, expected
+):
+    spec = types.SimpleNamespace(raw_config=raw_config)
+    assert rp._activation_bpe(spec) == expected
