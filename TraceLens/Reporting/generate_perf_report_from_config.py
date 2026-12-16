@@ -167,10 +167,6 @@ def plan_reports(config: Mapping[str, Any]) -> List[PlannedJob]:
 
     accepted = _accepted_params(_report_targets()[mode])
     kwargs = _report_kwargs(config, accepted, _CLI_DEFAULTS[mode])
-    if "model_constants" in kwargs:
-        kwargs["model_constants"] = _model_constants(
-            kwargs["model_constants"], "model_constants"
-        )
     policy = _aggregation_policy(config)
 
     multi = len(jobs) > 1
@@ -185,6 +181,7 @@ def plan_reports(config: Mapping[str, Any]) -> List[PlannedJob]:
             require_phase=policy is not None,
             require_node=policy == POLICY_BY_NODE,
         )
+        parsed.update(_job_model(job, f"jobs[{index}]"))
         node_id = None
         if policy == POLICY_BY_NODE:
             node_id = f"{parsed['phase']}_{parsed['node']}"
@@ -404,6 +401,8 @@ def _report_kwargs(
         raise ConfigError("; ".join(details) + ".")
 
     kwargs = {key: config[key] for key in config if key in accepted}
+    if "model_constants" in kwargs:
+        _model_constants(kwargs["model_constants"], "model_constants")
     for key, value in cli_defaults.items():
         if key in accepted and key not in kwargs:
             kwargs[key] = value
@@ -532,18 +531,6 @@ def _validate_job(
             )
         diff_stats = _existing_file(diff_stats, f"{where}.precomputed_diff_stats")
 
-    # The model the trace ran, for the perf models' model constants, when the
-    # jobs' traces come from different models (else ``model`` is top-level).
-    model = job.get("model")
-    if model is not None and (not isinstance(model, str) or not model.strip()):
-        raise ConfigError(
-            f"{where}.model must be a Hugging Face model id, checkpoint directory "
-            "or config.json path."
-        )
-    model_constants = _model_constants(
-        job.get("model_constants"), f"{where}.model_constants"
-    )
-
     return {
         "name": name,
         "phase": phase,
@@ -555,8 +542,23 @@ def _validate_job(
         "compare_trace_path": compare_trace,
         "compare_capture_folder": compare_capture,
         "precomputed_diff_stats": diff_stats,
+    }
+
+
+def _job_model(job: Mapping[str, Any], where: str) -> Dict[str, Any]:
+    """A job's ``model`` and ``model_constants``, checked. They are set per job
+    when the jobs' traces come from different models (else at the top level)."""
+    model = job.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ConfigError(
+            f"{where}.model must be a Hugging Face model id, checkpoint directory "
+            "or config.json path."
+        )
+    return {
         "model": model,
-        "model_constants": model_constants,
+        "model_constants": _model_constants(
+            job.get("model_constants"), f"{where}.model_constants"
+        ),
     }
 
 

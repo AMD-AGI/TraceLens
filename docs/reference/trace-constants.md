@@ -10,10 +10,9 @@ See LICENSE for license information.
 :keywords: TraceLens, model constants, TraceConstants, --model, --model-constant, Hugging Face config, config.json, performance model, roofline, head_dim, sliding_window, index_topk, kv_lora_rank, DeepSeek-V4, Qwen3-Next, ROCm, AMD Instinct
 ```
 
-Some performance models need values that describe the model rather than the operation: head
-dimension, rope dimension, sliding-window size, etc.. Trace events often don't record these and without them those operations lack roofline information.
+Some performance models need values that describe the model rather than the operation: head dimension, rope dimension, sliding-window size, etc.. Trace events often don't record these and without them those operations lack roofline information.
 
-TraceLens reads these model architecture constants from the traced model's Hugging Face `config.json`. This topic describes how to supply the model, which constants are available, how performance models use them, and how TraceLens reports operations whose constants are missing.
+TraceLens reads these model architecture constants from the traced model's Hugging Face `config.json`. This topic describes how to supply the model, which constants are available, and how performance models use them.
 
 ## Supply the model
 
@@ -25,11 +24,11 @@ TraceLens_generate_perf_report_pytorch_inference \
     --model <hf-model-id>
 ```
 
-TraceLens loads the config once per report, with the same loader as the Model Explorer and roofline projection tools. Only `config.json` is read: no weights and no modeling code. For a multimodal model, the language model's `text_config` is used.
+TraceLens loads the config once per report with `load_checkpoint_config` in `TraceLens/ModelUtils/config_resolve.py`. Only `config.json` is read: no weights and no modeling code. For a multimodal model, the language model's `text_config` is used.
 
 ## Supply constants directly
 
-Pass individual constants with `--model-constant KEY=VALUE`, where `KEY` is the constant's `config.json` key (see [Available constants](#available-constants)). Repeat the flag for each constant.
+Alternatively or additionally, users can pass individual constants with `--model-constant KEY=VALUE`, where `KEY` is the constant's `config.json` key (see [Available constants](#available-constants)). Repeat the flag for each constant.
 
 ```bash
 TraceLens_generate_perf_report_pytorch_inference \
@@ -41,8 +40,8 @@ TraceLens_generate_perf_report_pytorch_inference \
 
 - With `--model`, a constant passed with `--model-constant` overrides the same constant from the config. Constants you don't pass still come from the config.
 - Without `--model`, the run has only the constants you pass.
-- `KEY` can be any of a constant's config keys. `sliding_window_size=256` and `sliding_window=256` both set `TraceConstants.SLIDING_WINDOW`, whichever key the config stores it under.
-- `VALUE` is read as JSON, so `64`, `true` and `false` mean what they do in `config.json`. Any other text is kept as a string (`torch_dtype=bfloat16`).
+- The key can be any of a constant's config keys. `sliding_window_size=256` and `sliding_window=256` both set `TraceConstants.SLIDING_WINDOW` which in turn sets whichever key the config stores it under. Users don't need to know the actual underlying key name in the `config.json` for the model.  
+- The value is read as JSON, so `64`, `true` and `false` mean what they do in `config.json`. Any other text is kept as a string (ex. `torch_dtype=bfloat16`).
 
 In a `TraceLens_generate_perf_report_from_config` run YAML, set `model_constants` to a mapping of config keys to values, at the top level for every job or on a job:
 
@@ -61,23 +60,14 @@ The following tools accept the model:
 | `TraceLens_generate_perf_report_pytorch_inference` | `--model`, `--model-constant` |
 | `TraceLens_generate_perf_report_from_config` | `model` and `model_constants` keys in the run YAML, at the top level or on a job. |
 | `TraceLens_trace_index` | `--model` and `--model-constant` on `append` and `build`, for the reports it generates. |
-| TraceLens analysis agent | Asked for in its setup step; a run YAML sets the `model` and `model_constants` keys. With a model given, the agent's model identification uses it as the model name. |
-| Performance model validator (`validate_perf_model/validator.py`) | `--model`, `--model-constant`. Pass the same values the report used, since `--cases` runs compare against the report's numbers. |
+| TraceLens analysis agent (`TraceLens/Agent/Analysis`) | Asked for in its setup step; a run YAML sets the `model` and `model_constants` keys. |
+| Performance model validator (`validate_perf_model/validator.py`) | `--model`, `--model-constant`. Pass the same values the report used. |
 
 ## Available constants
 
-All constants live in the `TraceConstants` class in `TraceLens/ModelUtils/config_resolve.py`.
-Each constant is a class attribute naming the `config.json` key that holds the value. When
-checkpoints store one value under different names, the attribute is a tuple of them, preferred
-first (`SLIDING_WINDOW` reads `sliding_window`, then `sliding_window_size`), and every read takes
-the first key the config states. An instance of `TraceConstants` wraps one model config: the
-performance models get one built from `--model`, and the model extractor and the roofline
-projection wrap the config they already hold, so every module reads the same keys the same way.
+All constants live in the `TraceConstants` class in `TraceLens/ModelUtils/config_resolve.py`. Each constant is a class attribute naming the `config.json` key that holds the value. When checkpoints store one value under different names, the attribute is a tuple of them, ordered by preference (`SLIDING_WINDOW` reads `sliding_window`, then `sliding_window_size`), and every read takes the first key the config states. An instance of `TraceConstants` wraps one model config: the performance models get one built from `--model`, and the model extractor and the roofline projection build one from the config dict they have already loaded (`TraceConstants(config)`), so every module reads the same keys the same way.
 
-Performance models currently read `HEAD_DIM`, `QK_ROPE_HEAD_DIM`, `KV_LORA_RANK`,
-`NUM_ATTENTION_HEADS`, `SLIDING_WINDOW`, `INDEX_TOPK`, `LINEAR_NUM_KEY_HEADS`,
-`LINEAR_NUM_VALUE_HEADS` and `MOE_INTERMEDIATE_SIZE`. The model extractor and the roofline
-projection read the rest. The table follows the grouping in the class.
+The table below is the complete list of all the constants registered in `TraceConstants`. To specify a model constant via `--model-constant`, use one of the config keys below.
 
 | Config key | Constant | Description |
 |------------|----------|-------------|
@@ -162,10 +152,6 @@ A performance model that reads constants declares them in a `TRACE_CONSTANTS` cl
 3. The model config.
 4. Otherwise, the operation reports no performance numbers.
 
-No performance model falls back to a hardcoded model value.
-
-To add a constant, add a class attribute to `TraceConstants` (unless one already names the key), list it in the performance model's `TRACE_CONSTANTS`, and read it with `self.trace_constants.get(TraceConstants...)`.
-
 ## Missing-constants check
 
 After the report is built, the `_check_trace_constants_available` trace check finds the performance model of every operation in the trace and compares the constants it needs with the constants the run has. If any are missing, the report prints a warning:
@@ -174,6 +160,10 @@ After the report is built, the `_check_trace_constants_available` trace check fi
 - Otherwise, the warning names where the run's constants came from (the config, `--model-constant`, or both) and that they lack the keys.
 
 The check's entry in `trace_checks.json` also has a `details` field that lists each affected operation and the config keys it is missing. For more information, see [TraceLens trace quality checks](trace-quality.md).
+
+## Adding a constant
+
+To add a constant, add a class attribute to `TraceConstants`. To add another `config.json` key to an existing constant, append it to the tuple that holds the possible values for a constant. To then use the constant in a performance mode, list it in the performance model's `TRACE_CONSTANTS`, and read it with `self.trace_constants.get(TraceConstants...)`.
 
 ## Related topics
 
