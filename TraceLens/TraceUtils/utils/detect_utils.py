@@ -444,6 +444,13 @@ class GpuAttribution:
     def audit(self, roots: Sequence[dict]) -> CoverageReport:
         """Measure what share of the trace's GPU time the roots account for."""
         root_kernels, strategy = self.attributed_kernels(roots)
+        # A GPU span can end before the work its root launched has run (seen on
+        # vLLM prefill steps). Extraction follows the launches, so judge by them
+        # when they credit the roots with more.
+        if strategy == self.STRATEGY_GPU_SPAN:
+            launched = self.kernels_for(roots)
+            if sum(k["dur"] for k in launched) > sum(k["dur"] for k in root_kernels):
+                root_kernels, strategy = launched, self.STRATEGY_CORRELATION
         if self.gpu_busy <= 0:
             return CoverageReport(strategy, 0.0, 0.0, self.gpu_busy)
 
