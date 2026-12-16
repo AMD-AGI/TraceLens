@@ -1620,6 +1620,24 @@ def _populate_varlen_attention_args(op_name, effective_args):
     return None
 
 
+def _ple_dims(ns, registry_key, input_dims, pp):
+    """Fill harness dims for the Qwen4 n-gram gate and conv from perf_params."""
+    ns.M = int(pp["num_tokens"])
+    if registry_key == "vllm_qwen4_ple_gate":
+        ns.head_dim = int(pp["head_dim"])
+        ns.N = int(pp["hc_count"]) * ns.head_dim
+        return ns
+    ns.N = int(pp["channels"])
+    ns.K = int(pp["kernel_size"])
+    ns.dilation = int(pp["dilation"])
+    ns.num_reqs = int(pp["num_reqs"])
+    ns.ple_mode = pp["mode"]
+    ns.spec_query_len = int(pp["spec_query_len"])
+    ns.token_map = int(len(input_dims) > 11 and bool(input_dims[11]))
+    ns.fuse_residual = int(bool(pp["fuse_residual"]))
+    return ns
+
+
 def _extract_dims_for_existing_harness(
     registry_key,
     input_dims,
@@ -1720,20 +1738,7 @@ def _extract_dims_for_existing_harness(
         ns.N = 7168
         return ns
     if cat == "vllm_ple":
-        ns.M = int(pp["num_tokens"])
-        if registry_key == "vllm_qwen4_ple_gate":
-            ns.head_dim = int(pp["head_dim"])
-            ns.N = int(pp["hc_count"]) * ns.head_dim
-            return ns
-        ns.N = int(pp["channels"])
-        ns.K = int(pp["kernel_size"])
-        ns.dilation = int(pp["dilation"])
-        ns.num_reqs = int(pp["num_reqs"])
-        ns.ple_mode = pp["mode"]
-        ns.spec_query_len = int(pp["spec_query_len"])
-        ns.token_map = int(len(input_dims) > 11 and bool(input_dims[11]))
-        ns.fuse_residual = int(bool(pp["fuse_residual"]))
-        return ns
+        return _ple_dims(ns, registry_key, input_dims, pp)
     if cat in ("norm", "vllm_norm"):
         ns.M = input_dims[0][0] if len(input_dims) > 0 and input_dims[0] else 2048
         ns.N = (
