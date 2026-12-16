@@ -311,62 +311,77 @@ class vllm_all_reduce(custom_ar_all_reduce):
         return 2 * self.num_elems * self.bpe_in
 
 
-class sglang_outplace_all_reduce(custom_ar_all_reduce):
+class sglang_outplace_all_reduce(vllm_all_reduce):
     """
     Performance model for sglang::outplace_all_reduce.
 
     Reference implementation:
-        python/sglang/srt/distributed/parallel_state.py
-            # outplace_all_reduce -> _all_reduce_out_place
-        python/sglang/srt/distributed/device_communicators/quick_all_reduce.py
-            # QuickAllReduce.quick_all_reduce
-        python/sglang/srt/distributed/device_communicators/custom_all_reduce.py
-            # CustomAllreduce.custom_all_reduce
+        python/sglang/srt/distributed/parallel_state.py  # outplace_all_reduce -> GroupCoordinator._all_reduce_out_place
 
-    The op is the cpu_op that owns SGLang's all-reduce kernels: quickreduce
-    (`quickreduce::allreduce_prototype_twoshot`) on the eager path and aiter
-    (`aiter::cross_device_reduce_2stage`) inside the decode CUDA graphs. Which
-    kernel runs is chosen at runtime; both move the same tensor, so one model
-    covers both.
+    Out-of-place sum of this rank's tensor over the TP group into a new tensor
+    of the same shape and dtype. No on-chip compute is counted; bytes are the
+    local read of the input and write of the result.
 
-    Signature: outplace_all_reduce(tensor, group_name, op_name)
-        tensor      — shape [M, N], the local shard to reduce
-        group_name  — str (empty in the trace)
-        op_name     — str (empty in the trace)
+    Signature:
+        def outplace_all_reduce(
+            tensor: torch.Tensor,             # [0] input, bf16/fp16/fp32 [..., N], this rank's partial sum
+            group_name: str,                  # [1] scalar, process group name
+            outplace_all_reduce_method: str,  # [2] scalar, "ca", "pcie_ipc", "qr", "pymscclpp", "torch_symm_mem", "pynccl" or "auto"
+        ) -> torch.Tensor                     # new tensor, same shape and dtype as tensor
+
+    Options:
+        Shape variants: any tensor rank (e.g. (T, N) or (T, H, D)), counted as
+            the product of its dims; a non-dense input returns no-perf.
+            Method: the backend kernel (aiter custom all-reduce, including its
+            Lamport one-shot / two-shot kernels, QuickReduce, mscclpp,
+            symmetric memory, PCIe IPC or RCCL) is not recorded in Concrete
+            Inputs, so one formula covers every method. It is a payload
+            lower bound: the measured HBM traffic depends on the kernel the
+            backend picks (see the bytes section).
+        Allowed values: none beyond the backend's size caps.
+        Dtypes: the reduced dtype of tensor; output dtype equals input dtype.
 
     Expected Input Dims from trace:
-        [tensor_shape, group_name_scalar, op_name_scalar]
-        e.g. [(144, 6144), (), ()] decode, [(30208, 6144), (), ()] prefill
+        [(T, N) or (T, H, D), (), ()]
+        e.g. ((32, 2048), (), ()), ((32, 16, 128), (), ())
 
-    FLOPs: 0 — the reduction arithmetic is negligible beside the transfer,
-        which is how the rest of this family is priced.
-    Bytes: memory traffic per GPU (read the local shard + write the result).
-        Peer and IPC traffic are omitted, as in custom_ar_all_reduce.
+    Expected Input type from trace:
+        ['c10::BFloat16', '', '']
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        0. Leaves out: the (world_size - 1) * numel / world_size reduction adds
+        per rank, as the other all-reduce models do.
+
+    Roofline -- bytes moved (local HBM, per GPU):
+        bytes_read   = numel * bpe   (input)
+        bytes_write  = numel * bpe   (result)
+        Total        = 2 * numel * bpe   (payload lower bound)
+        The kernels move more local HBM traffic than the payload. Measured on
+        8x MI325X (TP=8) against the formula, from the kernel source in
+        aiter custom_all_reduce.cuh:
+          - 2-stage kernel (prefill, fp32, mid-size): reads 2 * payload and
+            writes payload * (1 + 1/8), about 1.6x the formula.
+          - 2-stage write mode (large messages): three stages each read and
+            write the payload, 3.0x the formula.
+          - Lamport two-shot (bf16/fp16 decode): output write plus sentinel
+            re-arm, incoming peer slots and polling, about 4.2 to 4.5x the
+            formula.
+        The extra input clone of the pymscclpp method is not counted.
+
+    Notes:
+        flops/bytes and get_param_details inherited from vllm_all_reduce
+        (reads Input Dims[0] / Input type[0]). Compute precision is the input
+        dtype. The hardware 32-bit op counter is dominated by polling and
+        integer ops, not by the reduction adds.
+
+    Vendor roofline reference:
+        none found.
     """
 
-    @staticmethod
-    def get_param_details(event):
-        dims = event["args"]["Input Dims"]
-        types = event["args"].get("Input type") or []
-        strides = event["args"].get("Input Strides") or []
-        return {
-            "op_shape": tuple(dims[0]) if dims and dims[0] else (),
-            "dtype_in": types[0] if types else "",
-            "stride_input": tuple(strides[0]) if strides and strides[0] else (),
-        }
-
-    def __init__(self, event, arch=None, **kwargs):
-        self.event = event
-        self.arch = arch
-        self.param_details = self.get_param_details(event)
-        shape = self.param_details["op_shape"]
-        self.num_elems = prod(shape) if shape else 0
-        self.bpe_in = name2bpe(self.param_details["dtype_in"]) if shape else None
-
-    def bytes(self):
-        if not self.num_elems or self.bpe_in is None:
-            return None
-        return 2 * self.num_elems * self.bpe_in
+    def get_compute_precision(self):
+        return torch_dtype_map(self.param_details["dtype_in"])
 
 
 class sgl_kernel_all_reduce_reg(custom_ar_all_reduce):
