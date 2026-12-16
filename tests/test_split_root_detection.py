@@ -136,6 +136,27 @@ def serving_trace(count=16, name_template=VLLM, period=1000, with_gpu_annotation
     return events
 
 
+def truncated_gpu_span_trace(count=16):
+    """vLLM roots whose GPU spans end before most of the work they launch.
+
+    Each root's span holds its first, short kernel. The long kernel runs after
+    the span ends and is launched inside a nested, phase-unknown annotation.
+    """
+    events, corr = [], 800
+    for i in range(count):
+        base = 1000 + i * 1000
+        name = VLLM.format(i=i)
+        events.append(annotation(name, base, 400, ext=i))
+        events.append(launch(base + 10, corr))
+        events.append(kernel(base + 100, 10, corr))
+        events.append(gpu_annotation_span(name, base + 100, 10, ext=i))
+        events.append(annotation("## Call CompiledFxGraph None ##", base + 50, 300))
+        events.append(launch(base + 60, corr + 1))
+        events.append(kernel(base + 200, 90, corr + 1))
+        corr += 2
+    return events
+
+
 # --------------------------------------------------------------------------- #
 # C1: family keys
 # --------------------------------------------------------------------------- #
@@ -287,6 +308,16 @@ class TestGpuAttribution:
         attribution = GpuAttribution(EventIndex(events + [unannotated]))
         _, strategy = attribution.attributed_kernels(annotations + [unannotated])
         assert strategy == GpuAttribution.STRATEGY_CORRELATION
+
+    def test_audit_uses_correlation_when_spans_miss_the_launched_work(self):
+        """Every root has a GPU span, but the spans miss most of its work."""
+        events = truncated_gpu_span_trace()
+        roots = [
+            a for a in collect_annotations(events) if a["name"].startswith("execute_")
+        ]
+        report = GpuAttribution(EventIndex(events)).audit(roots)
+        assert report.strategy == GpuAttribution.STRATEGY_CORRELATION
+        assert report.span_share == 1.0
 
     def test_gpu_annotation_spans_are_excluded_from_gpu_busy_time(self):
         """Counting an annotation span as GPU time double-counts the kernels inside."""
@@ -567,6 +598,14 @@ class TestDetectionFlow:
         result = _detect(events)
         assert len(result) == 12
         assert result.method == "annotation:tier"
+
+    def test_known_annotations_kept_when_their_gpu_spans_end_early(self):
+        """Truncated GPU spans must not hand the split to a nested family."""
+        result = _detect(truncated_gpu_span_trace())
+        assert result.method == "annotation:tier"
+        assert result.phase_confidence is PhaseConfidence.HIGH
+        assert result.status is DetectStatus.SPLITTABLE
+        assert len(result) == 16
 
     def test_unrecognized_annotations_are_still_splittable(self):
         events, corr = [], 300
