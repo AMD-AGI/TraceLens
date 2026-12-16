@@ -79,7 +79,8 @@ Runs in addition to the checks above.
 ## Output file
 
 When a report is written, a `trace_checks.json` file is placed in the output directory. It contains the
-result of every check that ran.
+result of every check that ran. If the report is written to an Excel workbook (no `--output_csvs_dir`),
+the file is instead named `<xlsx_basename>_trace_checks.json`.
 
 Ex:
 ```json

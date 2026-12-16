@@ -98,6 +98,7 @@ output, while passing it together with `--output_xlsx_path` produces both. The
 `openpyxl` package is only needed for Excel output and is auto-installed if
 missing. A `trace_checks.json` file is also written to the output directory with
 the pass/warn/error status of each [trace quality check](../reference/trace-quality.md).
+When writing to an Excel workbook, this file is named `<xlsx_basename>_trace_checks.json`.
 
 ## The report sheets
 
