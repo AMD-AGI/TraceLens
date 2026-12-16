@@ -1398,6 +1398,98 @@ def _vllm_rmsnorm_add_fp8_group_quant_event(args):
 
 
 @register(
+    "vllm_qwen4_ple_gate",
+    category="vllm_ple",
+    description="vLLM Qwen4 n-gram embedding gate (ple_gate, Triton)",
+    model=(RMSNORM_EXT, "vllm_qwen4_ple_gate"),
+    defaults={"M": 32, "N": 8192, "head_dim": 2048},
+    trace_names=("launcher_shapes::ple_gate",),
+    csv_harness=True,
+)
+def _vllm_qwen4_ple_gate_event(args):
+    """Event for ``launcher_shapes::ple_gate``; N = HC * head_dim."""
+    M, N, H = args.M, args.N, args.head_dim
+    act_t = _dtype_from_args(args, "in_dtype", "c10::BFloat16")
+    w_t = _dtype_from_args(args, "w_dtype", "c10::BFloat16")
+    return {
+        "name": "launcher_shapes::ple_gate",
+        "args": {
+            "Input Dims": [(M, N), (M, H), (M, N), (N,), (N,), (N,), ()],
+            "Input type": [act_t, act_t, act_t, w_t, w_t, w_t, "Scalar"],
+            "Input Strides": [(N + H, 1), (N + H, 1), (N, 1), (1,), (1,), (1,), ()],
+            "Concrete Inputs": [""] * 6 + ["1e-06"],
+        },
+    }
+
+
+@register(
+    "vllm_qwen4_ple_conv",
+    category="vllm_ple",
+    description="vLLM Qwen4 n-gram embedding short conv (ple_conv, Triton)",
+    model=(PERF_MODEL_EXT, "vllm_qwen4_ple_conv"),
+    defaults={
+        "M": 32,
+        "N": 8192,
+        "K": 4,
+        "dilation": 3,
+        "num_reqs": 32,
+        "ple_mode": "decode",
+    },
+    required_args=["M", "N", "K"],
+    trace_names=("launcher_shapes::ple_conv",),
+    csv_harness=True,
+)
+def _vllm_qwen4_ple_conv_event(args):
+    """Event for ``launcher_shapes::ple_conv`` in decode or prefill mode.
+
+    Decode has one token per request and no query_start_loc; prefill passes
+    query_start_loc for ``num_reqs`` requests. outer_residual is passed.
+    """
+    M, N, K, dil = args.M, args.N, args.K, args.dilation
+    prefill = args.ple_mode == "prefill"
+    R = args.num_reqs if prefill else M
+    S = (K - 1) * dil
+    t = _dtype_from_args(args, "in_dtype", "c10::BFloat16")
+    qsl = (R + 1,) if prefill else ()
+    return {
+        "name": "launcher_shapes::ple_conv",
+        "args": {
+            "Input Dims": [
+                (M, N),
+                (M, N),
+                (R + 1, N, S),
+                (N, K),
+                (R,),
+                (M, N),
+                (),
+                qsl,
+                (),
+                (R,),
+                (),
+                (),
+            ],
+            "Input type": [t, t, t, t, "int", t, "Scalar"]
+            + ["int" if prefill else "", "", "bool", "Scalar", ""],
+            "Input Strides": [
+                (N, 1),
+                (N, 1),
+                (S * N, 1, N),
+                (K, 1),
+                (1,),
+                (N, 1),
+                (),
+                (1,) if prefill else (),
+                (),
+                (1,),
+                (),
+                (),
+            ],
+            "Concrete Inputs": [""] * 6 + [str(dil), "", "", "", "1", ""],
+        },
+    }
+
+
+@register(
     "vllm_unified_attention",
     category="vllm_attention",
     description="vLLM unified attention (paged decode via aiter.paged_attention_v1, FP8 KV cache)",

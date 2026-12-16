@@ -148,7 +148,8 @@ PRECISION_GATED_CATEGORIES = (
 REPORT_MATCH_RTOL = 1e-3
 VALIDATION_CSV = "validation_report.csv"
 # Kernel family: the name before template arguments or Triton tuning suffixes.
-KERNEL_FAMILY_RE = re.compile(r"^(?:void\s+)?([^<(]*?)(?:_BLOCK_|<|\(|$)")
+# A HIP-launched kernel is traced with its code-object symbol suffix ".kd".
+KERNEL_FAMILY_RE = re.compile(r"^(?:void\s+)?([^<(]*?)(?:_BLOCK_|<|\(|\.kd$|$)")
 
 REPLAY_RUNNER = Path(__file__).resolve().parent / "replay" / "_runner.py"
 # Kernel replay/_runner.measure() launches right before the measured call.
@@ -1243,6 +1244,18 @@ def main():
         "--head_dim", type=int, default=None, help="Head dimension (attention ops)"
     )
     parser.add_argument(
+        "--dilation", type=int, default=None, help="Tap spacing (short-conv ops)"
+    )
+    parser.add_argument(
+        "--num_reqs", type=int, default=None, help="Requests (short-conv prefill)"
+    )
+    parser.add_argument(
+        "--ple_mode",
+        default=None,
+        choices=["decode", "prefill"],
+        help="ple_conv mode (default decode)",
+    )
+    parser.add_argument(
         "--annotation",
         default=None,
         help="Detailed step annotation passed through to ops that accept it "
@@ -1687,6 +1700,18 @@ def _extract_dims_for_existing_harness(
             ns.N = input_dims[0][1]
             return ns
         ns.N = 7168
+        return ns
+    if cat == "vllm_ple":
+        ns.M = int(pp["num_tokens"])
+        if registry_key == "vllm_qwen4_ple_gate":
+            ns.head_dim = int(pp["head_dim"])
+            ns.N = int(pp["hc_count"]) * ns.head_dim
+            return ns
+        ns.N = int(pp["channels"])
+        ns.K = int(pp["kernel_size"])
+        ns.dilation = int(pp["dilation"])
+        ns.num_reqs = int(pp["num_reqs"])
+        ns.ple_mode = pp["mode"]
         return ns
     if cat in ("norm", "vllm_norm"):
         ns.M = input_dims[0][0] if len(input_dims) > 0 and input_dims[0] else 2048

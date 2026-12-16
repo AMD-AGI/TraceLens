@@ -252,3 +252,59 @@ def test_fused_flatten_mxfp4_quant(
             ) from exc
 
     return _call
+
+
+def test_vllm_qwen4_ple_conv(
+    M, N, K, dilation, num_reqs=None, ple_mode="decode", in_dtype="bf16", **_
+):
+    """vLLM Qwen4 n-gram embedding short conv (``ple_conv``, Triton).
+
+    M is the token count, N the channels, K the kernel size. Decode runs one
+    token per request; prefill splits the M tokens evenly over ``num_reqs``
+    requests. Every request has an initial state in its own slot of a
+    [slots, C, W] pool view with channel stride 1, the vLLM cache layout,
+    and outer_residual is passed, as in the model. Spec decode is not
+    replayed.
+    """
+    import torch
+    from vllm.models.qwen4_exp.common.ops.ple import ple_conv
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    if ple_mode not in ("decode", "prefill"):
+        raise ValueError(f"ple_conv harness does not replay mode {ple_mode!r}")
+    dt = _resolve_dtype(in_dtype)
+    device = "cuda"
+    reqs = M if ple_mode == "decode" else num_reqs
+    state_len = (K - 1) * dilation
+    print(
+        f"test: ple_conv mode={ple_mode} M={M} N={N} K={K} dilation={dilation} "
+        f"reqs={reqs}",
+        flush=True,
+    )
+
+    x = torch.randn(M, N, dtype=dt, device=device)
+    residual = torch.randn(M, N, dtype=dt, device=device)
+    outer_residual = torch.randn(M, N, dtype=dt, device=device)
+    weights = torch.randn(N, K, dtype=dt, device=device)
+    pool = torch.randn(reqs + 1, state_len, N, dtype=dt, device=device)
+    conv_state = pool.transpose(1, 2)
+    slots = [s for s in range(reqs + 1) if s != NULL_BLOCK_ID][:reqs]
+    state_indices = torch.tensor(slots, dtype=torch.int32, device=device)
+    kwargs = {
+        "mode": ple_mode,
+        "dilation": dilation,
+        "has_initial_states": torch.ones(reqs, dtype=torch.bool, device=device),
+    }
+    if ple_mode == "prefill":
+        lens = [M // reqs + (1 if r < M % reqs else 0) for r in range(reqs)]
+        qsl = [0]
+        for n in lens:
+            qsl.append(qsl[-1] + n)
+        kwargs["query_start_loc"] = torch.tensor(qsl, dtype=torch.int32, device=device)
+
+    def call():
+        ple_conv(
+            x, residual, conv_state, weights, state_indices, outer_residual, **kwargs
+        )
+
+    return call

@@ -245,6 +245,9 @@ def _get_misc_mappings():
         "launcher_shapes::compact_a4_experts": moe_perf_model_extensions.compact_a4_experts,
         # Stage-1 kernel of launcher_shapes::run_a4w4 (moe_flydsl_pseudo_ops.py).
         "pseudo_op::mfma_moe1_silu_mul": moe_perf_model_extensions.mfma_moe1_silu_mul,
+        ## Qwen4 n-gram embedding (Engram) gate and short conv (vLLM).
+        "launcher_shapes::ple_gate": rmsnorm_perf_model_extensions.vllm_qwen4_ple_gate,
+        "launcher_shapes::ple_conv": perf_model_extensions.vllm_qwen4_ple_conv,
     }
 
 
@@ -326,7 +329,9 @@ def get_pseudo_op_category_only_mappings():
         "vllm::qwen_gdn_attention_core->fused_rearrange_sigmoid_gated_delta_rule_update_kernel.kd (Synthetic Op)": "InferenceAttention",
         # Qwen4 n-gram embedding (Engram): integer hash of each token's suffix n-grams.
         "hipModuleLaunchKernel->_ple_ngram_ids_kernel.kd (Synthetic Op)": "elementwise",
+        "launcher_shapes::_ple_ngram_ids->_ple_ngram_ids_kernel.kd (Synthetic Op)": "elementwise",
         "sglang_profiler::qwen4_ngram_fused_qwen4_ngram_hash": "elementwise",
         # Qwen4 n-gram embedding row gather from a pinned host table.
         "hipModuleLaunchKernel->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
+        "launcher_shapes::Qwen4ExpPLEEmbeddingMethod_lookup_from_pinned->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
     }
