@@ -35,6 +35,7 @@ from TraceLens.PerfModel.extensions.custom_collectives_perf_model_extensions imp
     sgl_kernel_qr_all_reduce,
     record_param_comms_all_reduce,
     sgl_kernel_reg_all_gather_into_tensor,
+    sglang_outplace_all_reduce,
     vllm_all_reduce,
 )
 from TraceLens.PerfModel.extensions.moe_perf_model_extensions import (
@@ -684,6 +685,90 @@ class TestRmsNormExtensions:
         # 2 * num_elems * (bpe_fp32 + bpe_bf16) + affine weight (N * bpe_bf16)
         assert model.bytes() == 2 * M * N * (4 + 2) + N * 2
         assert model.flops() / model.bytes() < 1  # memory-bound
+
+    @staticmethod
+    def _hc_event(rows, hc, hs, dtype="c10::BFloat16"):
+        hc_hs = hc * hs
+        return {
+            "args": {
+                "Input Dims": [
+                    (rows, hs),
+                    (rows, hc_hs),
+                    (rows, hc_hs),
+                    (hc, hc_hs),
+                    (hc_hs,),
+                ],
+                "Input type": [dtype] * 5,
+                "Input Strides": [
+                    (hs, 1),
+                    (hc_hs, 1),
+                    (hc_hs, 1),
+                    (hc_hs, 1),
+                    (1,),
+                ],
+            }
+        }
+
+    @pytest.mark.parametrize(
+        "rows,hc,hs,dtype,bpe",
+        [
+            (32, 4, 2048, "c10::BFloat16", 2),  # traced decode shape
+            (512, 4, 2048, "c10::BFloat16", 2),  # largest row count the caller uses
+            (32, 4, 1024, "c10::Half", 2),
+            (1, 1, 64, "c10::BFloat16", 2),  # smallest legal layout
+        ],
+    )
+    def test_sglang_hc_combine_norm(self, rows, hc, hs, dtype, bpe):
+        assert (
+            get_pseudo_op_mappings()["sglang_profiler::hc_triton_hc_combine_norm"]
+            is rms_ext.sglang_hc_combine_norm
+        )
+        model = rms_ext.sglang_hc_combine_norm(self._hc_event(rows, hc, hs, dtype))
+        elems = rows * hc * hs
+        assert model.num_elems == elems
+        assert model.num_channels == hs
+        assert model.get_compute_precision() == "fp32"
+        # logits (HC dot products of length HC*HS per row and branch) + combine
+        # + (1 + w) + the base Gemma RMSNorm over rows*HC groups of HS.
+        norm = rms_ext.RMSNorm.flops_func(elems, hs, True)
+        assert model.flops() == 2 * hc * elems + 2 * elems + elems + norm
+        # block + residual + normed + inject + norm weight read, two outputs written.
+        read = rows * hs + 2 * rows * hc * hs + hc * hc * hs + hc * hs
+        write = 2 * rows * hc * hs
+        assert model.bytes() == (read + write) * bpe
+
+    def test_sglang_hc_combine_norm_traced_values(self):
+        # Values the Qwen4 report shows for M=32, HC=4, HS=2048 bf16.
+        model = rms_ext.sglang_hc_combine_norm(self._hc_event(32, 4, 2048))
+        assert model.flops() == 3_932_800
+        assert model.bytes() == 2_310_144
+
+    @pytest.mark.parametrize(
+        "rows,hc,hs",
+        [(32, 4, 1000), (32, 4, 32)],  # HS not a power of two / below 64
+    )
+    def test_sglang_hc_combine_norm_unsupported_hidden_size(self, rows, hc, hs):
+        with pytest.raises(ValueError):
+            rms_ext.sglang_hc_combine_norm(self._hc_event(rows, hc, hs))
+
+    def test_sglang_hc_combine_norm_mismatched_layout(self):
+        event = self._hc_event(32, 4, 2048)
+        event["args"]["Input Dims"][3] = (2, 8192)  # inject_weight rows != HC
+        with pytest.raises(ValueError):
+            rms_ext.sglang_hc_combine_norm(event)
+
+    def test_sglang_hc_combine_norm_needs_2d_inputs(self):
+        event = self._hc_event(32, 4, 2048)
+        event["args"]["Input Dims"][0] = (2, 16, 2048)  # block_output not 2-D
+        with pytest.raises(ValueError):
+            rms_ext.sglang_hc_combine_norm(event)
+
+    def test_sglang_hc_combine_norm_too_few_inputs(self):
+        event = self._hc_event(32, 4, 2048)
+        event["args"]["Input Dims"] = event["args"]["Input Dims"][:3]
+        event["args"]["Input type"] = event["args"]["Input type"][:3]
+        with pytest.raises(ValueError):
+            rms_ext.sglang_hc_combine_norm(event)
 
 
 class TestCustomCollectivesExtensions:
@@ -5377,6 +5462,38 @@ class TestCustomCollectivesPerfModels:
         model = vllm_all_reduce(event)
         assert model.flops() == 0
         assert model.bytes() == 2 * 32 * 2560 * 2
+
+    @pytest.mark.parametrize(
+        "dims,strides",
+        [((32, 2048), (2048, 1)), ((32, 16, 128), (2048, 128, 1))],
+    )
+    def test_sglang_outplace_all_reduce(self, dims, strides):
+        event = {
+            "args": {
+                "Input Dims": [dims, (), ()],
+                "Input type": ["c10::BFloat16", "", ""],
+                "Input Strides": [strides, (), ()],
+            },
+        }
+        assert (
+            get_pseudo_op_mappings()["sglang::outplace_all_reduce"]
+            is sglang_outplace_all_reduce
+        )
+        model = sglang_outplace_all_reduce(event)
+        assert model.param_details["op_shape"] == dims
+        assert model.flops() == 0
+        assert model.bytes() == 2 * 32 * 2048 * 2
+        assert model.get_compute_precision() == "bf16"
+
+    def test_sglang_outplace_all_reduce_strided_input_no_perf(self):
+        event = {
+            "args": {
+                "Input Dims": [(32, 2048), (), ()],
+                "Input type": ["c10::BFloat16", "", ""],
+                "Input Strides": [(4096, 1), (), ()],
+            },
+        }
+        assert sglang_outplace_all_reduce(event).bytes() is None
 
 
 class TestTreePerfInitKwargs:

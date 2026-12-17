@@ -687,13 +687,26 @@ def build_execution_graph_root_map(graph_tree):
         )
         result.append((exec_root, g_roots))
 
-    # A split window can start inside the first scheduler.run_batch, cutting it
-    # off; that step's launches then fall under no execution root. Its step
-    # label survives, so use it as the root for those launches.
     assigned = {id(g) for _, g_roots in result for g in g_roots}
     orphans = [g for g in graphlaunch_events if id(g) not in assigned]
-    root_ids = {id(r) for r in execution_roots}
-    for step in find_step_annotations(graph_tree.events) if orphans else ():
+    if orphans:
+        root_ids = {id(r) for r in execution_roots}
+        result += _step_labels_for_orphans(graph_tree.events, orphans, root_ids)
+    result.sort(key=lambda item: item[0].get("ts", 0))
+    return result
+
+
+def _step_labels_for_orphans(events, orphans, root_ids):
+    """``(step_label, [graph_roots])`` for *orphans*, the launches no execution root holds.
+
+    A split window can start inside the first scheduler.run_batch, cutting it
+    off; that step's launches then fall under no execution root. Its step
+    label survives, so use it as the root for those launches. Step labels nest
+    too (a renamed scheduler.run_batch around its step), so the innermost label
+    takes a launch, as with execution roots.
+    """
+    found = []
+    for step in sorted(find_step_annotations(events), key=lambda e: e.get("dur", 0)):
         if id(step) in root_ids:
             continue
         g_roots = find_graph_roots_under_execution(step, orphans)
@@ -703,9 +716,10 @@ def build_execution_graph_root_map(graph_tree):
                     step["name"], len(g_roots)
                 )
             )
-            result.append((step, g_roots))
-    result.sort(key=lambda item: item[0].get("ts", 0))
-    return result
+            found.append((step, g_roots))
+            taken = {id(g) for g in g_roots}
+            orphans = [g for g in orphans if id(g) not in taken]
+    return found
 
 
 def load_capture_folder(

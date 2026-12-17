@@ -1,0 +1,27 @@
+###############################################################################
+# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+name: Bug Report
+description: Report a problem with TraceLens
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Note to AMDers:** This is a public repository. Do NOT add any private, confidential, or customer-related data, code, or information to this repo.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Reproducer
+      description: "Method of reproducing issue: TraceLens commands and traces"
+    validations:
+      required: true

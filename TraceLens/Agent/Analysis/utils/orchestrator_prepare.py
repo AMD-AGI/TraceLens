@@ -73,6 +73,7 @@ CATEGORY_SKILL_MAP = {
     "sdpa_bwd": "sdpa-analyzer",
     "inferenceattention": "sdpa-analyzer",
     "elementwise": "elementwise-analyzer",
+    "binaryelementwise": "elementwise-analyzer",
     "groupquant": "elementwise-analyzer",
     "rope_fwd": "elementwise-analyzer",
     "rope_bwd": "elementwise-analyzer",
