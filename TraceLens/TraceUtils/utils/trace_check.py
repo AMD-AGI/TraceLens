@@ -834,7 +834,9 @@ def run_pre_load_checks(filepath: Optional[str] = None) -> TraceCheckReport:
     return report
 
 
-def write_accumulated_json(output_dir: str, filename: str = "trace_checks.json") -> None:
+def write_accumulated_json(
+    output_dir: str, filename: str = "trace_checks.json"
+) -> None:
     """Write all accumulated check results to a trace checks JSON file and clear."""
     if not output_dir or not _accumulated_reports:
         return
