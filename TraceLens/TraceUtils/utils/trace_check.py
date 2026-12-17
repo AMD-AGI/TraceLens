@@ -94,11 +94,11 @@ class TraceCheckReport:
                 result[name] = {"status": "PASS", "message": ""}
         return result
 
-    def write_json(self, output_dir: str) -> None:
+    def write_json(self, output_dir: str, filename: str = "trace_checks.json") -> None:
         if not output_dir:
             return
         os.makedirs(output_dir, exist_ok=True)
-        path = os.path.join(output_dir, "trace_checks.json")
+        path = os.path.join(output_dir, filename)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.to_json_dict(), f, indent=2)
             f.write("\n")
@@ -834,12 +834,14 @@ def run_pre_load_checks(filepath: Optional[str] = None) -> TraceCheckReport:
     return report
 
 
-def write_accumulated_json(output_dir: str) -> None:
-    """Write all accumulated check results to trace_check.json and clear."""
+def write_accumulated_json(
+    output_dir: str, filename: str = "trace_checks.json"
+) -> None:
+    """Write all accumulated check results to a trace checks JSON file and clear."""
     if not output_dir or not _accumulated_reports:
         return
     merged = TraceCheckReport()
     for r in _accumulated_reports:
         merged.merge(r)
-    merged.write_json(output_dir)
+    merged.write_json(output_dir, filename)
     _accumulated_reports.clear()
