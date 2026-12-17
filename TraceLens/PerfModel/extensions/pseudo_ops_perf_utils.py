@@ -282,47 +282,9 @@ def get_pseudo_op_mappings():
     return pseudo_op_mappings
 
 
-def get_pseudo_op_category_only_mappings():
-    """
-    Return a dictionary mapping pseudo-op names to category labels only.
-
-    These ops do not have a full performance model class but should still be
-    classified (and not bucketed under "other") for category-level analysis.
-
-    Returns:
-        dict: Mapping of op names to category strings.
-    """
-
+def _get_flash_category_only_mappings():
+    """Category-only fallbacks for Flash SGLang synthetic ops (FLOPs live on injected pseudo parents)."""
     return {
-        # MoE sort/permutation aux kernels (aiter moe_op_mxfp4.py); memory-bound, negligible FLOPs, classify only.
-        "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": "MoE_aux",
-        "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
-        "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
-        # Qwen4 hc_combine_norm (Triton): hyper-connection combine fused with RMSNorm.
-        "hipModuleLaunchKernel->_hc_combine_norm_kernel.kd (Synthetic Op)": "RMSNorm",
-        "aiter::get_mla_metadata_v1": "InferenceAttention",
-        # Qwen4 hc_silu (Triton): elementwise SiLU.
-        "hipModuleLaunchKernel->_hc_silu_kernel.kd (Synthetic Op)": "elementwise",
-        # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
-        "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
-        # Qwen4 QSA sparse paged GQA split-k stage; the merge is a separate kernel.
-        "hipModuleLaunchKernel->_qsa_sparse_paged_gqa_splitk_kernel.kd (Synthetic Op)": "InferenceAttention",
-        # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
-        "aiter::indexer_score_topk": "InferenceAttention",
-        # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
-        "sglang_profiler::topk_topk_transform_paged_v2": "InferenceAttention",
-        # vLLM per-row top-k walks logits[row, 0:seq_len] where seq_len is a device tensor, so classify only.
-        "_C::top_k_per_row_decode": "InferenceAttention",
-        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, false, true>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
-        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, true, false>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
-        # Shapeless graph-launch orphan of the vLLM all-reduce; the tensor-bearing parent is modeled.
-        "hipGraphLaunch->void aiter::ar_ll_gfx9<std::bfloat16_t, 8, 256>(std::bfloat16_t* const*, std::bfloat16_t*, std::bfloat16_t const*, unsigned long, int, unsigned int*, unsigned long) [clone .kd] (Synthetic Op)": "CustomCollective",
-        # Fallback when the sparse partial/reduce kernels have no tensor-bearing python parent.
-        "hipModuleLaunchKernel->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
-        "hipModuleLaunchKernel->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
-        "hipGraphLaunch->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
-        "hipGraphLaunch->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
-        # DeepSeek-V4 attention synthetic child ops with fixed names (no shape params).
         # Flash SGLang Synthetic Op fallbacks (category only — FLOPs live on
         # injected pseudo parents). Exact names observed on Flash non-MTP CSVs.
         "hipModuleLaunchKernel->pa_mqa_logits_fp4_kernel_0 (Synthetic Op)": "InferenceAttention",
@@ -353,6 +315,50 @@ def get_pseudo_op_category_only_mappings():
         "hipGraphLaunch->_rmsnorm_fake_quant_fp8_kernel (Synthetic Op)": "RMSNorm",
         "hipGraphLaunch->_router_gemv_split_k_kernel (Synthetic Op)": "MoE_aux",
         "hipGraphLaunch->_router_gate_kernel (Synthetic Op)": "MoE_aux",
+    }
+
+
+def get_pseudo_op_category_only_mappings():
+    """
+    Return a dictionary mapping pseudo-op names to category labels only.
+
+    These ops do not have a full performance model class but should still be
+    classified (and not bucketed under "other") for category-level analysis.
+
+    Returns:
+        dict: Mapping of op names to category strings.
+    """
+
+    mappings = {
+        # MoE sort/permutation aux kernels (aiter moe_op_mxfp4.py); memory-bound, negligible FLOPs, classify only.
+        "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": "MoE_aux",
+        "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
+        "hipModuleLaunchKernel->kv_indices_generate_kernel (Synthetic Op)": "InferenceAttention",
+        # Qwen4 hc_combine_norm (Triton): hyper-connection combine fused with RMSNorm.
+        "hipModuleLaunchKernel->_hc_combine_norm_kernel.kd (Synthetic Op)": "RMSNorm",
+        "aiter::get_mla_metadata_v1": "InferenceAttention",
+        # Qwen4 hc_silu (Triton): elementwise SiLU.
+        "hipModuleLaunchKernel->_hc_silu_kernel.kd (Synthetic Op)": "elementwise",
+        # SGLang sparse GQA decode split kernel (qsa/sparse_attn.py); a (Synthetic Op) whose time is only the split stage of the logical op (combine is a separate kernel), classify only.
+        "hipModuleLaunchKernel->_sparse_gqa_decode_split (Synthetic Op)": "InferenceAttention",
+        # Qwen4 QSA sparse paged GQA split-k stage; the merge is a separate kernel.
+        "hipModuleLaunchKernel->_qsa_sparse_paged_gqa_splitk_kernel.kd (Synthetic Op)": "InferenceAttention",
+        # DeepSeek-V4 sparse-attention indexer; FLOPs depend on device-side KV context length, not in Input Dims, so classify only (ATOM module_dispatch_ops.py indexer_score_topk).
+        "aiter::indexer_score_topk": "InferenceAttention",
+        # Paged top-k walks scores[row, 0:seq_len] where seq_len is a device value, so classify only (sglang topk_v2.cuh).
+        "sglang_profiler::topk_topk_transform_paged_v2": "InferenceAttention",
+        # vLLM per-row top-k walks logits[row, 0:seq_len] where seq_len is a device tensor, so classify only.
+        "_C::top_k_per_row_decode": "InferenceAttention",
+        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, false, true>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->void vllm::topKPerRowDecode<1024, true, true, false>(float const*, int const*, int*, int, int, int, int, int, float*, int, int const*) [clone .kd] (Synthetic Op)": "InferenceAttention",
+        # Shapeless graph-launch orphan of the vLLM all-reduce; the tensor-bearing parent is modeled.
+        "hipGraphLaunch->void aiter::ar_ll_gfx9<std::bfloat16_t, 8, 256>(std::bfloat16_t* const*, std::bfloat16_t*, std::bfloat16_t const*, unsigned long, int, unsigned int*, unsigned long) [clone .kd] (Synthetic Op)": "CustomCollective",
+        # Fallback when the sparse partial/reduce kernels have no tensor-bearing python parent.
+        "hipModuleLaunchKernel->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_sparse_attn_decode_gfx950_partial_kernel.kd (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_sparse_attn_decode_reduce_kernel.kd (Synthetic Op)": "InferenceAttention",
+        # DeepSeek-V4 attention synthetic child ops with fixed names (no shape params).
         "aiter::v4_attention_with_output->_inverse_rope_gptj_kernel (Synthetic Op)": "FusedRoPE",
         "aiter::v4_attention_with_output->_update_compressor_states_kernel (Synthetic Op)": "InferenceAttention",
         "aiter::v4_attention_with_output->_swa_write_kernel (Synthetic Op)": "InferenceAttention",
@@ -379,3 +385,5 @@ def get_pseudo_op_category_only_mappings():
         "hipModuleLaunchKernel->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
         "launcher_shapes::Qwen4ExpPLEEmbeddingMethod_lookup_from_pinned->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
     }
+    mappings.update(_get_flash_category_only_mappings())
+    return mappings
