@@ -1119,3 +1119,131 @@ class sglang_hc_combine_norm(RMSNorm):
 
     def get_compute_precision(self):
         return "fp32"
+
+
+class vllm_qwen4_ple_gate(RMSNorm):
+    """
+    Performance model for launcher_shapes::ple_gate.
+
+    Reference implementation:
+        vllm/models/qwen4_exp/common/ops/ple.py
+
+    Qwen4 per-layer n-gram embedding (Engram) gate, one Triton program per
+    (token, hyper-connection branch) row of H elements:
+        k_n    = rmsnorm(key)    * (1 + norm_key_w)
+        q_n    = rmsnorm(hidden) * (1 + norm_query_w)
+        d      = sum(k_n * q_n) / sqrt(H)
+        g      = sigmoid(sign(d) * sqrt(max(|d|, 1e-6)))
+        gated  = g * value            (value broadcast over the HC branches)
+        normed = rmsnorm(gated) * (1 + norm_conv_w)
+    Both gated and normed are written.
+
+    Signature:
+        def ple_gate(
+            key: torch.Tensor,           # [0] input, bf16/fp16 [T, HC * H], row stride may exceed HC * H
+            value: torch.Tensor,         # [1] input, same dtype [T, H], row stride may exceed H
+            hidden: torch.Tensor,        # [2] input, same dtype [T, HC * H], contiguous
+            norm_key_w: torch.Tensor,    # [3] input, [HC * H]
+            norm_query_w: torch.Tensor,  # [4] input, [HC * H]
+            norm_conv_w: torch.Tensor,   # [5] input, [HC * H]
+            eps: float,                  # [6] scalar, RMSNorm epsilon
+        ) -> tuple[torch.Tensor, torch.Tensor]  # gated, normed: [T, HC * H], hidden dtype
+
+    Options:
+        Shape variants: one launch shape for prefill, decode and graph capture;
+            this model covers all of them.
+        Allowed values: HC * H a multiple of H. Dims that do not fit the
+            layout raise ValueError (no perf).
+        Dtypes: key, value and hidden are bf16 or fp16 (the binding rejects
+            others); the weights may differ and use their own dtype.
+
+    Expected Input Dims from trace:
+        [(T, HC * H), (T, H), (T, HC * H), (HC * H,), (HC * H,), (HC * H,), ()]
+        e.g. [(32, 8192), (32, 2048), (32, 8192), (8192,), (8192,), (8192,), ()]
+
+    Expected Input type from trace:
+        [dtype_act, dtype_act, dtype_act, dtype_w, dtype_w, dtype_w, 'Scalar']
+        e.g. ['c10::BFloat16'] * 6 + ['Scalar']
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        norms   = 3 * RMSNorm over T * HC groups of H (inherited)
+        weights = 3 * T * HC * H                ((1 + w) adds)
+        gate    = 2 * T * HC * H                (k_n * q_n and the dot sum)
+        value   = T * HC * H                    (g * value)
+        Counts: the three Gemma RMSNorms, the dot product and the gate
+        multiply. Leaves out: the per-row sigmoid, sign and sqrt, and the
+        dtype casts between steps.
+
+    Roofline -- bytes moved:
+        bytes_read_key    = T * HC * H * bpe_act
+        bytes_read_hidden = T * HC * H * bpe_act
+        bytes_read_value  = T * H * bpe_act
+        bytes_read_w      = 3 * HC * H * bpe_w
+        bytes_write       = 2 * T * HC * H * bpe_act    (gated, normed)
+        Total             = sum of the above
+
+    Notes:
+        value is counted once although each of the HC programs of a token
+        loads it; the re-reads hit cache. Only the HC * H columns of key are
+        read, so its row stride does not add bytes. Compute precision is fp32
+        (loads are upcast and the norms run on the vector unit).
+
+    Vendor roofline reference:
+        none found beside the kernel.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        dims = event["args"]["Input Dims"]
+        types = event["args"]["Input type"]
+        if len(dims) < 6 or len(types) < 6:
+            raise ValueError("ple_gate expects 6 tensor inputs")
+        key, value, hidden, nk, nq, ncw = (tuple(d) for d in dims[:6])
+        if len(hidden) != 2 or len(value) != 2:
+            raise ValueError(f"ple_gate needs 2-D activations, got {dims[:3]}")
+        tokens, hc_h = hidden
+        h = value[1]
+        hc = hc_h // h if h else 0
+        if (
+            hc < 1
+            or hc * h != hc_h
+            or key != hidden
+            or value[0] != tokens
+            or not nk == nq == ncw == (hc_h,)
+        ):
+            raise ValueError(f"Unsupported ple_gate layout: {dims[:6]}")
+        return {
+            "op_shape": (tokens, hc_h),
+            "dtype_in_out": (types[2], types[2]),
+            "stride_input": tuple(event["args"]["Input Strides"][2]),
+            "stride_output": None,
+            "num_channels": h,  # RMSNorm group
+            "has_bias": False,
+            "is_affine": True,
+            "is_training": False,
+            "num_tokens": tokens,
+            "hc_count": hc,
+            "head_dim": h,
+            "dtype_key": types[0],
+            "dtype_value": types[1],
+            "dtype_weights": tuple(types[3:6]),
+        }
+
+    def flops(self):
+        return 3 * super().flops() + 6 * self.num_elems
+
+    def bytes(self):
+        pd = self.param_details
+        tokens, hc, h = pd["num_tokens"], pd["hc_count"], pd["head_dim"]
+        read = (
+            self.num_elems * name2bpe(pd["dtype_key"])
+            + self.num_elems * self.bpe_in
+            + tokens * h * name2bpe(pd["dtype_value"])
+            + sum(hc * h * name2bpe(t) for t in pd["dtype_weights"])
+        )
+        return read + 2 * self.num_elems * self.bpe_out
+
+    def get_compute_precision(self):
+        return "fp32"

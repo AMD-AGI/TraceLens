@@ -112,7 +112,9 @@ First investigate every `deviation-suspect` row with `<validation_skill>`'s "Inv
 - `categorized`: `<categorize_only>` is true. Commit the category mapping as `feat(perfmodel): Categorize <op>` and write `<op_dir>/perf_model_pr.md` from the PR template.
 - `blocked`: otherwise, including when the op needs a pseudo op or a skill's Stop rules say stop. Write `<op_dir>/perf_model_issue.md` from the issue template. For a pseudo op, do not add it: run `<authoring_skill>`'s stability and cost check ("Pseudo ops" in its reference.md), write its full table to `<op_dir>/pseudo_op_check.md`, and put the table without the measured overhead in the issue's Pseudo Op Check.
 
-For `modeled` and `categorized`, commit in `<op_worktree>`:
+Unit-test the perf model in the existing `tests/test_perfmodel_extensions.py`, as methods on the class for its extension file (such as `TestRmsNormExtensions` or `TestPerfModelExtensions`), never in a new test file. Assert FLOPs and bytes against values computed from the shapes, not by calling the model's own formula.
+
+For `modeled` and `categorized`, commit in `<op_worktree>` only the perf model, its mapping and its tests. Harness, replay and validator changes under `TraceLens/Agent/PerfModel/validate_perf_model/` are local validation scaffolding: leave them uncommitted.
 
 ```bash
 git -C <op_worktree> add <each file you changed>
