@@ -756,6 +756,44 @@ class TestRmsNormExtensions:
         with pytest.raises(ValueError):
             rms_ext.sglang_hc_combine_norm(event)
 
+    @staticmethod
+    def _ple_gate_event(t, weight_type="c10::BFloat16", c=8192, h=2048):
+        bf16 = "c10::BFloat16"
+        return {
+            "name": "launcher_shapes::ple_gate",
+            "args": {
+                "Input Dims": [[t, c], [t, h], [t, c], [c], [c], [c], []],
+                "Input type": [bf16] * 3 + [weight_type] * 3 + ["Scalar"],
+                "Input Strides": [[c + h, 1], [c + h, 1], [c, 1], [1], [1], [1], []],
+                "Concrete Inputs": [""] * 6 + ["1e-06"],
+            },
+        }
+
+    @pytest.mark.parametrize("t", [1, 32, 946])
+    def test_vllm_qwen4_ple_gate(self, t):
+        name = "launcher_shapes::ple_gate"
+        assert op_to_perf_model_class_map[name] is rms_ext.vllm_qwen4_ple_gate
+        model = rms_ext.vllm_qwen4_ple_gate(self._ple_gate_event(t))
+        c, h, hc = 8192, 2048, 4
+        elems = t * c
+        # Per group of h: x^2, mean, scale, weight multiply (4h) + add and rsqrt (5).
+        norm = t * hc * (4 * h + 5)
+        assert model.flops() == 3 * norm + 3 * elems + 2 * elems + elems
+        # key + hidden + value + 3 weights read, gated + normed written.
+        assert model.bytes() == 2 * (2 * elems + t * h + 3 * c + 2 * elems)
+        assert model.get_compute_precision() == "fp32"
+
+    def test_vllm_qwen4_ple_gate_weight_dtype(self):
+        bf16 = rms_ext.vllm_qwen4_ple_gate(self._ple_gate_event(32)).bytes()
+        fp32 = rms_ext.vllm_qwen4_ple_gate(self._ple_gate_event(32, "float")).bytes()
+        assert fp32 - bf16 == 3 * 8192 * 2
+
+    def test_vllm_qwen4_ple_gate_rejects_mismatched_layout(self):
+        event = self._ple_gate_event(32)
+        event["args"]["Input Dims"][1] = [32, 3000]
+        with pytest.raises(ValueError):
+            rms_ext.vllm_qwen4_ple_gate(event)
+
 
 class TestCustomCollectivesExtensions:
     def test_custom_ar_all_reduce(self):
@@ -3078,6 +3116,77 @@ class TestPerfModelExtensions:
         num_elems = 4 * 256
         assert model.flops() == flops_per_elem * num_elems
         assert model.bytes() > 0
+
+    @staticmethod
+    def _ple_conv_event(t, mode, reqs=None, q=1, token_map=False, fused=True):
+        c, k, dil = 8192, 4, 3
+        reqs = t if mode == "decode" else reqs
+        rows = 2 * t if token_map else t
+        dims = [[rows, c], [rows, c], [reqs + 1, c, (k - 1) * dil + q - 1], [c, k]]
+        dims += [[reqs], [rows, c] if fused else [], []]
+        dims += [
+            [] if mode == "decode" else [reqs + 1],
+            [reqs] if mode == "spec" else [],
+        ]
+        dims += [[] if mode == "spec" else [reqs], [], [t] if token_map else []]
+        bf16 = "c10::BFloat16"
+        return {
+            "name": "launcher_shapes::ple_conv",
+            "args": {
+                "Input Dims": dims,
+                "Input type": [bf16] * 4
+                + ["int", bf16, "Scalar"]
+                + [""] * 3
+                + ["Scalar", ""],
+                "Input Strides": [[]] * 12,
+                "Concrete Inputs": [""] * 6 + [str(dil), "", "", "", str(q), ""],
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "t, mode, reqs, q",
+        [
+            (32, "decode", None, 1),
+            (1024, "prefill", 1, 1),
+            (1882, "prefill", 2, 1),
+            (64, "spec", 32, 2),
+        ],
+    )
+    def test_vllm_qwen4_ple_conv(self, t, mode, reqs, q):
+        name = "launcher_shapes::ple_conv"
+        assert op_to_perf_model_class_map[name] is pext.vllm_qwen4_ple_conv
+        model = pext.vllm_qwen4_ple_conv(self._ple_conv_event(t, mode, reqs, q))
+        c, k, width = 8192, 4, 3 * 3 + q - 1
+        r = t if mode == "decode" else reqs
+        pd = model.param_details
+        assert (pd["mode"], pd["num_reqs"], pd["state_width"]) == (mode, r, width)
+        # K multiply-adds, SiLU (14) and the two fused residual adds per output.
+        assert model.flops() == t * c * (2 * k + 14 + 2)
+        # x read, residual read + write, outer_residual read, weights, state read + rewrite.
+        assert model.bytes() == 2 * (4 * t * c + c * k + 2 * r * width * c)
+        assert model.get_compute_precision() == "fp32"
+        assert model.get_maf_type() == "vector"
+
+    def test_vllm_qwen4_ple_conv_token_map(self):
+        plain = pext.vllm_qwen4_ple_conv(self._ple_conv_event(32, "decode"))
+        mapped = pext.vllm_qwen4_ple_conv(
+            self._ple_conv_event(32, "decode", token_map=True)
+        )
+        assert mapped.param_details["num_tokens"] == 32
+        assert (mapped.flops(), mapped.bytes()) == (plain.flops(), plain.bytes())
+
+    def test_vllm_qwen4_ple_conv_without_outer_residual(self):
+        t, c, k = 1024, 8192, 4
+        event = self._ple_conv_event(t, "prefill", 1, fused=False)
+        model = pext.vllm_qwen4_ple_conv(event)
+        assert model.flops() == t * c * (2 * k + 14)
+        assert model.bytes() == 2 * (2 * t * c + c * k + 2 * 9 * c)
+
+    def test_vllm_qwen4_ple_conv_rejects_short_argument_list(self):
+        event = self._ple_conv_event(32, "decode")
+        event["args"]["Input Dims"] = event["args"]["Input Dims"][:6]
+        with pytest.raises(ValueError):
+            pext.vllm_qwen4_ple_conv(event)
 
 
 ROCM_GEMM = (

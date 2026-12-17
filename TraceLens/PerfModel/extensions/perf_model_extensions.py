@@ -2969,3 +2969,170 @@ class aiter_topk_softmax(_MHCBase):
         write_idx = self.M * k * bpe_i
         write_src = self.M * k * bpe_i
         return read_gating + write_w + write_idx + write_src
+
+
+class vllm_qwen4_ple_conv:
+    """
+    Performance model for launcher_shapes::ple_conv.
+
+    Reference implementation:
+        vllm/models/qwen4_exp/common/ops/ple.py
+
+    Qwen4 per-layer n-gram embedding (Engram) dilated short convolution.
+    Per token t and channel c, with S = (K - 1) * dilation state slots:
+        conv     = sum_k w[c, k] * x[t - S + dilation * k, c]  (older taps from state)
+        residual = silu(conv)                                   (written in place)
+    With outer_residual passed, the kernel fuses the two residual adds:
+        residual = outer_residual + (residual + silu(conv)).
+    The sliding-window state of each request is rewritten: decode shifts it
+    by one token inside _ple_conv_kernel; prefill and spec launch
+    _ple_conv_writeback_kernel after it. Both kernels belong to this op.
+
+    Signature:
+        def ple_conv(
+            inputs: torch.Tensor,          # [0] input, bf16/fp16 [T, C]
+            residual: torch.Tensor,        # [1] input and output (in place), [T, C]
+            conv_state: torch.Tensor,      # [2] input and output (in place), [slots, C, W], W >= S, may be a strided pool view
+            conv_weights: torch.Tensor,    # [3] input, [C, K]
+            state_indices: torch.Tensor,   # [4] input, int [R], state slot per request
+            outer_residual: Optional[torch.Tensor],  # [5] optional input [T, C]; enables both fused adds
+            *,
+            mode: Literal["decode", "spec", "prefill"],  # not recorded in the trace
+            dilation: int,                 # [6] scalar, tap spacing
+            query_start_loc: Optional[torch.Tensor] = None,      # [7] optional int [R + 1]; prefill and spec
+            num_accepted_tokens: Optional[torch.Tensor] = None,  # [8] optional int [R]; spec only
+            has_initial_states: Optional[torch.Tensor] = None,   # [9] optional bool [R]
+            spec_query_len: int = 1,       # [10] scalar, tokens per spec request
+            token_indices: Optional[torch.Tensor] = None,        # [11] optional int [T'], token subset of a mixed batch
+        ) -> None
+
+    Options:
+        Shape variants: decode, prefill and spec; all are covered. The mode is
+            read from which optional tensors are passed: no query_start_loc is
+            decode, num_accepted_tokens is spec, otherwise prefill. With
+            token_indices, T is its length rather than inputs.shape[0].
+        Allowed values: K >= 1, dilation >= 1. Dims that do not fit the layout
+            raise ValueError (no perf).
+        Dtypes: bf16 or fp16 activations; each tensor uses its own dtype.
+
+    Expected Input Dims from trace:
+        [(T, C), (T, C), (slots, C, W), (C, K), (R,), (T, C) or (),
+         (), (R + 1,) or (), (R,) or (), (R,) or (), (), (T',) or ()]
+        e.g. [(31, 8192), (31, 8192), (67125, 8192, 9), (8192, 4), (31,),
+              (31, 8192), (), (), (), (31,), (), ()]
+
+    Expected Input type from trace:
+        [dtype_x, dtype_res, dtype_state, dtype_w, 'int', dtype_res, 'Scalar',
+         ..., 'Scalar', ...]
+
+    Concrete Inputs[6] = dilation
+    Concrete Inputs[10] = spec_query_len
+
+    Annotation: not used.
+
+    Roofline -- FLOPs:
+        T * C * (2 * K + silu + 2 * fuse_residual)
+        Counts: the K multiply-adds per output, SiLU, and the two fused
+        residual adds. Leaves out: the request lookup and the casts.
+
+    Roofline -- bytes moved:
+        bytes_read_x        = T * C * bpe_x
+        bytes_read_w        = C * K * bpe_w
+        bytes_read_res      = 2 * T * C * bpe_res     (residual and outer_residual; fused only)
+        bytes_write_res     = T * C * bpe_res
+        bytes_state         = 2 * R * W_eff * C * bpe_state  (read and rewrite)
+        Total               = sum of the above
+        W_eff = S for decode and prefill, S + spec_query_len - 1 for spec;
+        R = T for decode, len(state_indices) otherwise.
+
+    Notes:
+        The state is counted as fully read and rewritten for every request,
+        because the cache format keeps a sliding window. Requests with no
+        initial state or a null slot move fewer bytes; their flags are not
+        in the trace, so the state term is an upper bound for them. Index
+        tensors are left out. Compute precision is fp32 (vector unit).
+
+    Vendor roofline reference:
+        none found beside the kernel.
+    """
+
+    category = "CONV_fwd"
+    bwd_category = None
+
+    def __init__(self, event, arch=None, **kwargs):
+        self.event = event
+        self.arch = arch
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        args = event["args"]
+        dims = [tuple(d) for d in args["Input Dims"]]
+        types = args["Input type"]
+        concrete = args["Concrete Inputs"]
+        if len(dims) < 12:
+            raise ValueError(f"ple_conv expects 12 arguments, got {len(dims)}")
+        x, res, state, w, state_idx = dims[:5]
+        if len(x) != 2 or len(state) != 3 or len(w) != 2 or res != x:
+            raise ValueError(f"Unsupported ple_conv layout: {dims[:5]}")
+        channels, kernel_size = w
+        dilation = int(concrete[6])
+        if state[1] != x[1] or channels != x[1] or kernel_size < 1 or dilation < 1:
+            raise ValueError(f"Unsupported ple_conv layout: {dims[:5]}")
+        if not dims[7]:
+            mode = "decode"
+        elif dims[8]:
+            mode = "spec"
+        else:
+            mode = "prefill"
+        spec_query_len = int(concrete[10]) if mode == "spec" else 1
+        tokens = prod(dims[11]) if dims[11] else x[0]
+        state_len = (kernel_size - 1) * dilation
+        return {
+            "mode": mode,
+            "num_tokens": tokens,
+            "num_reqs": tokens if mode == "decode" else prod(state_idx),
+            "channels": channels,
+            "kernel_size": kernel_size,
+            "dilation": dilation,
+            "state_len": state_len,
+            "state_width": state_len + spec_query_len - 1,
+            "spec_query_len": spec_query_len,
+            "fuse_residual": bool(dims[5]),
+            "dtype_x": types[0],
+            "dtype_res": types[1],
+            "dtype_state": types[2],
+            "dtype_w": types[3],
+            "dtype_outer_res": types[5] if dims[5] else None,
+        }
+
+    def flops(self):
+        p = self.param_details
+        per_elem = 2 * p["kernel_size"] + op_flops_per_elem("silu")
+        if p["fuse_residual"]:
+            per_elem += 2 * op_flops_per_elem("add")
+        return p["num_tokens"] * p["channels"] * per_elem
+
+    def bytes(self):
+        p = self.param_details
+        tc = p["num_tokens"] * p["channels"]
+        bpe_res = name2bpe(p["dtype_res"])
+        total = (
+            tc * name2bpe(p["dtype_x"])
+            + p["channels"] * p["kernel_size"] * name2bpe(p["dtype_w"])
+            + tc * bpe_res
+            + 2
+            * p["num_reqs"]
+            * p["state_width"]
+            * p["channels"]
+            * name2bpe(p["dtype_state"])
+        )
+        if p["fuse_residual"]:
+            total += tc * (bpe_res + name2bpe(p["dtype_outer_res"]))
+        return total
+
+    def get_maf_type(self):
+        return "vector"
+
+    def get_compute_precision(self):
+        return "fp32"
