@@ -4,44 +4,96 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Central parsing for vLLM/SGLang/ATOM trace annotations.
+"""Central parsing for vLLM / SGLang / ATOM / diffusion trace annotations.
 
-Two families, each a class that is constructed from a raw annotation string
-and populates its fields from whichever registered pattern matches:
-- ``IterationAnnotation`` -> iteration/execution annotations
-- ``CaptureAnnotation``   -> graph-capture annotations
+- Formats: the annotation regexes per framework, with example labels.
+- ``IterationAnnotation`` / ``parse_annotation``: request, token and sq/sk
+  counts of an iteration label, and its prefill / decode / mixed phase.
+- ``CaptureAnnotation``: graph-capture labels.
+- Speculative decoding: ``spec_span_roles`` (roles from a span name) and
+  ``SpecDecodeSpans`` (role of any timestamp in a trace).
+- Root discovery for the capture merge and the trace splitter.
 """
 
+from typing import Any
 import bisect
 import re
 from functools import lru_cache
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import ClassVar, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-# --- patterns --------------------------------------------------------------
+from TraceLens.util import TraceEventUtils
+
+# --- event categories and step phases ------------------------------------
+_TraceKeys = TraceEventUtils.TraceKeys
+ANNOTATION_CAT = "user_annotation"
+PYTHON_FUNCTION_CAT = "python_function"
+PHASE_DECODE_ONLY = "decode_only"
+PHASE_PREFILLDECODE = "prefilldecode"
+PHASE_PREFILL_ONLY = "prefill_only"
+# IterationAnnotation field groups, in the order the detail dicts list them.
+_CHUNK_FIELDS = ("c_sq", "c_sk", "c_sqsq", "c_sqsk", "g_sq", "g_sk", "g_sqsq", "g_sqsk")
+_ITER_DETAIL_FIELDS = (
+    "batch_size",
+    "num_requests",
+    "context_requests",
+    "context_sum",
+    "generation_requests",
+    "generation_sum",
+)
+_FULL_DETAIL_FIELDS = (
+    ("name", "context_requests", "generation_requests")
+    + _CHUNK_FIELDS
+    + ("num_requests", "batch_size", "has_sqsk")
+)
+
+# --- iteration annotations ---------------------------------------------------
 # Each block lists matching annotations, prefill/decode/mixed where the format
 # has all three. The detailed variants carry the sq/sk roofline aggregates and
 # are supersets of their native counterparts; examples too long for one line
 # continue on an indented line.
 
+# vLLM. execute_* labels the target forward; sample_* wraps sample_tokens (the
+# target's sampling and the drafter) with the same shape.
 # execute_14721_context_2(sq14721sk14721sqsq108745533sqsk108745533)
 #     _generation_0(sq0sk0sqsq0sqsk0)
 # execute_64_context_0(sq0sk0sqsq0sqsk0)_generation_64(sq64sk131072sqsq64sqsk131072)
 # execute_6147_context_2(sq6144sk7144sqsq20971520sqsk23019520)
 #     _generation_3(sq3sk6144sqsq3sqsk6144)
+# sample_128_context_0(sq0sk0sqsq0sqsk0)_generation_32(sq128sk42473sqsq512sqsk169892)
+# Groups: c_req / g_req are request counts; c_* / g_* the context and
+# generation sq, sk, sqsq, sqsk aggregates.
+_VLLM_DETAILED_BODY = r"""
+    _(?P<tokens>\d+)
+    _context_(?P<c_req>\d+)
+        \(sq(?P<c_sq>\d+)sk(?P<c_sk>\d+)sqsq(?P<c_sqsq>\d+)sqsk(?P<c_sqsk>\d+)\)
+    _generation_(?P<g_req>\d+)
+        \(sq(?P<g_sq>\d+)sk(?P<g_sk>\d+)sqsq(?P<g_sqsq>\d+)sqsk(?P<g_sqsk>\d+)\)
+"""
+VLLM_EXECUTE_PREFIX = "execute"
+VLLM_SAMPLE_PREFIX = "sample"
 VLLM_DETAILED_PATTERN = re.compile(
-    r"execute_\d+_context_\d+\(sq\d+sk\d+sqsq\d+sqsk\d+\)_generation_\d+\(sq\d+sk\d+sqsq\d+sqsk\d+\)"
+    VLLM_EXECUTE_PREFIX + _VLLM_DETAILED_BODY, re.VERBOSE
 )
+VLLM_SAMPLE_PATTERN = re.compile(VLLM_SAMPLE_PREFIX + _VLLM_DETAILED_BODY, re.VERBOSE)
 # execute_context_2(14721)_generation_0(0)
 # execute_context_0(0)_generation_64(64)
 # execute_context_2(6144)_generation_3(3)
-VLLM_NATIVE_PATTERN = re.compile(r"execute_context_\d+\(\d+\)_generation_\d+\(\d+\)")
+# Groups: c_req / g_req are request counts; c_sum / g_sum token counts.
+VLLM_NATIVE_PATTERN = re.compile(
+    r"execute_context_(?P<c_req>\d+)\((?P<c_sum>\d+)\)"
+    r"_generation_(?P<g_req>\d+)\((?P<g_sum>\d+)\)"
+)
 
+# SGLang. Every label is step[<PHASE> key=value ...]; SGLANG_STEP_PATTERN reads
+# the phase and fields, the patterns below select label variants.
+# Case-insensitive: some builds emit lowercase phases (``step[decode bs=1]``).
+SGLANG_STEP_PATTERN = re.compile(r"step\[(\w+)\b([^\]]*)\]")
 # step[EXTEND bs=2 toks=14721 c_sq=14721 c_sqsq=108745533 c_sqsk=108745533 c_sk=14721]
 # step[DECODE bs=64 g_sq=128 g_sqsq=256 g_sqsk=262144 g_sk=131072]  <- MTP: g_sq > bs
 # step[MIXED bs=2 c=1 g=1 c_sq=5 c_sk=8 c_sqsq=25 c_sqsk=40
 #     g_sq=1 g_sk=12 g_sqsq=1 g_sqsk=12]
 # step[TARGET_VERIFY bs=32 c_sq=128 c_sqsq=512 c_sqsk=188244 c_sk=47061]
-# Case-insensitive: some builds emit lowercase phases (``step[decode bs=1]``).
 SGLANG_DETAILED_PATTERN = re.compile(
     r"step\[(?:EXTEND|DECODE|MIXED|(?:TARGET_)?VERIFY)\b[^\]]*sqsq=\d+[^\]]*\]",
     re.IGNORECASE,
@@ -52,82 +104,11 @@ SGLANG_DETAILED_PATTERN = re.compile(
 SGLANG_NATIVE_PATTERN = re.compile(
     r"step\[(?:EXTEND|DECODE|MIXED)\b.*\]", re.IGNORECASE
 )
+# SGLang scheduler.run_batch encompasses the target model forward pass and is
+# a better iteration boundary than the short step[VERIFY/EXTEND] marker.
+SGLANG_ENGINE_STEP_PATTERN = re.compile(r"^scheduler\.run_batch$")
 
-# Spec-decode roots that replay graphs. EAGLE / MTP drafter graphs replay
-# directly under the draft / draft_extend stage spans, and there step[DRAFT]
-# only wraps eager draft-model forwards. DFlash / DSpark emit no stage spans:
-# their drafter graph replays under the decode-shaped step[DRAFT] label, which
-# is a root only in traces without stage spans (find_spec_decode_annotations).
-# Native VERIFY parses as sglang_native but stays out of the backup tier so
-# native-trace splits are unchanged; the detailed label is a primary-tier root.
-# step[VERIFY bs=32]
-# step[TARGET_VERIFY bs=7]  <- older builds
-SGLANG_VERIFY_PATTERN = re.compile(r"step\[(?:TARGET_)?VERIFY\b[^\]]*\]", re.IGNORECASE)
-SPEC_ROLE_TARGET = "target"
-SPEC_ROLE_DRAFTER = "drafter"
-SPEC_ROLE_DRAFTER_EXTEND = "drafter_extend"
-SPEC_ROLE_ENCODER = "encoder"
-# SGLang spec-decode drafter annotations.
-# draft          <- drafter decode (graph replay)
-# draft_extend   <- drafter extend (eager, prefill-shaped)
-SGLANG_DRAFT_DECODE_PATTERN = re.compile(r"^draft$")
-SGLANG_DRAFT_EXTEND_PATTERN = re.compile(r"^draft_extend$")
-SGLANG_STAGE_SPAN_PATTERNS = [SGLANG_DRAFT_DECODE_PATTERN, SGLANG_DRAFT_EXTEND_PATTERN]
-# DFlash / DSpark drafter decode. Prefill-shaped labels (toks=) are excluded:
-# they only label a draft_extend stage (parse_draft_prefill_tokens).
-# step[DRAFT bs=1 g_sq=8 g_sqsq=64 g_sqsk=16512 g_sk=2064 forward_id=7]
-SGLANG_DRAFT_STEP_PATTERN = re.compile(
-    r"^step\[DRAFT\b(?![^\]]*\btoks=)[^\]]*\]", re.IGNORECASE
-)
-# vLLM wraps sample_tokens with the execute annotation shape. The HIP graph
-# replays under it are the drafter; the lookup key is generation request count,
-# not the token batch in sq.
-# sample_128_context_0(sq0sk0sqsq0sqsk0)_generation_32(sq128sk42473sqsq512sqsk169892)
-VLLM_SAMPLE_PATTERN = re.compile(
-    r"sample_\d+_context_\d+\(sq\d+sk\d+sqsq\d+sqsk\d+\)_generation_\d+\(sq\d+sk\d+sqsq\d+sqsk\d+\)"
-)
-# ATOM spec-decode annotations.
-# decode[bs=32 tok=128 d=32 spec=3]  <- target verify (decode with speculative steps)
-ATOM_VERIFY_PATTERN = re.compile(r"^decode\[.*\bspec=\d+.*\]")
-# propose_eagle[0/3 tok=4 bs=1]       <- step 0: drafter extend (eager, prefill-shaped)
-# propose_eagle[1/3 tok=1 bs=1/1 graph] <- step 1+: drafter decode (graph replay)
-ATOM_PROPOSE_EXTEND_PATTERN = re.compile(r"^propose_\w+\[0/")
-ATOM_PROPOSE_DECODE_PATTERN = re.compile(r"^propose_\w+\[[1-9]\d*/")
-
-SPEC_VERIFY_PATTERNS = [SGLANG_VERIFY_PATTERN, ATOM_VERIFY_PATTERN]
-SPEC_DRAFT_PATTERNS = [
-    (SGLANG_DRAFT_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
-    (SGLANG_DRAFT_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
-    (SGLANG_DRAFT_STEP_PATTERN, SPEC_ROLE_DRAFTER),
-    (VLLM_SAMPLE_PATTERN, SPEC_ROLE_DRAFTER),
-    (ATOM_PROPOSE_EXTEND_PATTERN, SPEC_ROLE_DRAFTER_EXTEND),
-    (ATOM_PROPOSE_DECODE_PATTERN, SPEC_ROLE_DRAFTER),
-]
-
-CAPTURE_ROLE_PATTERNS = [
-    (re.compile(r"DraftExtend"), SPEC_ROLE_DRAFTER_EXTEND),
-    (re.compile(r"Draft|_speculator|draft_step_forward"), SPEC_ROLE_DRAFTER),
-    (re.compile(r"_encoder"), SPEC_ROLE_ENCODER),
-]
-
-SGLANG_RUNNER_BS_PATTERN = re.compile(r"^\w*CudaGraphRunner_bs_(\d+)_")
-ATOM_TARGET_BS_PATTERN = re.compile(r"^bs_(\d+)(?:_q_\d+)?_rank_?\d+")
-ATOM_DRAFT_BS_PATTERN = re.compile(r"^draft_step_forward_bs_(\d+)_rank_?\d+")
-
-
-def filename_request_bs(basename: str):
-    """Request count from a capture filename, or None when the name has none."""
-    for pattern in (
-        ATOM_DRAFT_BS_PATTERN,
-        ATOM_TARGET_BS_PATTERN,
-        SGLANG_RUNNER_BS_PATTERN,
-    ):
-        match = pattern.match(basename)
-        if match:
-            return int(match.group(1))
-    return None
-
-
+# ATOM.
 # prefill[bs=2 tok=14721 ctx=[7803, 6918]]
 # prefill[bs=6 tok=17408 ctx=[4096, 4096, 4096]...+3]  <- ctx truncated past 5
 # decode[bs=64 tok=64 d=64]
@@ -138,19 +119,9 @@ ATOM_NATIVE_PATTERN = re.compile(r"^(prefill|decode)\[(.*)\]")
 # decode[bs=128 tok=384 p=2 d=126 sqsq=132612 sqsk=1114112 sk=258048 tbo=1]
 ATOM_DETAILED_PATTERN = re.compile(r"^(prefill|decode)\[.*sqsq=\d+.*\]")
 
-# capture_128_decode
-# capture_1_prefill
-# capture_256_mixed_prefill
-# capture_64_draft_FULL   <- speculator shard; role comes from the file name
-# capture_512_encoder_default   <- encoder shard; mode is the encoder graph path
-CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(?:draft_|encoder_)?(.*)")
-
+# Diffusion.
 # execute_diffusion_1_1024x1024   (diffusion replay: batch_size, resolution)
 DIFFUSION_NATIVE_PATTERN = re.compile(r"execute_diffusion_(\d+)_(\d+x\d+)")
-
-# SGLang scheduler.run_batch encompasses the target model forward pass and is
-# a better iteration boundary than the short step[VERIFY/EXTEND] marker.
-SGLANG_ENGINE_STEP_PATTERN = re.compile(r"^scheduler\.run_batch$")
 
 # Root-discovery priority: PREFERRED > PRIMARY > BACKUP.  Each tier is tried in
 # order; the first tier that produces any matches wins.
@@ -169,10 +140,86 @@ ITERATION_BACKUP_PATTERNS = [
     DIFFUSION_NATIVE_PATTERN,
 ]
 
-ANNOTATION_CAT = "user_annotation"
-PHASE_DECODE_ONLY = "decode_only"
-PHASE_PREFILLDECODE = "prefilldecode"
-PHASE_PREFILL_ONLY = "prefill_only"
+# --- speculative decoding ----------------------------------------------------
+# Spec-decode roots that replay graphs. EAGLE / MTP drafter graphs replay
+# directly under the draft / draft_extend stage spans, and there step[DRAFT]
+# only wraps eager draft-model forwards. DFlash / DSpark emit no stage spans:
+# their drafter graph replays under the decode-shaped step[DRAFT] label, which
+# is a root only in traces without stage spans (find_spec_decode_annotations).
+# Native VERIFY parses as sglang_native but stays out of the backup tier so
+# native-trace splits are unchanged; the detailed label is a primary-tier root.
+# step[VERIFY bs=32]
+# step[TARGET_VERIFY bs=7]  <- older builds
+SGLANG_VERIFY_PATTERN = re.compile(r"step\[(?:TARGET_)?VERIFY\b[^\]]*\]", re.IGNORECASE)
+# draft          <- drafter decode (graph replay)
+# draft_extend   <- drafter extend (eager, prefill-shaped)
+SGLANG_DRAFT_DECODE_PATTERN = re.compile(r"^draft$")
+SGLANG_DRAFT_EXTEND_PATTERN = re.compile(r"^draft_extend$")
+SGLANG_STAGE_SPAN_PATTERNS = [SGLANG_DRAFT_DECODE_PATTERN, SGLANG_DRAFT_EXTEND_PATTERN]
+# DFlash / DSpark drafter decode. Prefill-shaped labels (toks=) are excluded:
+# they label the EAGLE / MTP drafter prefill over the prompt and sit inside a
+# draft_extend stage span (parse_draft_prefill_tokens).
+# step[DRAFT bs=1 g_sq=8 g_sqsq=64 g_sqsk=16512 g_sk=2064 forward_id=7]
+# step[DRAFT bs=1 toks=1362]  <- drafter prefill
+SGLANG_DRAFT_STEP_PATTERN = re.compile(
+    r"^step\[DRAFT\b(?![^\]]*\btoks=)[^\]]*\]", re.IGNORECASE
+)
+# decode[bs=32 tok=128 d=32 spec=3]  <- ATOM target verify (decode with speculative steps)
+ATOM_VERIFY_PATTERN = re.compile(r"^decode\[.*\bspec=\d+.*\]")
+# propose_eagle[0/3 tok=4 bs=1]       <- step 0: drafter extend (eager, prefill-shaped)
+# propose_eagle[1/3 tok=1 bs=1/1 graph] <- step 1+: drafter decode (graph replay)
+ATOM_PROPOSE_EXTEND_PATTERN = re.compile(r"^propose_\w+\[0/")
+ATOM_PROPOSE_DECODE_PATTERN = re.compile(r"^propose_\w+\[[1-9]\d*/")
+# vLLM speculator hook that returns after the first draft pass (extend or prefill) has run.
+# vllm/v1/worker/gpu/spec_decode/mtp/speculator.py(44): on_prefill_end
+VLLM_DRAFT_FIRST_PASS_END_PATTERN = re.compile(r"spec_decode/.*\): on_prefill_end$")
+
+# --- spec-decode step labels. NOT actual annotations found in the trace -------------------------------------------------
+# Capture roles: which graph-capture shard a spec-decode root replays.
+CAPTURE_ROLE_TARGET = "target"
+CAPTURE_ROLE_DRAFTER = "drafter"
+CAPTURE_ROLE_DRAFTER_EXTEND = "drafter_extend"
+CAPTURE_ROLE_ENCODER = "encoder"
+# Step roles: the part of the speculative cycle (or other step) a kernel launch
+# is attributed to by its enclosing span.
+SPEC_STEP_VERIFY = "verify"
+SPEC_STEP_DRAFT_EXTEND = "draft_extend"
+SPEC_STEP_DRAFT_DECODE = "draft_decode"
+SPEC_STEP_DRAFT_PREFILL = "draft_prefill"
+SPEC_STEP_PREFILL = "prefill"
+SPEC_STEP_MIXED = "mixed"
+# A vLLM sample_* span whose first draft pass could not be separated from decode.
+SPEC_STEP_DRAFT = "draft"
+SPEC_STEP_UNATTRIBUTED = "unattributed"
+
+# --- graph-capture annotations -------------------------------------------------
+# capture_128_decode
+# capture_1_prefill
+# capture_256_mixed_prefill
+# capture_64_draft_FULL   <- speculator shard; role comes from the file name
+# capture_512_encoder_default   <- encoder shard; mode is the encoder graph path
+CAPTURE_PATTERN = re.compile(r"capture_(\d+)_(?:draft_|encoder_)?(.*)")
+CAPTURE_ROLE_PATTERNS = [
+    (re.compile(r"DraftExtend"), CAPTURE_ROLE_DRAFTER_EXTEND),
+    (re.compile(r"Draft|_speculator|draft_step_forward"), CAPTURE_ROLE_DRAFTER),
+    (re.compile(r"_encoder"), CAPTURE_ROLE_ENCODER),
+]
+SGLANG_RUNNER_BS_PATTERN = re.compile(r"^\w*CudaGraphRunner_bs_(\d+)_")
+ATOM_TARGET_BS_PATTERN = re.compile(r"^bs_(\d+)(?:_q_\d+)?_rank_?\d+")
+ATOM_DRAFT_BS_PATTERN = re.compile(r"^draft_step_forward_bs_(\d+)_rank_?\d+")
+
+
+def filename_request_bs(basename: str):
+    """Request count from a capture filename, or None when the name has none."""
+    for pattern in (
+        ATOM_DRAFT_BS_PATTERN,
+        ATOM_TARGET_BS_PATTERN,
+        SGLANG_RUNNER_BS_PATTERN,
+    ):
+        match = pattern.match(basename)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def _safe_int(v) -> int:
@@ -188,43 +235,57 @@ def _first_int(v) -> int:
     return int(m.group()) if m else 0
 
 
-def _tokenize(name: str) -> List[str]:
-    """Flatten an execute_* annotation to a token list (parens dropped, sq/sk letters removed)."""
-    return re.sub(r"[sqk]+", "_", name.replace("(", "_").replace(")", "_")).split("_")
+def sglang_step(name: str) -> Optional[Tuple[str, Dict[str, int]]]:
+    """``(PHASE, {key: int})`` of an SGLang ``step[...]`` label, else None.
+
+    The phase is upper-cased; non-integer fields are dropped.
+    """
+    m = SGLANG_STEP_PATTERN.match(name)
+    if not m:
+        return None
+    fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", m.group(2))}
+    # returns ("PHASE", {key: int}) ex. ("VERIFY", {"bs": 32, "toks": 128})
+    return m.group(1).upper(), fields
 
 
-# --- field parsers: each populates the instance and returns False if the
-#     candidate pattern turned out not to be parseable ------------------------
-def _fill_vllm_detailed(ann, name):
-    p = _tokenize(name)
-    ann.context_requests = _safe_int(p[3])
-    ann.c_sq, ann.c_sk = _safe_int(p[5]), _safe_int(p[6])
-    ann.c_sqsq, ann.c_sqsk = _safe_int(p[7]), _safe_int(p[8])
-    ann.generation_requests = _safe_int(p[11])
-    ann.g_sq, ann.g_sk = _safe_int(p[13]), _safe_int(p[14])
-    ann.g_sqsq, ann.g_sqsk = _safe_int(p[15]), _safe_int(p[16])
+def sglang_step_phase(name: str) -> Optional[str]:
+    """Upper-cased phase of an SGLang ``step[...]`` label, else None."""
+    step = sglang_step(name)
+    return step[0] if step else None
+
+
+def is_vllm_execute(name: str) -> bool:
+    """True for a vLLM ``execute_*`` step label (detailed or native)."""
+    return bool(VLLM_DETAILED_PATTERN.match(name) or VLLM_NATIVE_PATTERN.match(name))
+
+
+# --- iteration parsers: fill an IterationAnnotation; False rejects the match
+def _parse_vllm_detailed(ann, name):
+    f = {k: int(v) for k, v in VLLM_DETAILED_PATTERN.match(name).groupdict().items()}
+    ann.context_requests, ann.generation_requests = f["c_req"], f["g_req"]
+    for key in _CHUNK_FIELDS:
+        setattr(ann, key, f[key])
     ann.context_sum, ann.generation_sum = ann.c_sq, ann.g_sq
     ann.batch_size = ann.c_sq + ann.g_sq
     ann.has_sqsk = True
 
 
-def _fill_vllm_native(ann, name):
-    p = _tokenize(name)
-    ann.context_requests, ann.generation_requests = _safe_int(p[2]), _safe_int(p[6])
-    ann.context_sum, ann.generation_sum = _safe_int(p[3]), _safe_int(p[7])
+def _parse_vllm_native(ann, name):
+    f = {k: int(v) for k, v in VLLM_NATIVE_PATTERN.match(name).groupdict().items()}
+    ann.context_requests, ann.generation_requests = f["c_req"], f["g_req"]
+    ann.context_sum, ann.generation_sum = f["c_sum"], f["g_sum"]
     ann.c_sq, ann.g_sq = ann.context_sum, ann.generation_sum
     ann.batch_size = ann.c_sq + ann.g_sq
 
 
-def _fill_sglang_native(ann, name):
+def _parse_sglang_native(ann, name):
     """Base SGLang label with no roofline suffix"""
     # Trailing fields (e.g. ``forward_id=866``) may follow bs/toks; ignore them.
-    m = re.match(r"step\[(\w+)\s+bs=(\d+)([^\]]*)\]", name)
-    if not m:
+    step = sglang_step(name)
+    if step is None or "bs" not in step[1]:
         return False
-    kind_word, bs = m.group(1).upper(), int(m.group(2))
-    toks_m = re.search(r"\btoks=(\d+)", m.group(3))
-    toks = int(toks_m.group(1)) if toks_m else 0
+    kind_word, fields = step
+    bs, toks = fields["bs"], fields.get("toks", 0)
     # VERIFY carries no per-request draft-token count, so g_sq is requests here.
     if kind_word in ("DECODE", "VERIFY", "TARGET_VERIFY"):
         ann.generation_requests = ann.generation_sum = ann.g_sq = bs
@@ -235,23 +296,15 @@ def _fill_sglang_native(ann, name):
     return True
 
 
-def _fill_sglang_detailed(ann, name):
+def _parse_sglang_detailed(ann, name):
     """SGLang label with roofline suffix (c_*/g_* aggregates)."""
-    m = SGLANG_DETAILED_PATTERN.match(name)
-    if not m:
+    step = sglang_step(name) if SGLANG_DETAILED_PATTERN.match(name) else None
+    if step is None:
         return False
-    body = name[name.index("[") + 1 : name.rindex("]")]
-    mode = body.split()[0].upper()
-    kv = dict(re.findall(r"(\w+)=(\d+)", body))
-    bs, toks = _safe_int(kv.get("bs", 0)), _safe_int(kv.get("toks", 0))
-    ann.c_sq, ann.c_sk = _safe_int(kv.get("c_sq", 0)), _safe_int(kv.get("c_sk", 0))
-    ann.c_sqsq, ann.c_sqsk = _safe_int(kv.get("c_sqsq", 0)), _safe_int(
-        kv.get("c_sqsk", 0)
-    )
-    ann.g_sq, ann.g_sk = _safe_int(kv.get("g_sq", 0)), _safe_int(kv.get("g_sk", 0))
-    ann.g_sqsq, ann.g_sqsk = _safe_int(kv.get("g_sqsq", 0)), _safe_int(
-        kv.get("g_sqsk", 0)
-    )
+    mode, kv = step
+    bs, toks = kv.get("bs", 0), kv.get("toks", 0)
+    for key in _CHUNK_FIELDS:
+        setattr(ann, key, kv.get(key, 0))
     if mode == "DECODE":
         ann.generation_requests, ann.generation_sum = bs, ann.g_sq
     # Verify is a decode step, but its draft tokens are tree-masked against each
@@ -261,15 +314,14 @@ def _fill_sglang_detailed(ann, name):
     elif mode == "EXTEND":
         ann.context_requests, ann.context_sum = bs, ann.c_sq
     else:  # MIXED: c=/g= are per-group request counts.
-        ann.context_requests = _safe_int(kv.get("c", 0))
-        ann.generation_requests = _safe_int(kv.get("g", 0))
+        ann.context_requests, ann.generation_requests = kv.get("c", 0), kv.get("g", 0)
         ann.context_sum, ann.generation_sum = ann.c_sq, ann.g_sq
     ann.batch_size = ann.c_sq + ann.g_sq or toks or bs
     ann.has_sqsk = True
     return True
 
 
-def _fill_atom(ann, name):
+def _parse_atom(ann, name):
     """ATOM prefill[...]/decode[...] labels.
 
     Shared by the native and detailed kinds; the sqsq/sqsk/sk fields are present
@@ -307,7 +359,7 @@ def _fill_atom(ann, name):
     return True
 
 
-def _fill_diffusion(ann, name):
+def _parse_diffusion(ann, name):
     m = DIFFUSION_NATIVE_PATTERN.match(name)
     if not m:
         return False
@@ -316,8 +368,9 @@ def _fill_diffusion(ann, name):
     return True
 
 
+@dataclass(eq=False)
 class IterationAnnotation:
-    """Iteration/execution annotation.
+    """Iteration/execution annotation, parsed from its name.
 
     Formats are matched by **priority**: ``FORMATS`` is tried top-to-bottom and
     the first entry whose pattern matches. Order is therefore significant.
@@ -325,41 +378,42 @@ class IterationAnnotation:
 
     # (kind, pattern, parser); tried in priority order at construction time.
     # Each *_detailed entry must precede its *_native superset (see docstring).
-    FORMATS: List[tuple] = [
-        ("vllm_detailed", VLLM_DETAILED_PATTERN, _fill_vllm_detailed),
-        ("vllm_native", VLLM_NATIVE_PATTERN, _fill_vllm_native),
-        ("sglang_detailed", SGLANG_DETAILED_PATTERN, _fill_sglang_detailed),
-        ("sglang_native", SGLANG_NATIVE_PATTERN, _fill_sglang_native),
-        ("sglang_native", SGLANG_VERIFY_PATTERN, _fill_sglang_native),
-        ("atom_detailed", ATOM_DETAILED_PATTERN, _fill_atom),
-        ("atom_native", ATOM_NATIVE_PATTERN, _fill_atom),
-        ("diffusion_native", DIFFUSION_NATIVE_PATTERN, _fill_diffusion),
+    # A new framework format is one more entry here.
+    FORMATS: ClassVar[List[tuple]] = [
+        ("vllm_detailed", VLLM_DETAILED_PATTERN, _parse_vllm_detailed),
+        ("vllm_native", VLLM_NATIVE_PATTERN, _parse_vllm_native),
+        ("sglang_detailed", SGLANG_DETAILED_PATTERN, _parse_sglang_detailed),
+        ("sglang_native", SGLANG_NATIVE_PATTERN, _parse_sglang_native),
+        ("sglang_native", SGLANG_VERIFY_PATTERN, _parse_sglang_native),
+        ("atom_detailed", ATOM_DETAILED_PATTERN, _parse_atom),
+        ("atom_native", ATOM_NATIVE_PATTERN, _parse_atom),
+        ("diffusion_native", DIFFUSION_NATIVE_PATTERN, _parse_diffusion),
     ]
 
-    def __init__(self, annotation: str):
-        self.name = annotation
-        self.kind = None
-        self.context_requests = 0
-        self.generation_requests = 0
-        self.context_sum = 0
-        self.generation_sum = 0
-        self.batch_size = 1
-        self.c_sq = self.c_sk = self.c_sqsq = self.c_sqsk = 0
-        self.g_sq = self.g_sk = self.g_sqsq = self.g_sqsk = 0
-        self.has_sqsk = False
-        # Only _fill_diffusion sets this; declared here so every instance has it.
-        self.resolution = None
-        self.meta = {}
+    name: str
+    kind: Optional[str] = None
+    context_requests: int = 0
+    generation_requests: int = 0
+    context_sum: int = 0
+    generation_sum: int = 0
+    batch_size: int = 1
+    c_sq: int = 0
+    c_sk: int = 0
+    c_sqsq: int = 0
+    c_sqsk: int = 0
+    g_sq: int = 0
+    g_sk: int = 0
+    g_sqsq: int = 0
+    g_sqsk: int = 0
+    has_sqsk: bool = False
+    resolution: Optional[str] = None  # diffusion only
+    meta: dict = field(default_factory=dict)
+
+    def __post_init__(self):
         for kind, pattern, parser in self.FORMATS:
-            if pattern.match(annotation) and parser(self, annotation) is not False:
+            if pattern.match(self.name) and parser(self, self.name) is not False:
                 self.kind = kind
                 break
-
-    @classmethod
-    def register_format(
-        cls, kind: str, pattern: "re.Pattern", parser: Callable
-    ) -> None:
-        cls.FORMATS.append((kind, pattern, parser))
 
     @property
     def matched(self) -> bool:
@@ -369,25 +423,18 @@ class IterationAnnotation:
     def num_requests(self) -> int:
         return self.context_requests + self.generation_requests
 
-    def _details(self) -> dict:
-        return {
-            "batch_size": self.batch_size,
-            "num_requests": self.num_requests,
-            "context_requests": self.context_requests,
-            "context_sum": self.context_sum,
-            "generation_requests": self.generation_requests,
-            "generation_sum": self.generation_sum,
-        }
+    @property
+    def phase(self) -> Optional[str]:
+        """``PHASE_*`` of the step, or None for an idle one."""
+        return classify_phase(self.iter_details())
 
     def iter_details(self) -> dict:
-        """Request/token counts for steady-state and phase logic (legacy shape).
+        """Request/token counts for steady-state and phase logic.
 
-        A matched iteration annotation (vLLM / SGLang / ATOM) always yields its
-        real per-request/token details; anything unmatched falls back to a
-        single decode-equivalent step (e.g. generic diffusion workloads).
+        An unmatched name (e.g. a generic diffusion workload) counts as one
+        decode-equivalent step.
         """
         if not self.matched:
-            # Generic workload (e.g. diffusion): one decode-equivalent step.
             return {
                 "batch_size": 1,
                 "num_requests": 1,
@@ -396,26 +443,11 @@ class IterationAnnotation:
                 "generation_requests": 1,
                 "generation_sum": 1,
             }
-        return self._details()
+        return {key: getattr(self, key) for key in _ITER_DETAIL_FIELDS}
 
     def full_details(self) -> dict:
-        """Full per-step detail incl. c_sq/c_sk/g_* aggregates (legacy shape)."""
-        return {
-            "name": self.name,
-            "context_requests": self.context_requests,
-            "generation_requests": self.generation_requests,
-            "c_sq": self.c_sq,
-            "c_sk": self.c_sk,
-            "c_sqsq": self.c_sqsq,
-            "c_sqsk": self.c_sqsk,
-            "g_sq": self.g_sq,
-            "g_sk": self.g_sk,
-            "g_sqsq": self.g_sqsq,
-            "g_sqsk": self.g_sqsk,
-            "num_requests": self.num_requests,
-            "batch_size": self.batch_size,
-            "has_sqsk": self.has_sqsk,
-        }
+        """Full per-step detail incl. c_sq/c_sk/g_* aggregates."""
+        return {key: getattr(self, key) for key in _FULL_DETAIL_FIELDS}
 
     def chunk_stats(self) -> dict:
         """context/generation sq-sk aggregates; requires a full sq/sk annotation."""
@@ -423,16 +455,7 @@ class IterationAnnotation:
             raise NotImplementedError(
                 "attention without sq/sk annotation is not supported"
             )
-        return {
-            "c_sq": self.c_sq,
-            "c_sk": self.c_sk,
-            "c_sqsq": self.c_sqsq,
-            "c_sqsk": self.c_sqsk,
-            "g_sq": self.g_sq,
-            "g_sk": self.g_sk,
-            "g_sqsq": self.g_sqsq,
-            "g_sqsk": self.g_sqsk,
-        }
+        return {key: getattr(self, key) for key in _CHUNK_FIELDS}
 
 
 def add_logical_batch_size(details: dict, event: dict) -> dict:
@@ -456,35 +479,15 @@ def add_logical_batch_size(details: dict, event: dict) -> dict:
     return details
 
 
-def _fill_capture(ann, name):
-    m = CAPTURE_PATTERN.match(name)
-    if not m:
-        return False
-    ann.batch_size = int(m.group(1))
-    ann.mode = m.group(2)
-    return True
-
-
 class CaptureAnnotation:
     """Graph-capture annotation (``capture_{batch_size}_{mode}``)."""
 
-    FORMATS: List[tuple] = [("capture", CAPTURE_PATTERN, _fill_capture)]
-
     def __init__(self, annotation: str):
         self.name = annotation
-        self.kind = None
-        self.batch_size = None
-        self.mode = None
-        for kind, pattern, parser in self.FORMATS:
-            if pattern.match(annotation) and parser(self, annotation) is not False:
-                self.kind = kind
-                break
-
-    @classmethod
-    def register_format(
-        cls, kind: str, pattern: "re.Pattern", parser: Callable
-    ) -> None:
-        cls.FORMATS.append((kind, pattern, parser))
+        m = CAPTURE_PATTERN.match(annotation)
+        self.kind = "capture" if m else None
+        self.batch_size = int(m.group(1)) if m else None
+        self.mode = m.group(2) if m else None
 
     @property
     def matched(self) -> bool:
@@ -505,28 +508,260 @@ def find_known_annotations(annotations: List[dict]) -> List[dict]:
         matches = [
             e
             for e in annotations
-            if e.get("cat") == ANNOTATION_CAT
-            and any(p.match(e.get("name", "")) for p in patterns)
+            if e.get(_TraceKeys.Category) == ANNOTATION_CAT
+            and any(p.match(e.get(_TraceKeys.Name, "")) for p in patterns)
         ]
         if matches:
-            matches.sort(key=lambda x: x.get("ts", 0))
+            matches.sort(key=lambda x: x.get(_TraceKeys.TimeStamp, 0))
             return matches
     return []
 
 
-def _match_verify_role(name: str) -> Optional[str]:
-    return (
-        SPEC_ROLE_TARGET if any(p.match(name) for p in SPEC_VERIFY_PATTERNS) else None
+# --- speculative decoding -------------------------------------------------
+class SpanRoles(NamedTuple):
+    """Roles of one spec-decode span; None where the span has no such role."""
+
+    step: Optional[str]  # SPEC_STEP_*: spec-decode step label used in perf report
+    capture: Optional[
+        str
+    ]  # CAPTURE_ROLE_*: spec-decode step label used for graph capture merging
+
+
+def spec_span_roles(name: str) -> SpanRoles:
+    """Step and capture roles of a spec-decode span, from its name.
+
+    Each framework function returns None when *name* is not one of its spans,
+    and ``SpanRoles(None, None)`` for one of its spans that has no role.
+    """
+    for framework_roles in (_sglang_span_roles, _vllm_span_roles, _atom_span_roles):
+        roles = framework_roles(name)
+        if roles is not None:
+            return roles
+    return SpanRoles(None, None)
+
+
+def _sglang_span_roles(name: str) -> Optional[SpanRoles]:
+    if SGLANG_DRAFT_DECODE_PATTERN.match(name):  # draft
+        return SpanRoles(SPEC_STEP_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
+    if SGLANG_DRAFT_EXTEND_PATTERN.match(name):  # draft_extend
+        return SpanRoles(SPEC_STEP_DRAFT_EXTEND, CAPTURE_ROLE_DRAFTER_EXTEND)
+    step = sglang_step(name)
+    if step is None:
+        return None
+    phase, fields = step
+    if phase in ("VERIFY", "TARGET_VERIFY"):  # step[VERIFY bs=32]
+        return SpanRoles(SPEC_STEP_VERIFY, CAPTURE_ROLE_TARGET)
+    if phase == "DRAFT":  # step[DRAFT bs=1 g_sq=8 ...] / step[DRAFT bs=1 toks=1362]
+        # toks= labels the drafter prefill; for EAGLE3 / MTP, the merge roots it at the
+        # enclosing draft_extend span, so we don't treat step[DRAFT ...] as a capture root.
+        # for DFlash / DSpark, step[DRAFT ...] IS the only drafter span, but it doesn't have an autoregressive prefill phase.
+        if "toks" in fields:
+            return SpanRoles(SPEC_STEP_DRAFT_PREFILL, None)
+        return SpanRoles(SPEC_STEP_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
+    # Target steps: iteration roots for the merge (find_known_annotations).
+    if phase == "EXTEND":  # step[EXTEND bs=2 toks=14721]
+        return SpanRoles(SPEC_STEP_PREFILL, None)
+    if phase == "MIXED":  # step[MIXED bs=2 c=1 g=1]
+        return SpanRoles(SPEC_STEP_MIXED, None)
+    return SpanRoles(None, None)
+
+
+def _vllm_span_roles(name: str) -> Optional[SpanRoles]:
+    # sample_128_context_0(...)_generation_32(...): split into step roles by
+    # SpecDecodeSpans. Consists of draft prefill, extend, and decode so its not used for step attribution.
+    if VLLM_SAMPLE_PATTERN.match(name):
+        return SpanRoles(None, CAPTURE_ROLE_DRAFTER)
+    if not is_vllm_execute(name):
+        return None
+    # execute_*: a target step, verify when decode-only.
+    phase = parse_annotation(name).phase
+    if phase == PHASE_PREFILL_ONLY:
+        return SpanRoles(SPEC_STEP_PREFILL, None)
+    if phase == PHASE_PREFILLDECODE:
+        return SpanRoles(SPEC_STEP_MIXED, None)
+    if phase == PHASE_DECODE_ONLY:  # a decode step verifies the drafts
+        return SpanRoles(SPEC_STEP_VERIFY, None)
+    return SpanRoles(None, None)
+
+
+def _atom_span_roles(name: str) -> Optional[SpanRoles]:
+    # Capture roles only; ATOM is out of scope for step roles.
+    if ATOM_VERIFY_PATTERN.match(name):  # decode[bs=32 tok=128 d=32 spec=3]
+        return SpanRoles(None, CAPTURE_ROLE_TARGET)
+    if ATOM_PROPOSE_EXTEND_PATTERN.match(name):  # propose_eagle[0/3 tok=4 bs=1]
+        return SpanRoles(None, CAPTURE_ROLE_DRAFTER_EXTEND)
+    if ATOM_PROPOSE_DECODE_PATTERN.match(name):  # propose_eagle[1/3 tok=1 bs=1/1]
+        return SpanRoles(None, CAPTURE_ROLE_DRAFTER)
+    return None
+
+
+def drop_shadowed_draft_steps(events: List[dict]) -> List[dict]:
+    """*events* without decode-shaped ``step[DRAFT ...]`` labels when the trace
+    has SGLang ``draft`` / ``draft_extend`` stage spans (EAGLE / MTP).
+
+    Stage spans own the drafter work there, and a decode-shaped
+    ``step[DRAFT ...]`` only wraps an eager forward inside one (for example the
+    draft-extend fallback). DFlash / DSpark emit no stage spans, and their
+    decode-shaped ``step[DRAFT ...]`` is the drafter span, so it is kept.
+    """
+    names: list[Any] = [e.get(_TraceKeys.Name, "") for e in events]
+    has_stage_spans = any(p.match(n) for n in names for p in SGLANG_STAGE_SPAN_PATTERNS)
+    if not has_stage_spans:
+        return list(events)
+    return [e for e, n in zip(events, names) if not SGLANG_DRAFT_STEP_PATTERN.match(n)]
+
+
+class SpecDecodeSpans:
+    """Spec-decode role lookup for one trace, built once from its events.
+
+    Spans are ``(start, end, role)``; nested spans are flattened so that
+    ``role_at`` returns the innermost one.
+    """
+
+    def __init__(self, spans: List[Tuple[float, float, str]]):
+        self._starts, self._ends, self._roles = _flatten_spec_spans(spans)
+
+    @classmethod
+    def from_events(cls, events: Iterable[dict]) -> "SpecDecodeSpans":
+        """Role spans of a trace from its annotation and Python-frame events.
+
+        Events need ``t_end`` (``TraceKeys.TimeEnd``), which ``TraceToTree``
+        sets when it builds the tree.
+        """
+        events = list(events)
+        annotations = [
+            e for e in events if e.get(_TraceKeys.Category) == ANNOTATION_CAT
+        ]
+        frames = [
+            e for e in events if e.get(_TraceKeys.Category) == PYTHON_FUNCTION_CAT
+        ]
+        # EAGLE / MTP: draft / draft_extend own the drafter, so drop the
+        # decode-shaped step[DRAFT] labels nested inside them.
+        annotations = drop_shadowed_draft_steps(annotations)
+        spans = _annotation_spans(annotations)
+        spans = _promote_prefill_extends(spans)
+        spans += _vllm_sample_spans(annotations, frames)
+        return cls(spans)
+
+    def role_at(self, ts: float) -> str:
+        """Role of the innermost span containing *ts*, else ``unattributed``."""
+        i = bisect.bisect_right(self._starts, ts) - 1
+        if i >= 0 and ts < self._ends[i]:
+            return self._roles[i]
+        return SPEC_STEP_UNATTRIBUTED
+
+
+def _annotation_spans(annotations: List[dict]) -> List[Tuple[float, float, str]]:
+    """``(start, end, role)`` of every annotation whose name has a step role."""
+    spans = []
+    for event in annotations:
+        role = spec_span_roles(event.get(_TraceKeys.Name, "")).step
+        if role is not None:
+            spans.append((event[_TraceKeys.TimeStamp], event[_TraceKeys.TimeEnd], role))
+    return spans
+
+
+def _vllm_sample_spans(
+    annotations: List[dict], frames: List[dict]
+) -> List[Tuple[float, float, str]]:
+    """``(start, end, role)`` spans of vLLM ``sample_*`` annotations.
+
+    A ``sample_*`` holds the target's sampling, the first draft pass and the
+    draft decode passes, so its name gives no single role. It is split at the
+    end of the speculator's ``on_prefill_end`` frame (recorded with with_stack):
+    before it is draft extend when the preceding ``execute_*`` was decode-only,
+    draft prefill when it had prompt tokens; after it is draft decode. Without
+    the frame or a preceding ``execute_*``, the whole span is ``draft``.
+    """
+    executes = sorted(
+        (e[_TraceKeys.TimeStamp], spec_span_roles(e[_TraceKeys.Name]).step)
+        for e in annotations
+        if is_vllm_execute(e.get(_TraceKeys.Name, ""))
+    )
+    first_pass_ends = sorted(
+        (f[_TraceKeys.TimeStamp], f[_TraceKeys.TimeEnd])
+        for f in frames
+        if VLLM_DRAFT_FIRST_PASS_END_PATTERN.search(f.get(_TraceKeys.Name, ""))
+    )
+    execute_starts = [start for start, _ in executes]
+    hook_starts = [start for start, _ in first_pass_ends]
+
+    def preceding_execute_role(ts):
+        i = bisect.bisect_right(execute_starts, ts) - 1
+        return executes[i][1] if i >= 0 else None
+
+    def first_pass_end_within(start, end):
+        j = bisect.bisect_left(hook_starts, start)
+        if j < len(hook_starts) and hook_starts[j] <= end:
+            return first_pass_ends[j][1]
+        return None
+
+    spans = []
+    for sample in annotations:
+        if not VLLM_SAMPLE_PATTERN.match(sample.get(_TraceKeys.Name, "")):
+            continue
+        start, end = sample[_TraceKeys.TimeStamp], sample[_TraceKeys.TimeEnd]
+        execute_role = preceding_execute_role(start)
+        split = first_pass_end_within(start, end)
+        if execute_role is None or split is None:
+            spans.append((start, end, SPEC_STEP_DRAFT))
+            continue
+        first_pass = (
+            SPEC_STEP_DRAFT_EXTEND
+            if execute_role == SPEC_STEP_VERIFY
+            else SPEC_STEP_DRAFT_PREFILL
+        )
+        spans.append((start, split, first_pass))
+        spans.append((split, end, SPEC_STEP_DRAFT_DECODE))
+    return spans
+
+
+def _promote_prefill_extends(spans):
+    """*spans* with each draft extend that contains a draft prefill relabelled.
+
+    SGLang runs the drafter prefill inside a ``draft_extend`` stage span and
+    labels it with an inner ``step[DRAFT ... toks=N]``; the whole stage, not
+    just the label, is the prefill.
+    """
+    prefill_starts = sorted(
+        start for start, _, role in spans if role == SPEC_STEP_DRAFT_PREFILL
     )
 
+    def contains_prefill(start, end):
+        i = bisect.bisect_left(prefill_starts, start)
+        return i < len(prefill_starts) and prefill_starts[i] < end
 
-def _match_draft_role(name: str) -> Optional[str]:
-    return next((role for p, role in SPEC_DRAFT_PATTERNS if p.match(name)), None)
+    return [
+        (
+            (start, end, SPEC_STEP_DRAFT_PREFILL)
+            if role == SPEC_STEP_DRAFT_EXTEND and contains_prefill(start, end)
+            else (start, end, role)
+        )
+        for start, end, role in spans
+    ]
 
 
-def spec_decode_role(name: str) -> Optional[str]:
-    """Capture role (``SPEC_ROLE_*``) a spec-decode root replays, else ``None``."""
-    return _match_verify_role(name) or _match_draft_role(name)
+def _flatten_spec_spans(spans):
+    """Sorted, non-overlapping ``(starts, ends, roles)``; the innermost span wins."""
+    spans = [s for s in spans if s[1] > s[0]]
+    points = sorted({t for start, end, _ in spans for t in (start, end)})
+    opening: Dict[float, list] = {}
+    for span in spans:
+        opening.setdefault(span[0], []).append(span)
+    active: list = []
+    starts, ends, roles = [], [], []
+    for left, right in zip(points, points[1:]):
+        active = [s for s in active if s[1] > left] + opening.get(left, [])
+        if not active:
+            continue
+        role = max(active, key=lambda s: (s[0], -s[1]))[2]
+        if roles and roles[-1] == role and ends[-1] == left:
+            ends[-1] = right
+        else:
+            starts.append(left)
+            ends.append(right)
+            roles.append(role)
+    return starts, ends, roles
 
 
 def find_spec_decode_annotations(annotations: List[dict]) -> List[dict]:
@@ -537,18 +772,15 @@ def find_spec_decode_annotations(annotations: List[dict]) -> List[dict]:
     labels are dropped when the trace has draft / draft_extend stage spans,
     which then own the drafter graph replays.
     """
-    matches = [
-        e
-        for e in annotations
-        if e.get("cat") == ANNOTATION_CAT and spec_decode_role(e.get("name", ""))
-    ]
-    if any(
-        p.match(e.get("name", "")) for e in matches for p in SGLANG_STAGE_SPAN_PATTERNS
-    ):
-        matches = [
-            e for e in matches if not SGLANG_DRAFT_STEP_PATTERN.match(e.get("name", ""))
+    matches = drop_shadowed_draft_steps(
+        [
+            e
+            for e in annotations
+            if e.get(_TraceKeys.Category) == ANNOTATION_CAT
+            and spec_span_roles(e.get(_TraceKeys.Name, "")).capture
         ]
-    matches.sort(key=lambda x: x.get("ts", 0))
+    )
+    matches.sort(key=lambda x: x.get(_TraceKeys.TimeStamp, 0))
     return matches
 
 
@@ -568,33 +800,44 @@ def spec_decode_batch_sizes(
     """
 
     def requests(root):
-        ann = parse_annotation(root["name"])
+        ann = parse_annotation(root[_TraceKeys.Name])
         return ann.context_requests + ann.generation_requests
 
     verify = sorted(
-        (r for r in roots if _match_verify_role(r.get("name", ""))),
-        key=lambda r: r["ts"],
+        (
+            r
+            for r in roots
+            if spec_span_roles(r.get(_TraceKeys.Name, "")).capture
+            == CAPTURE_ROLE_TARGET
+        ),
+        key=lambda r: r[_TraceKeys.TimeStamp],
     )
-    starts = [r["ts"] for r in verify]
+    starts = [r[_TraceKeys.TimeStamp] for r in verify]
 
     def gap(a, b):
-        return max(0, b["ts"] - a["ts"] - a["dur"], a["ts"] - b["ts"] - b["dur"])
+        return max(
+            0,
+            b[_TraceKeys.TimeStamp] - a[_TraceKeys.TimeStamp] - a[_TraceKeys.Duration],
+            a[_TraceKeys.TimeStamp] - b[_TraceKeys.TimeStamp] - b[_TraceKeys.Duration],
+        )
 
     sizes: List[Optional[Tuple[int, ...]]] = []
     for root in roots:
-        name = root.get("name", "")
+        name = root.get(_TraceKeys.Name, "")
         if VLLM_SAMPLE_PATTERN.match(name):
-            ann = IterationAnnotation("execute_" + name[len("sample_") :])
+            ann = IterationAnnotation(
+                VLLM_EXECUTE_PREFIX + name[len(VLLM_SAMPLE_PREFIX) :]
+            )
             decode_bs = ann.context_requests + ann.generation_requests
             prefill_bs = ann.batch_size
             candidates = {decode_bs, prefill_bs}
             sizes.append(tuple(sorted(candidates)) if candidates else None)
             continue
-        role = spec_decode_role(name)
-        if role == SPEC_ROLE_TARGET:
+        role = spec_span_roles(name).capture
+        if role == CAPTURE_ROLE_TARGET:
             sizes.append((requests(root),))
             continue
-        i = bisect.bisect_left(starts, root["ts"])
+        i = bisect.bisect_left(starts, root[_TraceKeys.TimeStamp])
         nearby = verify[max(i - 1, 0) : i + 1]
         if role is None or not nearby:
             sizes.append(None)
@@ -604,12 +847,14 @@ def spec_decode_batch_sizes(
     return sizes
 
 
+# --- SGLang step labels -----------------------------------------------------
 def find_step_annotations(events: List[dict]) -> List[dict]:
     """CPU ``step[...]`` annotations; GPU-side copies (``gpu_user_annotation``) are skipped."""
     return [
         e
         for e in events
-        if e.get("cat") == ANNOTATION_CAT and e.get("name", "").startswith("step[")
+        if e.get(_TraceKeys.Category) == ANNOTATION_CAT
+        and SGLANG_STEP_PATTERN.match(e.get(_TraceKeys.Name, ""))
     ]
 
 
@@ -619,15 +864,19 @@ def innermost_extend_steps(events: List[dict]) -> List[dict]:
         (
             e
             for e in find_step_annotations(events)
-            if e["name"].startswith("step[EXTEND") and "dur" in e
+            if sglang_step_phase(e[_TraceKeys.Name]) == "EXTEND"
+            and _TraceKeys.Duration in e
         ),
-        key=lambda e: (e.get("ts", 0), -e.get("dur", 0)),
+        key=lambda e: (e.get(_TraceKeys.TimeStamp, 0), -e.get(_TraceKeys.Duration, 0)),
     )
     inner = []
     for i, e in enumerate(steps):
-        end = e["ts"] + e["dur"]
+        end = e[_TraceKeys.TimeStamp] + e[_TraceKeys.Duration]
         nxt = steps[i + 1] if i + 1 < len(steps) else None
-        if nxt is not None and nxt["ts"] + nxt["dur"] <= end:
+        if (
+            nxt is not None
+            and nxt[_TraceKeys.TimeStamp] + nxt[_TraceKeys.Duration] <= end
+        ):
             continue
         inner.append(e)
     return inner
@@ -641,23 +890,23 @@ def find_step_label(step_events: List[dict], root: dict) -> Optional[str]:
     wraps each forward in ``scheduler.run_batch`` and emits the step label
     alongside it).
     """
-    name = root.get("name", "")
+    name = root.get(_TraceKeys.Name, "")
     if name.startswith("step["):
         return name
-    start = root.get("ts", 0)
-    end = start + root.get("dur", 0)
+    start = root.get(_TraceKeys.TimeStamp, 0)
+    end = start + root.get(_TraceKeys.Duration, 0)
     for e in step_events:
-        if start <= e.get("ts", -1) <= end:
-            return e["name"]
+        if start <= e.get(_TraceKeys.TimeStamp, -1) <= end:
+            return e[_TraceKeys.Name]
     return None
 
 
 def parse_draft_prefill_tokens(step_label: Optional[str]) -> Optional[int]:
     """Prompt tokens of an SGLang ``step[DRAFT ... toks=N]`` label, else None."""
-    if not step_label or not step_label.startswith("step[DRAFT"):
+    step = sglang_step(step_label) if step_label else None
+    if step is None or step[0] != "DRAFT":
         return None
-    m = re.search(r"\btoks=(\d+)", step_label)
-    return int(m.group(1)) if m else None
+    return step[1].get("toks")
 
 
 # --- family keys ------------------------------------------------------------
@@ -723,16 +972,16 @@ def has_generation(detail: dict) -> bool:
 
 
 def is_prefill_only(detail: dict) -> bool:
-    return has_context(detail) and not has_generation(detail)
+    return classify_phase(detail) == PHASE_PREFILL_ONLY
 
 
 def is_mixed(detail: dict) -> bool:
     """Both prefill and decode requests in the same step."""
-    return has_context(detail) and has_generation(detail)
+    return classify_phase(detail) == PHASE_PREFILLDECODE
 
 
 def is_decode_only(detail: dict) -> bool:
-    return has_generation(detail) and not has_context(detail)
+    return classify_phase(detail) == PHASE_DECODE_ONLY
 
 
 def classify_phase(detail: dict) -> Optional[str]:
@@ -749,7 +998,7 @@ def classify_phase(detail: dict) -> Optional[str]:
 # --- per-window aggregation -------------------------------------------------
 def iteration_details(roots: List[dict], full: bool = False) -> List[dict]:
     """Parse iteration-root events into one detail dict per step."""
-    annotations = (parse_annotation(r.get("name", "")) for r in roots)
+    annotations = (parse_annotation(r.get(_TraceKeys.Name, "")) for r in roots)
     if full:
         return [a.full_details() for a in annotations]
     return [a.iter_details() for a in annotations]

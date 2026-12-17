@@ -29,10 +29,10 @@ from ..util import GPU_KERNEL_CATEGORIES, extract_rank
 from ..TraceUtils.kernel_source.demangle import canonical_kernel_name
 from ..TraceUtils.utils.annotation_utils import (
     SGLANG_RUNNER_BS_PATTERN,
-    SPEC_ROLE_DRAFTER,
-    SPEC_ROLE_DRAFTER_EXTEND,
-    SPEC_ROLE_ENCODER,
-    SPEC_ROLE_TARGET,
+    CAPTURE_ROLE_DRAFTER,
+    CAPTURE_ROLE_DRAFTER_EXTEND,
+    CAPTURE_ROLE_ENCODER,
+    CAPTURE_ROLE_TARGET,
     find_known_annotations,
     find_step_annotations,
     find_step_label,
@@ -41,7 +41,7 @@ from ..TraceUtils.utils.annotation_utils import (
     find_spec_decode_annotations,
     parse_annotation,
     spec_decode_batch_sizes,
-    spec_decode_role,
+    spec_span_roles,
 )
 
 # Constants
@@ -719,7 +719,7 @@ def load_capture_folder(
         capture_folder: Directory containing ``graph_capture_rank_0*`` trace files.
         metadata_json_path: Path to a JSON file — a list of objects each with
             ``file``, ``batch_size``, ``mode`` and optional ``capture_type``
-            (``SPEC_ROLE_*``, default target) keys.
+            (``CAPTURE_ROLE_*``, default target) keys.
         replay_rank: When set and some captures belong to this rank, only
             those captures are used.
 
@@ -742,10 +742,10 @@ def load_capture_folder(
         filename = entry["file"]
         batch_size = entry["batch_size"]
         mode = entry["mode"]
-        role = entry.get("capture_type", SPEC_ROLE_TARGET)
+        role = entry.get("capture_type", CAPTURE_ROLE_TARGET)
         # Encoder shards carry the encoder graph path name as their mode.
         if not isinstance(batch_size, int) or not (
-            mode in ["FULL", "PIECEWISE"] or role == SPEC_ROLE_ENCODER
+            mode in ["FULL", "PIECEWISE"] or role == CAPTURE_ROLE_ENCODER
         ):
             print("Warning: invalid batch size or mode, skipping: {}".format(entry))
             continue
@@ -937,26 +937,26 @@ def _resolve_capture_query(execution_root, step_label, spec_batch_size):
     *batch_sizes* is a tuple of candidate sizes, or ``None`` when unknown.
     *preferred_mode* is ``None`` when any capture mode may match.
     """
-    role = spec_decode_role(execution_root["name"]) or SPEC_ROLE_TARGET
-    if role == SPEC_ROLE_DRAFTER_EXTEND:
+    role = spec_span_roles(execution_root["name"]).capture or CAPTURE_ROLE_TARGET
+    if role == CAPTURE_ROLE_DRAFTER_EXTEND:
         draft_prefill_tokens = parse_draft_prefill_tokens(step_label)
         if draft_prefill_tokens is not None:
             # draft_extend around a prefill replays the draft model's
             # piecewise prefill graphs, keyed by prompt tokens.
-            return SPEC_ROLE_DRAFTER, (draft_prefill_tokens,), "PIECEWISE"
+            return CAPTURE_ROLE_DRAFTER, (draft_prefill_tokens,), "PIECEWISE"
     # spec_batch_size is a tuple of candidate batch sizes.  For vLLM
     # drafter roots this contains both the decode batch size
     # (num_requests) and the prefill batch size
     # (num_requests * (num_spec_tokens + 1)), because the drafter
     # uses separate CUDA graph managers for each phase.
     batch_size = spec_batch_size or find_execution_details(execution_root)
-    if batch_size is None and role == SPEC_ROLE_TARGET and step_label:
+    if batch_size is None and role == CAPTURE_ROLE_TARGET and step_label:
         # scheduler.run_batch carries no batch size; its step label does.
         batch_size = find_execution_details({"name": step_label})
     if batch_size is not None and not isinstance(batch_size, tuple):
         batch_size = (batch_size,)
     preferred_mode = (
-        _preferred_target_mode(step_label) if role == SPEC_ROLE_TARGET else None
+        _preferred_target_mode(step_label) if role == CAPTURE_ROLE_TARGET else None
     )
     return role, batch_size, preferred_mode
 

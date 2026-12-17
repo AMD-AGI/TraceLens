@@ -32,7 +32,7 @@ from TraceLens.Reporting.reporting_utils import (
 from TraceLens.TraceUtils.utils.annotation_utils import (
     CAPTURE_PATTERN,
     CAPTURE_ROLE_PATTERNS,
-    SPEC_ROLE_TARGET,
+    CAPTURE_ROLE_TARGET,
     CaptureAnnotation,
     filename_request_bs,
 )
@@ -161,7 +161,7 @@ def classify_graph_capture_trace(input_folder: str):
         basename = os.path.basename(filepath)
         role = next(
             (r for p, r in CAPTURE_ROLE_PATTERNS if p.search(basename)),
-            SPEC_ROLE_TARGET,
+            CAPTURE_ROLE_TARGET,
         )
         request_bs = filename_request_bs(basename)
         token = most_common_first_dim(events)
@@ -480,6 +480,8 @@ def generate_perf_report_pytorch(
     group_by_parent_module: bool = False,
     group_by_num_kernels: bool = False,
     include_call_stack: bool = False,
+    # add spec_decode_unified_perf_summary, grouped by spec-decode role
+    speculative_decoding: bool = False,
 ) -> Dict[str, pd.DataFrame]:
     gpu_arch_json = resolve_gpu_arch(
         gpu_arch_json_path=gpu_arch_json_path,
@@ -918,6 +920,26 @@ def generate_perf_report_pytorch(
                         )
                 dict_name2df["unified_perf_summary"] = df_unified_perf_summary
 
+            if speculative_decoding:
+                df_spec_summary = perf_analyzer.summarize_df_unified_perf_table(
+                    perf_analyzer.tag_spec_decode_roles(df_unified_perf),
+                    agg_metrics=agg_metrics,
+                    include_pct=True,
+                    group_by_num_kernels=group_by_num_kernels,
+                    include_call_stack=include_call_stack,
+                    tree=perf_analyzer.tree,
+                )
+                if not df_spec_summary.empty:
+                    df_spec_summary = add_truncated_kernel_details(
+                        df_spec_summary,
+                        source_col="kernel_details_summary",
+                        new_col_name="trunc_kernel_details",
+                    )
+                    df_spec_summary.insert(
+                        0, "spec_role", df_spec_summary.pop("spec_role")
+                    )
+                    dict_name2df["spec_decode_unified_perf_summary"] = df_spec_summary
+
             if _tracediff_diff_stats is not None and not _tracediff_diff_stats.empty:
                 from TraceLens.Reporting.tracediff_comparison_extension import (
                     enrich_perf_report_dict_inplace,
@@ -1278,6 +1300,15 @@ def main():
         "Adds ops_unique_args_kl_overlap, unified_perf_summary_kl_overlap, and "
         "per-category *_kl_overlap / *_fwd_kl_overlap / *_bwd_kl_overlap sheets when data exists.",
     )
+    parser.add_argument(
+        "--speculative_decoding",
+        action="store_true",
+        default=False,
+        help="The trace uses speculative decoding. Adds a "
+        "spec_decode_unified_perf_summary sheet: unified_perf_summary grouped "
+        "by spec-decode role (verify, draft_extend, draft_decode, draft_prefill, "
+        "prefill, mixed, draft, unattributed).",
+    )
 
     args = parser.parse_args()
     if args.comparison_json_path and args.precomputed_diff_stats:
@@ -1339,6 +1370,7 @@ def main():
         group_by_parent_module=args.group_by_parent_module,
         group_by_num_kernels=args.group_by_num_kernels,
         include_call_stack=args.include_call_stack,
+        speculative_decoding=args.speculative_decoding,
     )
 
 

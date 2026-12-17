@@ -14,7 +14,7 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     find_step_label,
     innermost_extend_steps,
     parse_draft_prefill_tokens,
-    spec_decode_role,
+    spec_span_roles,
 )
 import TraceLens.Trace2Tree.trace_capture_merge_experimental as merge
 from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
@@ -35,7 +35,7 @@ def test_sglang_verify_with_forward_id_parses_requests():
     assert ann.matched
     assert ann.generation_requests == 7
     assert ann.kind == "sglang_native"
-    assert spec_decode_role("step[VERIFY bs=7 forward_id=866]") == "target"
+    assert spec_span_roles("step[VERIFY bs=7 forward_id=866]").capture == "target"
 
 
 def test_sglang_extend_reads_toks_after_forward_id():
