@@ -11,7 +11,11 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from typing import Any, Callable, Dict, Optional
 
-from ..TraceUtils.utils.annotation_utils import IterationAnnotation
+from ..TraceUtils.utils.annotation_utils import (
+    ANNOTATION_CAT,
+    PYTHON_FUNCTION_CAT,
+    IterationAnnotation,
+)
 from ..util import (
     GRAPH_LAUNCH_NAMES,
     TIMESTAMP_TOLERANCE_US,
@@ -767,6 +771,9 @@ class TraceToTree(BaseTraceToTree):
         # Index: linking_key value -> list of GPU events (for _get_graph_gpu_events, avoids O(N) scan per graph launch)
         self.linking_id_to_gpu_events = defaultdict(list)
         # self.dict_pythonID2UID = {}  # Commented out: never read, only written
+        # Host-side annotation and Python frames, for consumers that scan only those.
+        self.annotation_events = []
+        self.python_function_events = []
 
         UID = TraceEventUtils.TraceKeys.UID
         PID = TraceEventUtils.TraceKeys.PID
@@ -781,6 +788,10 @@ class TraceToTree(BaseTraceToTree):
 
             if cat in runtime_cats:
                 self.runtime_event_uids.append(event[UID])
+            elif cat == ANNOTATION_CAT:
+                self.annotation_events.append(event)
+            elif cat == PYTHON_FUNCTION_CAT:
+                self.python_function_events.append(event)
 
             # Process ac2g events
             if cat == "ac2g":

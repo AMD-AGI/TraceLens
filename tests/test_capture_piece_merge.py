@@ -14,7 +14,7 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     find_step_label,
     innermost_extend_steps,
     parse_draft_prefill_tokens,
-    spec_decode_role,
+    spec_span_roles,
 )
 import TraceLens.Trace2Tree.trace_capture_merge_experimental as merge
 from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
@@ -35,7 +35,7 @@ def test_sglang_verify_with_forward_id_parses_requests():
     assert ann.matched
     assert ann.generation_requests == 7
     assert ann.kind == "sglang_native"
-    assert spec_decode_role("step[VERIFY bs=7 forward_id=866]") == "target"
+    assert spec_span_roles("step[VERIFY bs=7 forward_id=866]").capture == "target"
 
 
 def test_sglang_extend_reads_toks_after_forward_id():
@@ -239,9 +239,27 @@ def test_pair_capture_roots_prefers_mode_and_pairs_positionally():
     ]
     assert trees == ["full", "full"]
 
-    pairs, _, trees = _pair_capture_roots(None, graph_roots, sources, None)
+    pairs, _, trees = _pair_capture_roots(
+        None, graph_roots, [_source("PIECEWISE", 1, "pw")], None
+    )
     assert [c["name"] for c, _ in pairs] == ["pw0", "pw0"]
     assert trees == ["pw", "pw"]
+
+
+def test_pair_capture_roots_matches_by_count_with_several_files(monkeypatch):
+    # One execution root can replay graphs from different capture files (vLLM
+    # sample_*: the drafter's first-pass and decode graphs), so the first
+    # single-root file must not be paired with every graph root.
+    graph_roots = [{"name": "first_pass"}, {"name": "decode"}]
+    sources = [_source("FULL", 1, "decode_capture"), _source("FULL", 1, "first_pass")]
+    calls = []
+    monkeypatch.setattr(
+        merge,
+        "_match_graph_roots_to_captures",
+        lambda tree, roots, srcs: calls.append((roots, srcs)) or "by_count",
+    )
+    assert _pair_capture_roots(None, graph_roots, sources, None) == "by_count"
+    assert calls == [(graph_roots, sources)]
 
 
 def test_pair_capture_roots_falls_back_to_count_matching():

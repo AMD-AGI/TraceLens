@@ -521,6 +521,27 @@ relevant to serving traces:
 | `--include_call_stack`     | `False` | Add the CPU call stack to the report.                                                                                                               |
 | `--include_overlap_info`   | `False` | Add kernel-overlap sheets (`*_kl_overlap`) when overlap data exists.                                                                              |
 | `--enable_pseudo_ops`      | `False` | Augment the tree with pseudo-ops to isolate kernels (for example, `FusedMoE`).                                                                     |
+| `--speculative_decoding`   | `False` | Add a `spec_decode_unified_perf_summary` sheet: `unified_perf_summary` with a leading `spec_phase` column, grouped by phase. See [Speculative-decoding phases](#speculative-decoding-phases). |
+
+### Speculative-decoding phases
+
+With `--speculative_decoding`, each op takes the phase of the innermost annotation span its
+CPU launch falls in. Graph-replayed ops use their launch's timestamp after the capture merge.
+
+| Phase | SGLang | vLLM |
+| --- | --- | --- |
+| `verify` | `step[VERIFY ...]` | `execute_*` with only generation requests |
+| `draft_extend` | `draft_extend` | start of `sample_*` after a decode-only `execute_*`, up to the end of `on_prefill_end` |
+| `draft_decode` | `draft`; `step[DRAFT ...]` in traces without `draft` / `draft_extend` spans (DFlash, DSpark) | rest of `sample_*` |
+| `draft_prefill` | `step[DRAFT ... toks=N]` and the `draft_extend` around it | start of `sample_*` after an `execute_*` with context requests, up to the end of `on_prefill_end` |
+| `prefill` | `step[EXTEND ...]` | `execute_*` with only context requests |
+| `mixed` | `step[MIXED ...]` | `execute_*` with both |
+| `draft` | — | a whole `sample_*` that could not be split |
+| `unattributed` | outside every span above | outside every span above |
+
+The vLLM `sample_*` span covers the target's sampling and all draft passes. The split uses the
+speculator's `on_prefill_end` Python frame, so it needs a trace recorded with `with_stack`;
+EAGLE and MTP speculators call it. Without it, the whole span is `draft`.
 
 Run the tool with `--help` for the complete, version-specific argument list.
 

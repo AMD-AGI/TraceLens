@@ -253,8 +253,8 @@ cannot drive attention perf models. Enable the framework's detailed annotation
 when profiling. See `TraceLens/Agent/Profiling/README.md`.
 
 For a framework whose format is not parsed yet, add the parser in TraceUtils
-with `IterationAnnotation.register_format(kind, pattern, parser)` (or a new
-entry in `FORMATS`). Do not parse annotation text in the perf model.
+as a new `(kind, pattern, parser)` entry in `IterationAnnotation.FORMATS`. Do
+not parse annotation text in the perf model.
 
 The stats mean the same thing for every format:
 - **Prefill-only step**: all `g_*` are 0.
