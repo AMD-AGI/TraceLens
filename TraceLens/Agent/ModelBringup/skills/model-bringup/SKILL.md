@@ -44,6 +44,7 @@ Read [reference.md](reference.md) before Step 0 and run every step from it.
 - Never push, run `gh`, or open an issue or PR during a run. Only Publish does, and only
   on `AMD-AGI/TraceLens` for the op slugs its prompt names.
 - Never commit in `<tracelens_dir>`. Commits go only on `<op_branch>` in `<op_worktree>`.
+- Never commit files under `TraceLens/Agent/PerfModel/validate_perf_model/`; perf model tests go in `tests/test_perfmodel_extensions.py`.
 - Run git in your own shell, never through `<prefix>`.
 - Read only the files each step names, such as `result.json`, `gates/*.json` and `gaps.json`, never the instruction file of a skill or sub-agent a step launches, or a PerfModel skill.
 - Never analyze a trace or author or validate a perf model by hand to work around a failed step.

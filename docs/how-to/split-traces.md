@@ -200,7 +200,7 @@ result. Its key fields are:
 | `status` | `0` splittable, `1` degraded (requires `--allow-degraded`), `2` not splittable. |
 | `method` | The detector that produced the roots: `annotation:tier`, `family:unknown_only`, `generic:branch_descent`, or `generic:sibling_roots`. |
 | `n_roots` | The number of iterations found. |
-| `attribution_strategy` | How kernels were mapped to roots for the coverage audit: GPU-side annotation spans when present, otherwise CPU launch correlation IDs. |
+| `attribution_strategy` | How kernels were mapped to roots for the coverage audit: GPU-side annotation spans when every root has one, otherwise CPU launch correlation IDs. Correlation IDs also replace the spans when they credit the roots with more GPU time. |
 | `coverage_selected_roots` | The fraction of GPU time explained by the tiles — the primary quality metric. |
 | `gpu_event_retention` | The fraction of GPU kernels that survived extraction. This should be `1.0`, meaning every kernel is accounted for across the slices. |
 | `gpu_events_duplicated` | Whether any kernel was claimed by more than one slice, which indicates a tiling error. |
