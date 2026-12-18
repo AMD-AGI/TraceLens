@@ -148,7 +148,6 @@ from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     pseudo_v4_paged_decode_hca,
     pseudo_v4_paged_decode_swa,
     sgl_kernel_fast_topk_transform_fused,
-    pseudo_flash_indexer_topk,
     pseudo_pa_mqa_logits_fp4,
     pseudo_quantize_fp4_indexer,
     sgl_kernel_deepseek_v4_topk_transform_512,
@@ -256,7 +255,7 @@ class TestPseudoOpsPerfUtils:
         assert mappings["pseudo_pa_mqa_logits_fp4"] is pseudo_pa_mqa_logits_fp4
         assert mappings["pseudo_hc_boundary"] is hc_boundary
         assert mappings["pseudo_mxfp8_gemv"] is mxfp8_gemv
-        assert mappings["pseudo_flash_indexer_topk"] is pseudo_flash_indexer_topk
+        assert "pseudo_flash_indexer_topk" not in mappings
         assert "aten::topk" not in mappings
         assert (
             mappings["sgl_kernel::deepseek_v4_topk_transform_512"]
@@ -8592,46 +8591,6 @@ class TestFlashDSv41PseudoOps:
         )
         assert bad.param_details.get("_no_perf")
 
-    def test_pseudo_flash_indexer_topk(self):
-        event = {
-            "annotation": self._ANN,
-            "args": {
-                "Input Dims": [(563, 47599), (), (), (), ()],
-                "Input type": ["float"],
-                "Concrete Inputs": ["512"],
-            },
-        }
-        model = pseudo_flash_indexer_topk(event)
-        assert model.flops() == 563 * 47599
-        assert model.bytes() > 0
-        assert model.get_compute_precision() == "fp32"
-        assert model.get_maf_type() == "vector"
-        small = pseudo_flash_indexer_topk(
-            {
-                "annotation": self._ANN,
-                "args": {"Input Dims": [(8, 64), ()], "Input type": ["float"]},
-            }
-        )
-        assert small.flops() is None
-        assert small.bytes() is None
-        assert small.get_compute_precision() is None
-        # No annotation → stats fallback; still FLOPs from dims.
-        no_ann = pseudo_flash_indexer_topk(
-            {
-                "annotation": "NA",
-                "args": {
-                    "Input Dims": [(8, 2048), ()],
-                    "Input type": ["float"],
-                    "Concrete Inputs": ["k=notadigit", "256"],
-                },
-            }
-        )
-        assert no_ann.flops() == 8 * 2048
-        assert no_ann.bytes() > 0
-        broken = pseudo_flash_indexer_topk({"args": {}})
-        assert broken.param_details.get("_no_perf")
-        assert broken.flops() is None
-
     def test_hc_boundary_and_sinkhorn(self):
         event = {
             "args": {
@@ -9020,7 +8979,7 @@ class TestFlashDSv41PseudoOps:
         # No fused_moe_ parent → early return.
         create_pseudo_ops_sglang_flash_moe_children(self._make_tree([]))
 
-        # Indexer MQA + quant + flashmla + aten::topk paths
+        # Indexer MQA + quant + flashmla paths
         mqa = self._evt(
             "aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4.py(638): flydsl_pa_mqa_logits_fp4",
             annotation=self._ANN,
@@ -9036,55 +8995,6 @@ class TestFlashDSv41PseudoOps:
         launch_m = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=1)
         launch_q = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=2)
         launch_f = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=3)
-        # Root aten::topk (no parent) with score dims + gpu child.
-        topk_root = self._evt(
-            "aten::topk",
-            cat="cpu_op",
-            args={
-                "Input Dims": [(8, 2048), ()],
-                "Input type": ["float"],
-            },
-        )
-        topk_child = self._evt("aten::topk_kernel", cat="kernel", ts=4)
-        # Child aten::topk under a parent → inject above.
-        parent = self._evt("python_parent", cat="python_function", ts=5)
-        topk_child_evt = self._evt(
-            "aten::topk",
-            cat="cpu_op",
-            ts=6,
-            args={
-                "Input Dims": [(16, 4096), ()],
-                "Input type": ["float"],
-            },
-        )
-        # Reject: too-narrow cols.
-        topk_reject = self._evt(
-            "aten::topk",
-            cat="cpu_op",
-            ts=7,
-            args={"Input Dims": [(8, 64), ()], "Input type": ["float"]},
-        )
-        # Reject: int dtype scores with wide cols.
-        topk_int = self._evt(
-            "aten::topk",
-            cat="cpu_op",
-            ts=8,
-            args={"Input Dims": [(8, 2048), ()], "Input type": ["int"]},
-        )
-        # Non-cpu_op aten::topk skipped.
-        topk_non_cpu = self._evt(
-            "aten::topk",
-            cat="python_function",
-            ts=9,
-            args={"Input Dims": [(8, 2048), ()], "Input type": ["float"]},
-        )
-        # Root topk with no children/gpu_events skipped.
-        topk_barren = self._evt(
-            "aten::topk",
-            cat="cpu_op",
-            ts=10,
-            args={"Input Dims": [(8, 2048), ()], "Input type": ["float"]},
-        )
         tree3 = self._make_tree(
             [
                 mqa,
@@ -9093,14 +9003,6 @@ class TestFlashDSv41PseudoOps:
                 launch_q,
                 flashmla,
                 launch_f,
-                topk_root,
-                topk_child,
-                parent,
-                topk_child_evt,
-                topk_reject,
-                topk_int,
-                topk_non_cpu,
-                topk_barren,
             ]
         )
         for owner, launch in (
@@ -9110,24 +9012,13 @@ class TestFlashDSv41PseudoOps:
         ):
             owner["children"] = [launch["UID"]]
             launch["parent"] = owner["UID"]
-        topk_root["children"] = [topk_child["UID"]]
-        topk_child["parent"] = topk_root["UID"]
-        topk_root["gpu_events"] = [topk_child["UID"]]
-        parent["children"] = [
-            topk_child_evt["UID"],
-            topk_reject["UID"],
-            topk_int["UID"],
-        ]
-        topk_child_evt["parent"] = parent["UID"]
-        topk_reject["parent"] = parent["UID"]
-        topk_int["parent"] = parent["UID"]
         create_pseudo_ops_sglang_flash_indexer(tree3)
         names = {e.get("name") for e in tree3.events}
         assert "pseudo_pa_mqa_logits_fp4" in names
         assert "pseudo_quantize_fp4_indexer" in names
         assert "fused_k_norm_rope_q_flashmla" in names
-        assert "pseudo_flash_indexer_topk" in names
-        # Skip already-injected named owners / topk parents on re-run.
+        assert "pseudo_flash_indexer_topk" not in names
+        # Skip already-injected named owners on re-run.
         before3 = len(tree3.events)
         create_pseudo_ops_sglang_flash_indexer(tree3)
         assert len(tree3.events) == before3
@@ -9153,6 +9044,47 @@ class TestFlashDSv41PseudoOps:
             owner["children"] = [kid["UID"]]
             kid["parent"] = owner["UID"]
         return tree
+
+    def test_bare_aten_topk_is_not_wrapped(self):
+        """A plain torch.topk (e.g. sampling over the vocab) must not become an indexer pseudo op."""
+        from TraceLens.Trace2Tree.extensions.pseudo_ops_registry import (
+            apply_pseudo_op_extensions,
+        )
+        from TraceLens.Trace2Tree.extensions.sglang_flash_indexer_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_indexer,
+        )
+
+        topk = self._evt(
+            "aten::topk",
+            cat="cpu_op",
+            args={
+                "Input Dims": [(8, 151936), (), ()],
+                "Input type": ["float", "Scalar", "Scalar"],
+                "Concrete Inputs": ["", "50", "-1"],
+            },
+        )
+        kernel = self._evt("topk_kernel", cat="kernel", ts=1)
+        tree = self._make_tree([topk, kernel])
+        topk["children"] = [kernel["UID"]]
+        topk["gpu_events"] = [kernel["UID"]]
+        kernel["parent"] = topk["UID"]
+        before = {e.get("name") for e in tree.events}
+        create_pseudo_ops_sglang_flash_indexer(tree)
+        apply_pseudo_op_extensions(tree)
+        assert {e.get("name") for e in tree.events} == before
+        assert not any(
+            str(e.get("name", "")).startswith("pseudo_flash_indexer")
+            for e in tree.events
+        )
+
+    def test_moe_reduction_pseudo_is_category_only(self):
+        full = get_pseudo_op_mappings()
+        cat_only = get_pseudo_op_category_only_mappings()
+        gemm2 = "pseudo_op::moe_flydsl_gemm2_a4w4"
+        reduce_ = "pseudo_op::moe_flydsl_moe_reduction"
+        assert full[gemm2] is moe_flydsl_stage2
+        assert reduce_ not in full
+        assert cat_only[reduce_] == moe_flydsl_stage2.category
 
     def test_flash_misc_tokens_are_per_call(self):
         from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (

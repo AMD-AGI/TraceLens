@@ -4,11 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Map Flash MoE gemm2_a4w4 / moe_reduction Synthetic Op children to stage2.
+"""Wrap Flash MoE gemm2_a4w4 / moe_reduction Synthetic Op children in pseudo ops.
 
 Avoids putting FLOPs classes on bare Synthetic Op names: inject a stable
 pseudo above each matching launcher/child under aiter::fused_moe_, inheriting
-fused_moe_ Input Dims for the existing moe_flydsl_stage2 model.
+fused_moe_ Input Dims. Only gemm2_a4w4 maps to the moe_flydsl_stage2 model;
+the moe_reduction pseudo is category-only (no FLOPs/bytes), since the stage2
+model does not describe the reduction kernel.
 """
 
 import logging

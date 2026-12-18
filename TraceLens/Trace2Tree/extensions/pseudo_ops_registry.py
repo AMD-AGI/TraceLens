@@ -31,14 +31,11 @@ def _append_sglang_flash_extensions(tree, extensions, verbose: bool = False):
         )
         if verbose:
             logger.info("Auto-detected SGLang Flash sparse-decode operations")
-    if (
-        _name_hit(
-            names,
-            "pa_mqa_logits_fp4",
-            "quantize_fp4_indexer",
-            "fused_k_norm_rope_flashmla",
-        )
-        or "aten::topk" in names
+    if _name_hit(
+        names,
+        "pa_mqa_logits_fp4",
+        "quantize_fp4_indexer",
+        "fused_k_norm_rope_flashmla",
     ):
         from .sglang_flash_indexer_pseudo_ops import (
             create_pseudo_ops_sglang_flash_indexer,

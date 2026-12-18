@@ -97,8 +97,6 @@ def _get_attention_mappings():
         # SGLang Trace2Tree pseudo parents (injectors)
         "pseudo_pa_mqa_logits_fp4": attention_perf_model_extensions.pseudo_pa_mqa_logits_fp4,
         "pseudo_quantize_fp4_indexer": attention_perf_model_extensions.pseudo_quantize_fp4_indexer,
-        # Indexer TopK FLOPs only via injected pseudo parent — never bare aten::topk.
-        "pseudo_flash_indexer_topk": attention_perf_model_extensions.pseudo_flash_indexer_topk,
         "pseudo_hc_boundary": perf_model_extensions.hc_boundary,
         "pseudo_hc_mix_reduce_sinkhorn": perf_model_extensions.hc_mix_reduce_sinkhorn,
         "pseudo_mxfp8_gemv": perf_model_extensions.mxfp8_gemv,
@@ -106,7 +104,6 @@ def _get_attention_mappings():
         "pseudo_router_gate": perf_model_extensions.router_gate,
         "pseudo_rmsnorm_fake_quant_fp8": rmsnorm_perf_model_extensions.rmsnorm_fake_quant_fp8,
         "pseudo_op::moe_flydsl_gemm2_a4w4": moe_perf_model_extensions.moe_flydsl_stage2,
-        "pseudo_op::moe_flydsl_moe_reduction": moe_perf_model_extensions.moe_flydsl_stage2,
         # Direct cpu_op maps (landed with #1176)
         "aiter::_fwd_sched_raw": attention_perf_model_extensions.pa_mqa_logits_mxfp4,
         "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
@@ -303,6 +300,9 @@ def _get_flash_category_only_mappings():
         "hipModuleLaunchKernel->_router_gate_kernel (Synthetic Op)": "MoE_aux",
         "hipModuleLaunchKernel->_mxfp8_shuffled_gemm_kernel (Synthetic Op)": "GEMM",
         "hipModuleLaunchKernel->_mxfp8_quant_kernel (Synthetic Op)": "GroupQuant",
+        # No reduction perf model: stage2 FLOPs/bytes describe the GEMM, not the
+        # reduction kernel, so keep it category-only (same bucket as stage2).
+        "pseudo_op::moe_flydsl_moe_reduction": "MoE_unfused",
         "hipLaunchKernel->void sglang::fused_k_norm_rope_q_flashmla<__hip_bfloat16, 512l, 64l, long, 8, false>(sglang::FusedKNormRopeQFlashMLAParams) (Synthetic Op)": "FusedRoPE",
         "aten::repeat_interleave->void compute_cuda_kernel<long>(long const*, long const*, long*, long, long) (Synthetic Op)": "InferenceAttention",
         # Decode-only / CUDA-graph capture name variants (category-only).
