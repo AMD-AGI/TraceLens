@@ -208,10 +208,6 @@ def _get_misc_mappings():
     return {
         "aiter::dynamic_per_token_scaled_quant": perf_model_extensions.per_group_quant,
         "aiter::dynamic_per_group_scaled_quant": perf_model_extensions.per_group_quant,
-        ## Same quant math, but the output and scale dtypes come from the
-        ## ScalarType ordinals in Concrete Inputs rather than the op name.
-        "aiter::per_group_quant_hip": perf_model_extensions.aiter_per_group_quant_hip,
-        "aiter::per_token_quant_hip": perf_model_extensions.aiter_per_token_quant_hip,
         "aiter::mixed_sample_outer_exponential": perf_model_extensions.mixed_sample_outer_exponential,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip,
         "aiter::fused_dynamic_mx_quant_moe_sort_hip_bounded": perf_model_extensions.fused_dynamic_mx_quant_moe_sort_hip_bounded,

@@ -454,7 +454,7 @@ for op in binary_elemwise_ops:
     op_to_perf_model_class_map[op] = perf_model.aten_binary_elementwise
 for op in ("aten::eq", "aten::ne", "aten::lt", "aten::gt"):
     op_to_perf_model_class_map[op] = perf_model.aten_comparison
-for op in ("aten::fill", "aten::fill_", "aten::zero_"):
+for op in ("aten::fill", "aten::fill_"):
     op_to_perf_model_class_map[op] = perf_model.aten_fill
 for op in ("aten::argmax", "aten::argmin"):
     op_to_perf_model_class_map[op] = perf_model.aten_argreduce

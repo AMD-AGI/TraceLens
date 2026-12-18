@@ -34,9 +34,8 @@ OP_FLOPS_PER_ELEM: dict[str, int] = {
     "clone": 0,
     "embedding": 0,
     "pad": 0,
-    # The fill value is a kernel argument, so the store is all these ops do.
+    # The fill value is a kernel argument, so the store is all this op does.
     "fill": 0,
-    "zero": 0,
     # One arithmetic, compare, or select instruction.
     "add": _ARITH,
     "sub": _ARITH,

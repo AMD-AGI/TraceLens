@@ -3860,11 +3860,11 @@ class aten_to(aten_unary_elementwise):
 
 
 class aten_fill(aten_unary_elementwise):
-    """``aten::fill``, ``aten::fill_``, and ``aten::zero_``: write a constant.
+    """``aten::fill`` and ``aten::fill_``: write a constant.
 
     The constant is a kernel argument, so the store is all these ops do. The
-    inherited read plus write would double the traffic. ``aten::zero_`` is the
-    same kernel with the constant fixed at 0 and takes no scalar operand.
+    inherited read plus write would double the traffic. ``aten::zero_`` is left
+    unmapped: it calls ``aten::fill_``, so mapping both lists one kernel twice.
     """
 
     def bytes(self):
@@ -4388,6 +4388,10 @@ class aten_boolreduce(aten_reduce):
     Same traversal as the other reductions, but the result is a bool whatever
     the input dtype. The inherited default keeps the input width, which is only
     right for a bool input.
+
+    A bool input has no floating-point compute precision (``torch_dtype_map``
+    returns None for it, as for any integer type), so the roofline is not
+    computed for those rows; FLOPs and bytes are still reported.
     """
 
     def __init__(self, event, arch=None, **kwargs):
