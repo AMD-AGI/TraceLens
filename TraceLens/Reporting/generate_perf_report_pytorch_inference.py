@@ -71,6 +71,7 @@ _INFERENCE_ANNOTATION_OP_PREFIXES = [
     "pseudo_vllm_sparse_attn_decode",
     "sgl_kernel::fast_topk_transform_fused",
     "launcher_shapes::muse_extend_attention",
+    "aiter::mla_sparse_prefill_fp8_asm_fwd",
     "aiter::_fwd_sched_raw",
     "sgl_kernel::deepseek_v4_topk_transform_512",
     "sgl_kernel::fast_topk",

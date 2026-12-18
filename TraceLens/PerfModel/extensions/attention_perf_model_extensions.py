@@ -1614,6 +1614,183 @@ class mla_decode_v4_asm(InferenceAttention):
         return super().get_maf_type()
 
 
+class mla_sparse_prefill_fp8_asm_fwd(mla_decode_v4_asm):
+    """Performance model for aiter::mla_sparse_prefill_fp8_asm_fwd.
+
+    Reference implementation:
+        aiter/ops/mla_sparse_prefill.py (mla_sparse_prefill_fp8_asm_fwd),
+        kernel csrc/py_itfs_cu/asm_mla_sparse_prefill.cu
+
+    DeepSeek-V4 FP8 sparse MLA attention: each query token attends the KV rows
+    its CSR index buffers select, from a paged prefix source and a flat extend
+    source. The asm kernel exists only for gfx1250 and exactly H == 128 heads;
+    other archs and head counts use other aiter ops.
+
+    Signature:
+        def mla_sparse_prefill_fp8_asm_fwd(
+            q_nope: torch.Tensor,  # [0] input, fp8 [T, H, row]; the row packs the FP8 values with their E8M0 scales
+            q_rope: torch.Tensor,  # [1] input, bf16 [T, H, RD]
+            unified_kv_nope: torch.Tensor,  # [2] input, fp8 [pages, row], prefix source (paged)
+            unified_kv_rope: torch.Tensor,  # [3] input, bf16 [pages, RD], prefix source (paged)
+            kv_indices_prefix: torch.Tensor,  # [4] input, int32 [nnz_prefix]
+            kv_indptr_prefix: torch.Tensor,  # [5] input, int32 [T + 1]
+            kv_nope: torch.Tensor,  # [6] input, fp8 [tokens, row], extend source (flat)
+            kv_rope: torch.Tensor,  # [7] input, bf16 [tokens, RD], extend source (flat)
+            kv_indices_extend: torch.Tensor,  # [8] input, int32 [nnz_extend]
+            kv_indptr_extend: torch.Tensor,  # [9] input, int32 [T + 1]
+            attn_sink: torch.Tensor,  # [10] input, fp32 [H]
+            out: torch.Tensor,  # [11] output, bf16 [T, H, D]
+            softmax_scale: float,  # [12] scalar, not used by the model
+        ) -> None
+
+    Options:
+        Shape variants: prefill and decode; this model covers both.
+            Prefill: no decode sq/sk step annotation and a non-empty extend
+            index (Input Dims[8]). Attended rows N_KV are the prefix index
+            length (Input Dims[4]) plus the extend index length (Input Dims[8]).
+            Decode: the index buffers are sized for the largest CUDA-graph
+            batch, so N_KV comes from the decode sq/sk step annotation: per
+            live request min(ctx, window) plus min(ctx / 4, index_topk)
+            compressed rows for CSA or ctx / 128 for HCA. The annotation carries
+            only sums, so the mean context is used: exact when the requests
+            have equal lengths. The layer mode (CSA, HCA, SWA) is stamped from
+            its compress kernels by stamp_v4_sparse_mla_mode, which runs only
+            when the report enables pseudo ops (--enable_pseudo_ops; the config
+            route turns it on). Without the stamp, decode rows are no-perf.
+            Any other step, or a missing dim or dtype, is no-perf.
+        Allowed values: H == 128 (the kernel's head count).
+        Dtypes: q_nope, unified_kv_nope and kv_nope are Float8_e4m3fn or
+            Float8_e4m3fnuz (the model reads the bytes per element from the
+            dtype; both count 1 byte); q_rope, kv_rope and out are BFloat16;
+            the index and indptr buffers are int32; attn_sink is float32.
+
+    Expected Input Dims from trace:
+        [(T, H, row), (T, H, RD), (pages, row), (pages, RD), (nnz_prefix,),
+         (T + 1,), (tokens, row), (tokens, RD), (nnz_extend,), (T + 1,), (H,),
+         (T, H, D), ()]
+
+    Expected Input type from trace:
+        [Float8_e4m3fn, BFloat16, Float8_e4m3fn, BFloat16, int, int,
+         Float8_e4m3fn, BFloat16, int, int, float, BFloat16, Scalar]
+        Slots 0, 2, 6 may be Float8_e4m3fnuz.
+
+    Roofline -- FLOPs:
+        2 * H * N_KV * (d_qk + d_v), with d_qk = d_v = D (the output's head
+        dim, 512). Inherited from InferenceAttention.
+        Counts: QK and PV per attended row. Leaves out: softmax and the
+        attn_sink term. The NoPE row width plus RoPE is not the head dim,
+        because the row packs its values with their scales.
+
+    Roofline -- bytes moved (stored shape x stored dtype; the page pool is not read):
+        bytes_read_q      = T * H * (row * bpe_q + RD * bpe_rope)
+        bytes_read_kv     = N_KV * (row * bpe_kv + RD * bpe_kvrope + bpe_index)
+        bytes_read_meta   = (len(Dims[5]) + len(Dims[9]) + H) * 4   # indptr + attn_sink
+        bytes_write_out   = T * H * D * bpe_out
+        Total             = bytes_read_q + bytes_read_kv + bytes_read_meta + bytes_write_out
+    """
+
+    @staticmethod
+    def _prefill_rows(dims, swa_pairs, tokens):
+        """``(attended rows, live queries, mode)`` of a prefill step, from the index buffers."""
+        if tokens <= 0:
+            raise ValueError
+        return int(dims[4][0]) + swa_pairs, tokens, None
+
+    @classmethod
+    def _decode_rows(cls, args, ann, tokens):
+        """``(attended rows, live queries, mode)`` of a decode step, from its annotation."""
+        if not ann.has_sqsk or ann.c_sq or ann.g_sq <= 0 or tokens <= 0:
+            raise ValueError
+        mode = args["v4_mode"]
+        stride = cls.COMPRESS_STRIDE[mode]
+        window = int(args.get("v4_window") or cls.WINDOW)
+        index_topk = int(args.get("v4_index_topk") or cls.MAX_INDEX_TOPK)
+        mean_ctx = ann.g_sqsk / ann.g_sq
+        compressed = math.ceil(mean_ctx / stride) if stride else 0
+        if mode == "csa":
+            compressed = min(compressed, index_topk)
+        live = min(ann.g_sq, tokens)
+        return live * (min(math.ceil(mean_ctx), window) + compressed), live, mode
+
+    @classmethod
+    def get_param_details(cls, event):
+        try:
+            args = event.get("args") or {}
+            dims = args["Input Dims"]
+            types = args["Input type"]
+            tokens, heads, nope_row = (int(x) for x in dims[0])
+            d_rope = int(dims[1][2])
+            d_head = int(dims[11][2])
+            indptr_elems = int(dims[5][0]) + int(dims[9][0])
+            sink_elems = int(dims[10][0])
+            ann = IterationAnnotation(str(event.get("annotation")))
+            swa_pairs = int(dims[8][0])
+            decode = ann.has_sqsk and not ann.c_sq and ann.g_sq > 0 and tokens > 0
+            if swa_pairs > 0 and not decode:
+                num_kv, live, mode = cls._prefill_rows(dims, swa_pairs, tokens)
+            else:
+                num_kv, live, mode = cls._decode_rows(args, ann, tokens)
+        except (IndexError, KeyError, TypeError, ValueError):
+            return add_logical_batch_size(
+                InferenceAttention.no_perf_param_details(), event
+            )
+        details = {
+            "B": 1,
+            "N_Q": tokens,
+            "H_Q": heads,
+            "N_KV": num_kv,
+            "H_KV": 1,
+            "d_h_qk": d_head,
+            "d_h_v": d_head,
+            "c_sq": 0,
+            "c_sk": 0,
+            "c_sqsq": 0,
+            "c_sqsk": 0,
+            "g_sq": live,
+            "g_sk": num_kv,
+            "g_sqsq": live,
+            "g_sqsk": num_kv,
+            "dtype_Q": types[0],
+            "dtype_rope": types[1],
+            "dtype_kv": types[2],
+            "dtype_kvrope": types[3],
+            "dtype_index": types[4],
+            "dtype_out": types[11],
+            "nope_row": nope_row,
+            "rope_dim": d_rope,
+            "indptr_elems": indptr_elems,
+            "sink_elems": sink_elems,
+            "kv_mode": mode,
+            "live_queries": live,
+        }
+        return add_logical_batch_size(details, event)
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe = [
+            name2bpe(str(p[key]).lower())
+            for key in (
+                "dtype_Q",
+                "dtype_rope",
+                "dtype_kv",
+                "dtype_kvrope",
+                "dtype_index",
+                "dtype_out",
+            )
+        ]
+        if None in bpe:
+            return None
+        bpe_q, bpe_rope, bpe_kv, bpe_kvrope, bpe_index, bpe_out = bpe
+        nope_row, d_rope = p["nope_row"], p["rope_dim"]
+        q_rows = p["N_Q"] * p["H_Q"]
+        query = q_rows * (nope_row * bpe_q + d_rope * bpe_rope)
+        kv = p["N_KV"] * (nope_row * bpe_kv + d_rope * bpe_kvrope + bpe_index)
+        meta = (p["indptr_elems"] + p["sink_elems"]) * 4
+        return query + kv + meta + q_rows * p["d_h_v"] * bpe_out
+
+
 class sparse_gqa:
     """
     Performance model for SGLang's sparse grouped-query attention.
