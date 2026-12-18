@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from .jax_trace_diff import JaxTraceDiff
 from .trace_diff import TraceDiff
 
-__all__ = ["TraceDiff"]
+__all__ = ["JaxTraceDiff", "TraceDiff"]
