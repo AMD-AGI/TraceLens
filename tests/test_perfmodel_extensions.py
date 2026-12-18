@@ -8591,6 +8591,90 @@ class TestFlashDSv41PseudoOps:
         )
         assert bad.param_details.get("_no_perf")
 
+    def test_pseudo_pa_mqa_logits_fp4_scores_csa_compressed_context(self):
+        from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
+            _V4PagedDecodeBase,
+        )
+        from TraceLens.PerfModel.utils import name2bpe
+
+        args = {"index_n_heads": 64, "index_head_dim": 128, "index_topk": 512}
+        model = pseudo_pa_mqa_logits_fp4({"annotation": self._ANN, "args": dict(args)})
+        stride = _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
+        # Decode: 64 heads * 2 * g_sqsk(815046) * 128 = 13,353,713,664 uncompressed.
+        assert 64 * 2 * 815046 * 128 == 13_353_713_664
+        assert model.flops() == 3_338_428_416
+        assert model.flops() * stride == 13_353_713_664
+        # K read uses the compressed key count; Q read and the logit write do not.
+        bpe = name2bpe("c10::Float4_e2m1fn_x2")
+        keys = 815046 / stride
+        expected = 8 * 64 * 128 * bpe + keys * 128 * bpe + 8 * min(512, keys / 8) * 4
+        assert model.bytes() == expected
+
+    def test_pseudo_pa_mqa_logits_fp4_caps_rows_at_buffer(self):
+        def make(buf_rows):
+            return pseudo_pa_mqa_logits_fp4(
+                {
+                    "annotation": self._ANN,
+                    "args": {
+                        "index_n_heads": 64,
+                        "index_head_dim": 128,
+                        "Input Dims": [[], [], [8, 128], [buf_rows, 64, 128]],
+                        "Input type": ["", "", "c10::Float4_e2m1fn_x2"] * 2,
+                    },
+                }
+            )
+
+        exact, padded = make(8), make(32)  # CUDA-graph padded buffer
+        assert exact.param_details["N_Q"] == padded.param_details["N_Q"] == 8
+        assert exact.bytes() == padded.bytes()
+        # Annotation claims more rows than the buffer holds: inconsistent -> no perf.
+        short = make(4)
+        assert short.flops() is None and short.bytes() is None
+
+    def test_pseudo_quantize_fp4_indexer_sized_from_query_rows(self):
+        base = {"index_n_heads": 64, "index_head_dim": 128}
+        # Decode (sq=8, sk=815046, H=64): 8 * 64 rows of 128, not sk * 128.
+        decode = pseudo_quantize_fp4_indexer(
+            {"annotation": self._ANN, "args": dict(base)}
+        )
+        assert decode.param_details["num_elems"] == 8 * 64 * 128 == 65_536
+        assert decode.flops() == 2 * 65_536
+        # Prefill: sq=sk=1024 in one context request.
+        prefill = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": (
+                    "execute_1_context_1(sq1024sk1024sqsq1048576sqsk1048576)"
+                    "_generation_0(sq0sk0sqsq0sqsk0)"
+                ),
+                "args": dict(base),
+            }
+        )
+        assert prefill.param_details["num_elems"] == 1024 * 64 * 128
+        # Input Dims caps at the buffer's real rows (annotation says 512 rows).
+        capped = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": self._ANN,
+                "args": {**base, "Input Dims": [[8, 16, 128]]},
+            }
+        )
+        assert capped.param_details["num_elems"] == 8 * 16 * 128
+        # Neither annotation, Input Dims nor stamp -> no perf.
+        assert (
+            pseudo_quantize_fp4_indexer(
+                {"annotation": "NA", "args": dict(base)}
+            ).flops()
+            is None
+        )
+
+    def test_quantize_indexer_pseudo_is_annotated_in_reports(self):
+        from TraceLens.Reporting.generate_perf_report_pytorch_inference import (
+            _INFERENCE_ANNOTATION_OP_PREFIXES,
+        )
+
+        assert "pseudo_quantize_fp4_indexer" in _INFERENCE_ANNOTATION_OP_PREFIXES
+        assert "pseudo_pa_mqa_logits_fp4" in _INFERENCE_ANNOTATION_OP_PREFIXES
+        assert "pseudo_flash_indexer_topk" not in _INFERENCE_ANNOTATION_OP_PREFIXES
+
     def test_hc_boundary_and_sinkhorn(self):
         event = {
             "args": {

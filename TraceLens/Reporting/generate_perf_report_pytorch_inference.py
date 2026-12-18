@@ -72,6 +72,7 @@ _INFERENCE_ANNOTATION_OP_PREFIXES = [
     "sgl_kernel::fast_topk_transform_fused",
     "launcher_shapes::muse_extend_attention",
     "pseudo_pa_mqa_logits_fp4",
+    "pseudo_quantize_fp4_indexer",
     "pseudo_hc_boundary",
     "pseudo_hc_mix_reduce_sinkhorn",
     "aiter::_fwd_sched_raw",

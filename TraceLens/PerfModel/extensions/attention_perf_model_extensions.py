@@ -2737,6 +2737,12 @@ class pseudo_pa_mqa_logits_fp4(InferenceAttention):
     QK-only MQA score path (no PV). Prefer annotation sq/sk; fall back to
     indexer head/dim defaults stamped by the Trace2Tree injector or
     ``_indexer_geometry`` defaults when Input Dims are absent.
+
+    Like ``pa_mqa_logits_mxfp4``, the indexer scores the CSA-compressed
+    context, so the (query, key) pairs and the K read are divided by
+    ``_V4PagedDecodeBase.CSA_COMPRESS_STRIDE``. When the query buffer's row
+    count is known (``Input Dims[3]``) it caps ``N_Q``; an annotation that
+    claims more rows than the buffer holds is inconsistent and yields no perf.
     """
 
     @staticmethod
@@ -2753,7 +2759,9 @@ class pseudo_pa_mqa_logits_fp4(InferenceAttention):
             dims = args.get("Input Dims") or []
             types = args.get("Input type") or []
             if dims and len(dims) > 3 and dims[3] and len(dims[3]) >= 3:
-                N_Q, H, d = dims[3][0], dims[3][1], dims[3][2]
+                buf_rows, H, d = dims[3][0], dims[3][1], dims[3][2]
+                if N_Q > buf_rows:
+                    return InferenceAttention.no_perf_param_details()
             dtype_Q = types[3] if len(types) > 3 else "c10::Float4_e2m1fn_x2"
             dtype_KV = types[2] if len(types) > 2 else "c10::Float4_e2m1fn_x2"
             return {
@@ -2784,7 +2792,7 @@ class pseudo_pa_mqa_logits_fp4(InferenceAttention):
         H, d = self.H_Q, self.d_h_qk
         ctx_qk = H * (2 * p["c_sqsk"] - p["c_sqsq"]) * d
         gen_qk = H * (2 * p["g_sqsk"]) * d
-        return ctx_qk + gen_qk
+        return (ctx_qk + gen_qk) // _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
 
     def bytes(self, bytes_per_element=None):
         p = self.param_details
@@ -2793,7 +2801,8 @@ class pseudo_pa_mqa_logits_fp4(InferenceAttention):
         bpe_q = name2bpe(p.get("dtype_Q")) or 1
         bpe_kv = name2bpe(p.get("dtype_KV")) or 1
         N_Q, H, d = self.N_Q, self.H_Q, self.d_h_qk
-        total_sk = p["c_sk"] + p["g_sk"]
+        # Only the CSA-compressed keys are scored.
+        total_sk = (p["c_sk"] + p["g_sk"]) / _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
         read_q = N_Q * H * d * bpe_q
         # MQA: keys shared across index heads.
         read_k = total_sk * d * bpe_kv
@@ -2815,8 +2824,12 @@ class pseudo_quantize_fp4_indexer:
     """
     Indexer FP4 quant (``quantize_fp4_indexer_tensor`` / ``_quantize_fp4_indexer``).
 
-    Models elementwise FP4 pack of indexer keys. Geometry from injector stamps,
-    Input Dims, annotation, or ``_indexer_geometry`` defaults.
+    Models the elementwise FP4 pack of the indexer *query* rows: the kernel
+    quantizes ``q`` of shape ``[N_Q, H, D]``, so the work scales with
+    ``(c_sq + g_sq) * H`` rows of width ``D`` and not with the key count.
+    Rows come from the annotation (capped at the tensor's actual rows when
+    ``Input Dims`` is present) or from ``Input Dims`` / a stamped
+    ``num_tokens`` alone; with none of these the op has no perf.
     """
 
     category = "GroupQuant"
@@ -2832,26 +2845,27 @@ class pseudo_quantize_fp4_indexer:
     def get_param_details(event):
         try:
             args = event.get("args") or {}
-            d = _indexer_geometry(args)["index_head_dim"]
+            geom = _indexer_geometry(args)
+            d, heads = geom["index_head_dim"], geom["index_n_heads"]
             annotation = str(event.get("annotation", "NA"))
             try:
                 stats = InferenceAttention._parse_chunk_stats(annotation)
-                n_tok = stats["c_sk"] + stats["g_sk"]
+                rows = (stats["c_sq"] + stats["g_sq"]) * heads
             except (NotImplementedError, ValueError, TypeError):
                 stats = None
-                n_tok = int(args.get("num_tokens") or 0)
+                rows = int(args.get("num_tokens") or 0)
             dims = args.get("Input Dims") or []
             if dims and dims[0]:
-                # Prefer explicit tensor numel when present.
-                shape = dims[0]
+                # The tensor's own row count bounds what the kernel can touch.
                 numel = 1
-                for x in shape:
+                for x in dims[0]:
                     numel *= int(x)
-                n_tok = numel // max(d, 1)
-            if n_tok <= 0:
+                buf_rows = numel // max(d, 1)
+                rows = min(rows, buf_rows) if rows > 0 else buf_rows
+            if rows <= 0:
                 return {"_no_perf": True}
             return {
-                "num_elems": n_tok * d,
+                "num_elems": rows * d,
                 "dtype_in": "c10::BFloat16",
                 "stats": stats,
             }
