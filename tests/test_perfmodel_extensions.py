@@ -73,6 +73,11 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     gemm_a8w8_blockscale,
     gemm_afp4wfp4,
     mhc_fused_post_pre_gemm_sqrsum,
+    hc_boundary,
+    hc_mix_reduce_sinkhorn,
+    mxfp8_gemv,
+    router_gate,
+    router_gemv_split_k,
     mhc_post,
     sglang_hc_combine,
     sglang_hc_combine_split,
@@ -89,6 +94,7 @@ from TraceLens.PerfModel.extensions.pseudo_ops_perf_utils import (
     get_pseudo_op_mappings as _mappings_from_utils,
 )
 from TraceLens.PerfModel.extensions.rmsnorm_perf_model_extensions import (
+    rmsnorm_fake_quant_fp8,
     RMSNorm,
     aiter_add_rmsnorm,
     aiter_fused_qk_rmsnorm,
@@ -142,6 +148,8 @@ from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
     pseudo_v4_paged_decode_hca,
     pseudo_v4_paged_decode_swa,
     sgl_kernel_fast_topk_transform_fused,
+    pseudo_pa_mqa_logits_fp4,
+    pseudo_quantize_fp4_indexer,
     sgl_kernel_deepseek_v4_topk_transform_512,
     sgl_kernel_fast_topk,
     sglang_gdn_packed_decode,
@@ -244,6 +252,11 @@ class TestPseudoOpsPerfUtils:
             mappings["sgl_kernel::fast_topk_transform_fused"]
             is sgl_kernel_fast_topk_transform_fused
         )
+        assert mappings["pseudo_pa_mqa_logits_fp4"] is pseudo_pa_mqa_logits_fp4
+        assert mappings["pseudo_hc_boundary"] is hc_boundary
+        assert mappings["pseudo_mxfp8_gemv"] is mxfp8_gemv
+        assert "pseudo_flash_indexer_topk" not in mappings
+        assert "aten::topk" not in mappings
         assert (
             mappings["sgl_kernel::deepseek_v4_topk_transform_512"]
             is sgl_kernel_deepseek_v4_topk_transform_512
@@ -4862,7 +4875,9 @@ class TestAttentionExtensionsCoverage:
             "args": {
                 "Input Dims": [[1, 8, 512]],
                 "Input type": ["c10::BFloat16"],
-                "v4_model_name": "DeepSeek-V4-Flash",
+                "index_n_heads": 64,
+                "index_head_dim": 128,
+                "index_topk": 512,
             },
         }
         for cls in (
@@ -7322,7 +7337,9 @@ class TestAttentionExtensionsBytes:
                     "args": {
                         "Input Dims": [[1, 8, 512]],
                         "Input type": ["c10::BFloat16"],
-                        "v4_model_name": "DeepSeek-V4-Flash",
+                        "index_n_heads": 64,
+                        "index_head_dim": 128,
+                        "index_topk": 512,
                     },
                 },
             ),
@@ -8479,6 +8496,804 @@ def test_fused_fp8_bmm_rope_cat_and_cache_mla():
     write_q = 12 * 8 * (512 + 64) * 1
     write_kv = 12 * 1 * (512 + 64) * 1
     assert model.bytes() == read_q + read_w + read_k + write_q + write_kv
+
+
+class TestFlashDSv41PseudoOps:
+    """Flash Trace2Tree injectors + FLOPs classes that attach via pseudo_* parents."""
+
+    _ANN = (
+        "execute_8_context_0(sq0sk0sqsq0sqsk0)"
+        "_generation_8(sq8sk815046sqsq8sqsk815046)"
+    )
+
+    def test_pseudo_pa_mqa_logits_fp4(self):
+        event = {
+            "annotation": self._ANN,
+            "args": {"index_n_heads": 64, "index_head_dim": 128, "index_topk": 512},
+        }
+        model = pseudo_pa_mqa_logits_fp4(event)
+        assert model.flops() > 0
+        assert model.get_compute_precision() == "fp4"
+        assert model.bytes() > 0
+        assert model.get_maf_type() == "matrix"
+        # Input Dims override for Q geometry.
+        shaped = pseudo_pa_mqa_logits_fp4(
+            {
+                "annotation": self._ANN,
+                "args": {
+                    "index_n_heads": 64,
+                    "index_head_dim": 128,
+                    "index_topk": 512,
+                    "Input Dims": [[], [], [8, 128], [8, 64, 128]],
+                    "Input type": [
+                        "",
+                        "",
+                        "c10::Float4_e2m1fn_x2",
+                        "c10::Float4_e2m1fn_x2",
+                    ],
+                },
+            }
+        )
+        assert shaped.flops() > 0
+        # Empty annotation → zero queries → flops None.
+        empty_ann = pseudo_pa_mqa_logits_fp4(
+            {
+                "annotation": (
+                    "execute_0_context_0(sq0sk0sqsq0sqsk0)"
+                    "_generation_0(sq0sk0sqsq0sqsk0)"
+                ),
+                "args": {"index_n_heads": 64, "index_head_dim": 128, "index_topk": 512},
+            }
+        )
+        assert empty_ann.flops() is None
+        no_ann = pseudo_pa_mqa_logits_fp4({"annotation": "NA", "args": {}})
+        assert no_ann.flops() is None
+        assert no_ann.bytes() is None
+        assert no_ann.get_compute_precision() is None
+
+    def test_pseudo_quantize_fp4_indexer(self):
+        event = {
+            "annotation": self._ANN,
+            "args": {"index_n_heads": 64, "index_head_dim": 128, "index_topk": 512},
+        }
+        model = pseudo_quantize_fp4_indexer(event)
+        assert model.flops() > 0
+        assert model.bytes() > 0
+        assert model.get_compute_precision() == "fp4"
+        assert model.get_maf_type() == "vector"
+        # Prefer Input Dims numel when present.
+        shaped = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": "NA",
+                "args": {
+                    "index_n_heads": 64,
+                    "index_head_dim": 128,
+                    "index_topk": 512,
+                    "Input Dims": [[8, 128]],
+                    "index_head_dim": 128,
+                },
+            }
+        )
+        assert shaped.flops() > 0
+        stamped = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": "NA",
+                "args": {"num_tokens": 8, "index_head_dim": 128},
+            }
+        )
+        assert stamped.flops() > 0
+        empty = pseudo_quantize_fp4_indexer({"annotation": "NA", "args": {}})
+        assert empty.flops() is None
+        assert empty.bytes() is None
+        assert empty.get_compute_precision() is None
+        bad = pseudo_quantize_fp4_indexer(
+            {"annotation": "NA", "args": {"Input Dims": [["x"]], "index_head_dim": 128}}
+        )
+        assert bad.param_details.get("_no_perf")
+
+    def test_pseudo_pa_mqa_logits_fp4_scores_csa_compressed_context(self):
+        from TraceLens.PerfModel.extensions.attention_perf_model_extensions import (
+            _V4PagedDecodeBase,
+        )
+        from TraceLens.PerfModel.utils import name2bpe
+
+        args = {"index_n_heads": 64, "index_head_dim": 128, "index_topk": 512}
+        model = pseudo_pa_mqa_logits_fp4({"annotation": self._ANN, "args": dict(args)})
+        stride = _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
+        # Decode: 64 heads * 2 * g_sqsk(815046) * 128 = 13,353,713,664 uncompressed.
+        assert 64 * 2 * 815046 * 128 == 13_353_713_664
+        assert model.flops() == 3_338_428_416
+        assert model.flops() * stride == 13_353_713_664
+        # K read uses the compressed key count; Q read and the logit write do not.
+        bpe = name2bpe("c10::Float4_e2m1fn_x2")
+        keys = 815046 / stride
+        expected = 8 * 64 * 128 * bpe + keys * 128 * bpe + 8 * min(512, keys / 8) * 4
+        assert model.bytes() == expected
+
+    def test_pseudo_pa_mqa_logits_fp4_caps_rows_at_buffer(self):
+        def make(buf_rows):
+            return pseudo_pa_mqa_logits_fp4(
+                {
+                    "annotation": self._ANN,
+                    "args": {
+                        "index_n_heads": 64,
+                        "index_head_dim": 128,
+                        "Input Dims": [[], [], [8, 128], [buf_rows, 64, 128]],
+                        "Input type": ["", "", "c10::Float4_e2m1fn_x2"] * 2,
+                    },
+                }
+            )
+
+        exact, padded = make(8), make(32)  # CUDA-graph padded buffer
+        assert exact.param_details["N_Q"] == padded.param_details["N_Q"] == 8
+        assert exact.bytes() == padded.bytes()
+        # Annotation claims more rows than the buffer holds: inconsistent -> no perf.
+        short = make(4)
+        assert short.flops() is None and short.bytes() is None
+
+    def test_pseudo_quantize_fp4_indexer_sized_from_query_rows(self):
+        base = {"index_n_heads": 64, "index_head_dim": 128}
+        # Decode (sq=8, sk=815046, H=64): 8 * 64 rows of 128, not sk * 128.
+        decode = pseudo_quantize_fp4_indexer(
+            {"annotation": self._ANN, "args": dict(base)}
+        )
+        assert decode.param_details["num_elems"] == 8 * 64 * 128 == 65_536
+        assert decode.flops() == 2 * 65_536
+        # Prefill: sq=sk=1024 in one context request.
+        prefill = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": (
+                    "execute_1_context_1(sq1024sk1024sqsq1048576sqsk1048576)"
+                    "_generation_0(sq0sk0sqsq0sqsk0)"
+                ),
+                "args": dict(base),
+            }
+        )
+        assert prefill.param_details["num_elems"] == 1024 * 64 * 128
+        # Input Dims caps at the buffer's real rows (annotation says 512 rows).
+        capped = pseudo_quantize_fp4_indexer(
+            {
+                "annotation": self._ANN,
+                "args": {**base, "Input Dims": [[8, 16, 128]]},
+            }
+        )
+        assert capped.param_details["num_elems"] == 8 * 16 * 128
+        # Neither annotation, Input Dims nor stamp -> no perf.
+        assert (
+            pseudo_quantize_fp4_indexer(
+                {"annotation": "NA", "args": dict(base)}
+            ).flops()
+            is None
+        )
+
+    def test_quantize_indexer_pseudo_is_annotated_in_reports(self):
+        from TraceLens.Reporting.generate_perf_report_pytorch_inference import (
+            _INFERENCE_ANNOTATION_OP_PREFIXES,
+        )
+
+        assert "pseudo_quantize_fp4_indexer" in _INFERENCE_ANNOTATION_OP_PREFIXES
+        assert "pseudo_pa_mqa_logits_fp4" in _INFERENCE_ANNOTATION_OP_PREFIXES
+        assert "pseudo_flash_indexer_topk" not in _INFERENCE_ANNOTATION_OP_PREFIXES
+
+    def test_hc_boundary_and_sinkhorn(self):
+        event = {
+            "args": {
+                "Input Dims": [
+                    [1, 4, 5120],
+                    [1, 5120],
+                    [1, 4, 5120],
+                    [1, 4],
+                    [1, 4, 4],
+                    [],
+                ],
+                "Input type": [
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "c10::BFloat16",
+                    "float",
+                    "float",
+                    "Scalar",
+                ],
+            }
+        }
+        postish = hc_boundary(event)
+        assert postish.flops() == 2 * 1 * 4 * 5120 * (4 + 1)
+        assert postish.bytes() > 0
+        stamped = hc_boundary({"args": {"M": 8, "n": 4, "C": 5120}})
+        assert stamped.flops() > 0
+        assert stamped.bytes() > 0
+        empty = hc_boundary({"args": {}})
+        assert empty.flops() is None
+        assert empty.bytes() is None
+        sink = hc_mix_reduce_sinkhorn({"args": {"M": 8, "n": 4, "C": 1}})
+        assert sink.flops() == 8 * 8 * 4 * 4
+        assert sink.bytes() > 0
+        sink_dims = hc_mix_reduce_sinkhorn(
+            {
+                "args": {
+                    "Input Dims": [[8, 4, 1]],
+                    "Input type": ["float"],
+                }
+            }
+        )
+        assert sink_dims.flops() > 0
+        sink_empty = hc_mix_reduce_sinkhorn({"args": {}})
+        assert sink_empty.flops() is None
+        assert sink_empty.bytes() is None
+
+    def test_mxfp8_router_rmsnorm(self):
+        gemv = mxfp8_gemv({"args": {"M": 1, "N": 5120, "K": 5120}})
+        assert gemv.flops() == 2 * 1 * 5120 * 5120
+        assert gemv.bytes() > 0
+        assert gemv.get_compute_precision() == "fp8"
+        assert gemv.get_maf_type() == "matrix"
+        gemv_dims = mxfp8_gemv(
+            {
+                "args": {
+                    "Input Dims": [[1, 5120], [5120, 5120]],
+                    "Input type": ["c10::Float8_e4m3fn", "c10::Float8_e4m3fn"],
+                }
+            }
+        )
+        assert gemv_dims.flops() > 0
+        gemv_empty = mxfp8_gemv({"args": {}})
+        assert gemv_empty.flops() is None
+        assert gemv_empty.bytes() is None
+        assert gemv_empty.get_compute_precision() is None
+        rg = router_gemv_split_k({"args": {"M": 1, "E": 384, "K": 5120}})
+        assert rg.flops() == 2 * 1 * 384 * 5120
+        assert rg.bytes() > 0
+        assert rg.get_compute_precision() == "bf16"
+        assert rg.get_maf_type() == "matrix"
+        rg_dims = router_gemv_split_k(
+            {
+                "args": {
+                    "Input Dims": [[1, 5120], [384, 5120]],
+                    "Input type": ["c10::BFloat16", "c10::BFloat16"],
+                }
+            }
+        )
+        assert rg_dims.flops() > 0
+        rg_empty = router_gemv_split_k({"args": {}})
+        assert rg_empty.flops() is None
+        assert rg_empty.bytes() is None
+        assert rg_empty.get_compute_precision() is None
+        gate = router_gate({"args": {"M": 4, "E": 384, "topk": 6}})
+        assert gate.flops() == 6 * 4 * 384
+        assert gate.bytes() > 0
+        assert gate.get_compute_precision() == "bf16"
+        assert gate.get_maf_type() == "vector"
+        gate_dims = router_gate(
+            {
+                "args": {
+                    "Input Dims": [[4, 6], [], [4, 384]],
+                    "Input type": ["float", "", "float"],
+                }
+            }
+        )
+        assert gate_dims.flops() > 0
+        gate_empty = router_gate({"args": {}})
+        assert gate_empty.flops() is None
+        assert gate_empty.bytes() is None
+        assert gate_empty.get_compute_precision() is None
+        rn = rmsnorm_fake_quant_fp8({"args": {"M": 4, "N": 5120}})
+        assert rn.flops() > 0
+        assert rn.bytes() > 0
+        assert rn.get_compute_precision() == "fp8"
+        assert rn.get_maf_type() == "vector"
+        rn_dims0 = rmsnorm_fake_quant_fp8(
+            {
+                "args": {
+                    "Input Dims": [[4, 5120]],
+                    "Input type": ["c10::BFloat16"],
+                }
+            }
+        )
+        assert rn_dims0.flops() > 0
+        rn_dims1 = rmsnorm_fake_quant_fp8(
+            {
+                "args": {
+                    "Input Dims": [[], [4, 5120]],
+                    "Input type": ["", "c10::BFloat16"],
+                }
+            }
+        )
+        assert rn_dims1.flops() > 0
+        rn_empty = rmsnorm_fake_quant_fp8({"args": {}})
+        assert rn_empty.flops() is None
+        assert rn_empty.bytes() is None
+        assert rn_empty.get_compute_precision() is None
+
+    @staticmethod
+    def _make_tree(events, link_root_children=True):
+        from TraceLens.Trace2Tree.extensions.pseudo_ops_utils import (
+            set_bookkeeping_attr,
+        )
+
+        class _Tree:
+            def __init__(self, evts):
+                self.events = []
+                self.events_by_uid = {}
+                self.name2event_uids = {}
+                self.cpu_root_nodes = []
+                self.seq_num2event_uids_map = {}
+                for e in evts:
+                    set_bookkeeping_attr(self, e)
+                    self.name2event_uids.setdefault(e["name"], []).append(e["UID"])
+                if evts:
+                    self.cpu_root_nodes = [evts[0]["UID"]]
+
+            def get_UID2event(self, uid):
+                return self.events_by_uid.get(uid)
+
+            def get_parent_event(self, evt):
+                pid = evt.get("parent")
+                return self.events_by_uid.get(pid) if pid is not None else None
+
+        return _Tree(events)
+
+    @staticmethod
+    def _evt(name, cat="python_function", **extra):
+        base = {
+            "ph": "X",
+            "name": name,
+            "cat": cat,
+            "pid": 1,
+            "tid": 1,
+            "ts": 0,
+            "dur": 1,
+            "args": {},
+            "children": [],
+            "gpu_events": [],
+        }
+        base.update(extra)
+        return base
+
+    _SPARSE_OWNER = "aiter/ops/triton/attention/pa_decode_sparse.py(458): _pa_decode_sparse_gfx950_gluon"
+    _SWA_KERNEL = "_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_1_UNIFORM_0_MAIN_IS_FP8_1"
+
+    def _sparse_decode_tree(
+        self, extra_kernels=(), owner_name=None, with_ancestor=True, attn_kernels=True
+    ):
+        """An SGLang sparse-decode owner nested under v4_attention_with_output.
+
+        The sparse-decode kernel is the same for every mode; the mode lives in
+        the *other* kernels the enclosing attention op launches.
+        """
+        owner = self._evt(owner_name or self._SPARSE_OWNER)
+        launcher = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+        partial = self._evt(self._SWA_KERNEL, cat="kernel", args={"correlation": 1})
+        extras = [self._evt(n, cat="kernel") for n in extra_kernels]
+        attn = self._evt("aiter::v4_attention_with_output", cat="cpu_op")
+        tree = self._make_tree([attn, owner, launcher, partial, *extras])
+        owner["children"] = [launcher["UID"]]
+        launcher["parent"] = owner["UID"]
+        launcher["children"] = [partial["UID"]]
+        partial["parent"] = launcher["UID"]
+        owner["gpu_events"] = [partial["UID"]]
+        if with_ancestor:
+            attn["children"] = [owner["UID"]]
+            owner["parent"] = attn["UID"]
+            if attn_kernels:
+                attn["gpu_events"] = [partial["UID"]] + [e["UID"] for e in extras]
+        return tree, owner
+
+    @staticmethod
+    def _sparse_pseudos(tree):
+        return [
+            e["name"]
+            for e in tree.events
+            if str(e.get("name", "")).startswith("pseudo_v4_paged_decode_")
+        ]
+
+    def test_sglang_sparse_decode_single_owner(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        tree, _ = self._sparse_decode_tree()
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == ["pseudo_v4_paged_decode_swa"]
+        # Idempotent: already-injected sole child is skipped.
+        before = len(tree.events)
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert len(tree.events) == before
+
+    def test_sglang_sparse_decode_mode_from_enclosing_attention(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # Same sparse-decode kernel in every case; mode comes from the sibling
+        # kernels of the enclosing aiter::v4_attention_with_output.
+        for extra, mode in (
+            ((), "swa"),
+            (("fused_compress_attn_kernel", "_update_compressor_states_kernel"), "csa"),
+            (("hca_compress_forward_kernel", "hca_norm_rope_scatter_kernel"), "hca"),
+        ):
+            tree, owner = self._sparse_decode_tree(extra)
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert self._sparse_pseudos(tree) == [f"pseudo_v4_paged_decode_{mode}"]
+            donor = next(
+                e
+                for e in tree.events
+                if e["name"].startswith("pseudo_v4_paged_decode_")
+            )
+            assert donor["args"]["v4_mode"] == mode
+
+    def test_sglang_sparse_decode_skips_without_attention_ancestor(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # No aiter::v4_attention_with_output ancestor: mode is unknowable, so no
+        # pseudo op is injected (it must not default to swa).
+        tree, _ = self._sparse_decode_tree(with_ancestor=False)
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == []
+        # Ancestor present but it launched no GPU kernels: also skipped.
+        tree, _ = self._sparse_decode_tree(attn_kernels=False)
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == []
+
+    def test_sglang_sparse_decode_nested_owners_get_one_pseudo_op(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # pa_decode_sparse() calls _pa_decode_sparse_gfx950_gluon(): both match the
+        # owner pattern, and wrapping both would put the same kernels under two
+        # pseudo ops.
+        for extra, mode in (
+            ((), "swa"),
+            (("fused_compress_attn_kernel",), "csa"),
+            (("hca_compress_forward_kernel",), "hca"),
+        ):
+            attn = self._evt("aiter::v4_attention_with_output", cat="cpu_op")
+            outer = self._evt(
+                "aiter/ops/triton/attention/pa_decode_sparse.py(10): pa_decode_sparse"
+            )
+            inner = self._evt(self._SPARSE_OWNER)
+            launcher = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+            partial = self._evt(self._SWA_KERNEL, cat="kernel")
+            others = [self._evt(n, cat="kernel") for n in extra]
+            tree = self._make_tree([attn, outer, inner, launcher, partial, *others])
+            attn["children"] = [outer["UID"]]
+            outer["parent"] = attn["UID"]
+            outer["children"] = [inner["UID"]]
+            inner["parent"] = outer["UID"]
+            inner["children"] = [launcher["UID"]]
+            launcher["parent"] = inner["UID"]
+            launcher["children"] = [partial["UID"]]
+            partial["parent"] = launcher["UID"]
+            for e in (outer, inner):
+                e["gpu_events"] = [partial["UID"]]
+            attn["gpu_events"] = [partial["UID"]] + [o["UID"] for o in others]
+
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert self._sparse_pseudos(tree) == [f"pseudo_v4_paged_decode_{mode}"]
+            pseudo = tree.get_UID2event(outer["children"][0])
+            assert pseudo["name"] == f"pseudo_v4_paged_decode_{mode}"
+            assert pseudo["children"] == [inner["UID"]]  # nest kept under one wrapper
+            assert inner["parent"] == pseudo["UID"]
+            # Re-running adds nothing (the inner owner sits under the wrapper).
+            before = len(tree.events)
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert len(tree.events) == before
+
+    def test_sglang_sparse_decode_modes_and_edges(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+        import os
+
+        # No owners → warning path, no crash.
+        empty = self._make_tree([])
+        create_pseudo_ops_sglang_sparse_decode(empty)
+
+        # Reduce-only owner when no sparse owner is present.
+        tree, _ = self._sparse_decode_tree(
+            owner_name="aiter/ops/triton/attention/aiter_sparse_decode_reduce.py(12): aiter_sparse_split_reduce",
+        )
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == ["pseudo_v4_paged_decode_swa"]
+
+        # Owner with no children/gpu_events is skipped.
+        barren = self._evt(
+            "aiter/ops/triton/attention/pa_decode_sparse.py(1): _pa_decode_sparse_gfx950_gluon",
+        )
+        t2 = self._make_tree([barren])
+        create_pseudo_ops_sglang_sparse_decode(t2)
+        assert self._sparse_pseudos(t2) == []
+
+        # Bad TL_TP falls back via _safe_int.
+        t3, _ = self._sparse_decode_tree(
+            owner_name="sglang/kernels/hip_flash_mla.py(9): aiter_sparse_decode_fwd",
+        )
+        old = os.environ.get("TL_TP")
+        os.environ["TL_TP"] = "not-an-int"
+        try:
+            create_pseudo_ops_sglang_sparse_decode(t3)
+        finally:
+            if old is None:
+                os.environ.pop("TL_TP", None)
+            else:
+                os.environ["TL_TP"] = old
+        assert self._sparse_pseudos(t3) == ["pseudo_v4_paged_decode_swa"]
+
+    def test_sglang_flash_misc_and_moe_injectors(self):
+        from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_misc,
+        )
+        from TraceLens.Trace2Tree.extensions.sglang_flash_moe_children_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_moe_children,
+        )
+        from TraceLens.Trace2Tree.extensions.sglang_flash_indexer_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_indexer,
+        )
+
+        # mHC boundary owner (+ annotation token inference)
+        owner = self._evt(
+            "/sgl-workspace/sglang/python/sglang/kernels/ops/layernorm/mhc_boundary_hip.py(403): hc_boundary_fused",
+            annotation=self._ANN,
+        )
+        child = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+        tree = self._make_tree([owner, child])
+        owner["children"] = [child["UID"]]
+        child["parent"] = owner["UID"]
+        create_pseudo_ops_sglang_flash_misc(tree)
+        assert any(e.get("name") == "pseudo_hc_boundary" for e in tree.events)
+        # Skip already-injected sole child.
+        before = len(tree.events)
+        create_pseudo_ops_sglang_flash_misc(tree)
+        assert len(tree.events) == before
+        # Barren owner (no children / gpu_events) skipped.
+        barren = self._evt(
+            "rmsnorm_fake_quant_amd_gfx95.py(1): rmsnorm_fake_quant_fp8",
+        )
+        t_barren = self._make_tree([barren])
+        create_pseudo_ops_sglang_flash_misc(t_barren)
+        assert not any(
+            e.get("name") == "pseudo_rmsnorm_fake_quant_fp8" for e in t_barren.events
+        )
+        # Annotation parse failure: the pseudo-op is still injected, with no M stamped.
+        bad_ann = self._evt(
+            "mxfp8_native_amd_gfx95.py(3): mxfp8_native_blockscaled_linear",
+            annotation="not-a-real-annotation",
+        )
+        launch = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+        t_bad = self._make_tree([bad_ann, launch])
+        bad_ann["children"] = [launch["UID"]]
+        launch["parent"] = bad_ann["UID"]
+        create_pseudo_ops_sglang_flash_misc(t_bad)
+        injected = [e for e in t_bad.events if e.get("name") == "pseudo_mxfp8_gemv"]
+        assert injected
+        assert "M" not in injected[0]["args"]
+
+        # MoE gemm2 + reduction children under fused_moe_
+        fused = self._evt(
+            "aiter::fused_moe_",
+            cat="cpu_op",
+            args={
+                "Input Dims": [[1, 5120], [96, 4608, 2560], [96, 5120, 1152], [1, 6]],
+                "Input type": [
+                    "c10::BFloat16",
+                    "c10::Float4_e2m1fn_x2",
+                    "c10::Float4_e2m1fn_x2",
+                    "float",
+                ],
+            },
+        )
+        gemm2 = self._evt(
+            "aiter::fused_moe_->gemm2_a4w4_port_hmax8192 (Synthetic Op)",
+            cat="cpu_op",
+        )
+        reduce = self._evt(
+            "aiter::fused_moe_->moe_reduction_kernel_hmax8192 (Synthetic Op)",
+            cat="cpu_op",
+        )
+        dangling = self._evt("ghost", cat="cpu_op")
+        nested = self._evt("intermediate_launcher", cat="cuda_runtime")
+        tree2 = self._make_tree([fused, gemm2, reduce, dangling, nested])
+        # Nested walk + None child UID path.
+        fused["children"] = [nested["UID"], 999999]
+        nested["parent"] = fused["UID"]
+        nested["children"] = [gemm2["UID"], reduce["UID"]]
+        gemm2["parent"] = nested["UID"]
+        reduce["parent"] = nested["UID"]
+        create_pseudo_ops_sglang_flash_moe_children(tree2)
+        assert any(
+            e.get("name") == "pseudo_op::moe_flydsl_gemm2_a4w4" for e in tree2.events
+        )
+        assert any(
+            e.get("name") == "pseudo_op::moe_flydsl_moe_reduction" for e in tree2.events
+        )
+        # Already-pseudo children are skipped on re-run.
+        before2 = len(tree2.events)
+        create_pseudo_ops_sglang_flash_moe_children(tree2)
+        assert len(tree2.events) == before2
+        # No fused_moe_ parent → early return.
+        create_pseudo_ops_sglang_flash_moe_children(self._make_tree([]))
+
+        # Indexer MQA + quant + flashmla paths
+        mqa = self._evt(
+            "aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4.py(638): flydsl_pa_mqa_logits_fp4",
+            annotation=self._ANN,
+        )
+        quant = self._evt(
+            "aiter/ops/flydsl/kernels/fp4_indexer.py(20): quantize_fp4_indexer_tensor",
+            annotation=self._ANN,
+        )
+        flashmla = self._evt(
+            "sglang/kernels/elementwise_hip.py(10): fused_k_norm_rope_flashmla_with_q",
+            annotation=self._ANN,
+        )
+        launch_m = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=1)
+        launch_q = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=2)
+        launch_f = self._evt("hipModuleLaunchKernel", cat="cuda_runtime", ts=3)
+        tree3 = self._make_tree(
+            [
+                mqa,
+                launch_m,
+                quant,
+                launch_q,
+                flashmla,
+                launch_f,
+            ]
+        )
+        for owner, launch in (
+            (mqa, launch_m),
+            (quant, launch_q),
+            (flashmla, launch_f),
+        ):
+            owner["children"] = [launch["UID"]]
+            launch["parent"] = owner["UID"]
+        create_pseudo_ops_sglang_flash_indexer(tree3)
+        names = {e.get("name") for e in tree3.events}
+        assert "pseudo_pa_mqa_logits_fp4" in names
+        assert "pseudo_quantize_fp4_indexer" in names
+        assert "fused_k_norm_rope_q_flashmla" in names
+        assert "pseudo_flash_indexer_topk" not in names
+        # Skip already-injected named owners on re-run.
+        before3 = len(tree3.events)
+        create_pseudo_ops_sglang_flash_indexer(tree3)
+        assert len(tree3.events) == before3
+        # Barren named owner skipped.
+        barren_mqa = self._evt(
+            "aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4.py(1): flydsl_pa_mqa_logits_fp4",
+        )
+        t_b = self._make_tree([barren_mqa])
+        create_pseudo_ops_sglang_flash_indexer(t_b)
+        assert "pseudo_pa_mqa_logits_fp4" not in {e.get("name") for e in t_b.events}
+
+    def _flash_owner_tree(self, anns):
+        owners, kids = [], []
+        for ann in anns:
+            owner = self._evt(
+                "mhc_boundary_hip.py(403): hc_boundary_fused", annotation=ann
+            )
+            kid = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+            owners.append(owner)
+            kids.append(kid)
+        tree = self._make_tree(owners + kids)
+        for owner, kid in zip(owners, kids):
+            owner["children"] = [kid["UID"]]
+            kid["parent"] = owner["UID"]
+        return tree
+
+    def test_bare_aten_topk_is_not_wrapped(self):
+        """A plain torch.topk (e.g. sampling over the vocab) must not become an indexer pseudo op."""
+        from TraceLens.Trace2Tree.extensions.pseudo_ops_registry import (
+            apply_pseudo_op_extensions,
+        )
+        from TraceLens.Trace2Tree.extensions.sglang_flash_indexer_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_indexer,
+        )
+
+        topk = self._evt(
+            "aten::topk",
+            cat="cpu_op",
+            args={
+                "Input Dims": [(8, 151936), (), ()],
+                "Input type": ["float", "Scalar", "Scalar"],
+                "Concrete Inputs": ["", "50", "-1"],
+            },
+        )
+        kernel = self._evt("topk_kernel", cat="kernel", ts=1)
+        tree = self._make_tree([topk, kernel])
+        topk["children"] = [kernel["UID"]]
+        topk["gpu_events"] = [kernel["UID"]]
+        kernel["parent"] = topk["UID"]
+        before = {e.get("name") for e in tree.events}
+        create_pseudo_ops_sglang_flash_indexer(tree)
+        apply_pseudo_op_extensions(tree)
+        assert {e.get("name") for e in tree.events} == before
+        assert not any(
+            str(e.get("name", "")).startswith("pseudo_flash_indexer")
+            for e in tree.events
+        )
+
+    def test_moe_reduction_pseudo_is_category_only(self):
+        full = get_pseudo_op_mappings()
+        cat_only = get_pseudo_op_category_only_mappings()
+        gemm2 = "pseudo_op::moe_flydsl_gemm2_a4w4"
+        reduce_ = "pseudo_op::moe_flydsl_moe_reduction"
+        assert full[gemm2] is moe_flydsl_stage2
+        assert reduce_ not in full
+        assert cat_only[reduce_] == moe_flydsl_stage2.category
+
+    def test_flash_misc_tokens_are_per_call(self):
+        from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_misc,
+        )
+
+        ann_small = (
+            "execute_2_context_0(sq0sk0sqsq0sqsk0)_generation_2(sq2sk10sqsq2sqsk10)"
+        )
+        tree = self._flash_owner_tree([self._ANN, ann_small])
+        create_pseudo_ops_sglang_flash_misc(tree)
+        ms = sorted(
+            e["args"]["M"] for e in tree.events if e.get("name") == "pseudo_hc_boundary"
+        )
+        assert ms == [2, 8]
+
+    def test_flash_misc_no_annotation_stamps_no_tokens(self):
+        from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
+            create_pseudo_ops_sglang_flash_misc,
+        )
+
+        tree = self._flash_owner_tree(["NA"])
+        create_pseudo_ops_sglang_flash_misc(tree)
+        pseudo = [e for e in tree.events if e.get("name") == "pseudo_hc_boundary"]
+        assert pseudo and "M" not in pseudo[0]["args"]
+
+    def test_flash_misc_models_fail_closed_without_geometry(self):
+        from TraceLens.PerfModel.extensions.perf_model_extensions import (
+            hc_boundary,
+            hc_mix_reduce_sinkhorn,
+            router_gate,
+        )
+
+        assert hc_boundary({"args": {"M": 8}}).flops() is None
+        assert hc_mix_reduce_sinkhorn({"args": {"M": 8}}).flops() is None
+        assert router_gate({"args": {"M": 4, "E": 384}}).flops() is None
+
+    def test_flash_registry_auto_detect(self):
+        from TraceLens.Trace2Tree.extensions.pseudo_ops_registry import (
+            apply_pseudo_op_extensions,
+        )
+
+        # Tree whose names trip every Flash auto-detect branch.
+        events = [
+            self._evt(
+                "aiter/ops/triton/attention/pa_decode_sparse.py(1): _pa_decode_sparse_gfx950_gluon",
+            ),
+            self._evt(
+                "aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4.py(1): flydsl_pa_mqa_logits_fp4",
+            ),
+            self._evt(
+                "mhc_boundary_hip.py(1): hc_boundary_fused",
+            ),
+            self._evt("aiter::fused_moe_", cat="cpu_op"),
+            self._evt(
+                "aiter::fused_moe_->gemm2_a4w4_port (Synthetic Op)",
+                cat="cpu_op",
+            ),
+            self._evt("aten::topk", cat="cpu_op"),
+        ]
+        tree = self._make_tree(events)
+        # Wire minimal children so injectors that require them don't warn-only.
+        for owner_idx, child_idx in ((0, 5), (1, 5), (2, 5), (3, 4)):
+            owner = events[owner_idx]
+            child = events[child_idx]
+            owner.setdefault("children", [])
+            if child["UID"] not in owner["children"]:
+                owner["children"].append(child["UID"])
+            child["parent"] = owner["UID"]
+        apply_pseudo_op_extensions(tree, verbose=True)
+        # Registry path exercised; injectors may or may not add nodes depending
+        # on child wiring — assert the call completed and tree still valid.
+        assert tree.name2event_uids
 
 
 class TestFlashDSv41PerfModels:

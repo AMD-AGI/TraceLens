@@ -2708,3 +2708,188 @@ class muse_extend_fly(muse_extend):
         # keys, adding H_Q * I matrix MACs. base = H_Q * I * depth, so this is
         # base + base/depth.
         return base // depth * (depth + 1)
+
+
+_DEFAULT_INDEX_N_HEADS = 64
+
+
+_DEFAULT_INDEX_HEAD_DIM = 128
+
+
+_DEFAULT_INDEX_TOPK = 512
+
+
+def _indexer_geometry(args):
+    """Resolve indexer heads/dim/topk from event args (no model-name branching)."""
+    args = args or {}
+    return {
+        "index_n_heads": int(args.get("index_n_heads") or _DEFAULT_INDEX_N_HEADS),
+        "index_head_dim": int(args.get("index_head_dim") or _DEFAULT_INDEX_HEAD_DIM),
+        "index_topk": int(args.get("index_topk") or _DEFAULT_INDEX_TOPK),
+    }
+
+
+class pseudo_pa_mqa_logits_fp4(InferenceAttention):
+    """
+    FP4 MQA lightning-indexer logits (``pa_mqa_logits_fp4_*`` /
+    ``pseudo_pa_mqa_logits_fp4``).
+
+    QK-only MQA score path (no PV). Prefer annotation sq/sk; fall back to
+    indexer head/dim defaults stamped by the Trace2Tree injector or
+    ``_indexer_geometry`` defaults when Input Dims are absent.
+
+    Like ``pa_mqa_logits_mxfp4``, the indexer scores the CSA-compressed
+    context, so the (query, key) pairs and the K read are divided by
+    ``_V4PagedDecodeBase.CSA_COMPRESS_STRIDE``. When the query buffer's row
+    count is known (``Input Dims[3]``) it caps ``N_Q``; an annotation that
+    claims more rows than the buffer holds is inconsistent and yields no perf.
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            args = event.get("args") or {}
+            annotation = str(event.get("annotation"))
+            stats = InferenceAttention._parse_chunk_stats(annotation)
+            geom = _indexer_geometry(args)
+            H = geom["index_n_heads"]
+            d = geom["index_head_dim"]
+            index_topk = geom["index_topk"]
+            N_Q = stats["c_sq"] + stats["g_sq"]
+            dims = args.get("Input Dims") or []
+            types = args.get("Input type") or []
+            if dims and len(dims) > 3 and dims[3] and len(dims[3]) >= 3:
+                buf_rows, H, d = dims[3][0], dims[3][1], dims[3][2]
+                if N_Q > buf_rows:
+                    return InferenceAttention.no_perf_param_details()
+            dtype_Q = types[3] if len(types) > 3 else "c10::Float4_e2m1fn_x2"
+            dtype_KV = types[2] if len(types) > 2 else "c10::Float4_e2m1fn_x2"
+            return {
+                "B": 1,
+                "N_Q": N_Q,
+                "H_Q": H,
+                "H_KV": 1,
+                "N_KV": stats["c_sk"] + stats["g_sk"],
+                "d_h_qk": d,
+                "d_h_v": d,
+                "dropout": 0.0,
+                "causal": True,
+                "flash_impl": True,
+                "index_topk": index_topk,
+                "dtype_Q": dtype_Q,
+                "dtype_KV": dtype_KV,
+                **stats,
+            }
+        except (NotImplementedError, ValueError, IndexError, KeyError, TypeError):
+            return InferenceAttention.no_perf_param_details()
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        if p["c_sq"] == 0 and p["g_sq"] == 0:
+            return None
+        H, d = self.H_Q, self.d_h_qk
+        ctx_qk = H * (2 * p["c_sqsk"] - p["c_sqsq"]) * d
+        gen_qk = H * (2 * p["g_sqsk"]) * d
+        return (ctx_qk + gen_qk) // _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
+
+    def bytes(self, bytes_per_element=None):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe_q = name2bpe(p.get("dtype_Q")) or 1
+        bpe_kv = name2bpe(p.get("dtype_KV")) or 1
+        N_Q, H, d = self.N_Q, self.H_Q, self.d_h_qk
+        # Only the CSA-compressed keys are scored.
+        total_sk = (p["c_sk"] + p["g_sk"]) / _V4PagedDecodeBase.CSA_COMPRESS_STRIDE
+        read_q = N_Q * H * d * bpe_q
+        # MQA: keys shared across index heads.
+        read_k = total_sk * d * bpe_kv
+        avg_ctx = total_sk / N_Q if N_Q else 0
+        topk = min(p["index_topk"], avg_ctx) if p["index_topk"] else avg_ctx
+        write_logits = N_Q * topk * 4  # streamed logits / top candidates
+        return read_q + read_k + write_logits
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "fp4"
+
+    def get_maf_type(self):
+        return "matrix"
+
+
+class pseudo_quantize_fp4_indexer:
+    """
+    Indexer FP4 quant (``quantize_fp4_indexer_tensor`` / ``_quantize_fp4_indexer``).
+
+    Models the elementwise FP4 pack of the indexer *query* rows: the kernel
+    quantizes ``q`` of shape ``[N_Q, H, D]``, so the work scales with
+    ``(c_sq + g_sq) * H`` rows of width ``D`` and not with the key count.
+    Rows come from the annotation (capped at the tensor's actual rows when
+    ``Input Dims`` is present) or from ``Input Dims`` / a stamped
+    ``num_tokens`` alone; with none of these the op has no perf.
+    """
+
+    category = "GroupQuant"
+    bwd_category = None
+
+    def __init__(self, event, arch=None, python_path=None):
+        self.event = event
+        self.arch = arch
+        self.python_path = python_path
+        self.param_details = self.get_param_details(event)
+
+    @staticmethod
+    def get_param_details(event):
+        try:
+            args = event.get("args") or {}
+            geom = _indexer_geometry(args)
+            d, heads = geom["index_head_dim"], geom["index_n_heads"]
+            annotation = str(event.get("annotation", "NA"))
+            try:
+                stats = InferenceAttention._parse_chunk_stats(annotation)
+                rows = (stats["c_sq"] + stats["g_sq"]) * heads
+            except (NotImplementedError, ValueError, TypeError):
+                stats = None
+                rows = int(args.get("num_tokens") or 0)
+            dims = args.get("Input Dims") or []
+            if dims and dims[0]:
+                # The tensor's own row count bounds what the kernel can touch.
+                numel = 1
+                for x in dims[0]:
+                    numel *= int(x)
+                buf_rows = numel // max(d, 1)
+                rows = min(rows, buf_rows) if rows > 0 else buf_rows
+            if rows <= 0:
+                return {"_no_perf": True}
+            return {
+                "num_elems": rows * d,
+                "dtype_in": "c10::BFloat16",
+                "stats": stats,
+            }
+        except (ValueError, IndexError, KeyError, TypeError):
+            return {"_no_perf": True}
+
+    def flops(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        # max-abs + scale per element (same order as other quant models)
+        return 2 * p["num_elems"]
+
+    def bytes(self):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe_in = name2bpe(p["dtype_in"]) or 2
+        return p["num_elems"] * bpe_in + p["num_elems"] * 1  # bf16 read + fp4 write
+
+    def get_compute_precision(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return "fp4"
+
+    def get_maf_type(self):
+        return "vector"
