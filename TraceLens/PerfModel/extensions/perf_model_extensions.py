@@ -1160,6 +1160,99 @@ class vllm_triton_per_token_group_quant_fp8(GroupQuant):
         return torch_dtype_map(dtype) if dtype else None
 
 
+class aiter_hipb_mm(GEMM):
+    """
+    Performance model for aiter::_hipb_mm.
+
+    Reference implementation:
+        aiter/csrc/ck_gemm_a16w16/hipbsolidxgemm.cu   # hipb_mm
+        aiter/ops/gemm_op_a16w16.py                   # hipb_mm wrapper
+
+    A hipBLASLt GEMM selected by a tuned solution index. In the MiniMax-M3.1
+    traces this is the lm_head projection, e.g. [192, 6144] @ [6144, 50016].
+
+    Signature: _hipb_mm(mat1, mat2, solution_index, result, bias,
+                        scaleA, scaleB, scaleOut, bpreshuffle, use_gelu)
+
+    Roofline -- FLOPs:
+        The inherited GEMM 2 * M * N * K.
+
+    Roofline -- bytes moved:
+        The inherited GEMM read of both operands plus the output write, with
+        the output priced at its own traced dtype when index 3 is present.
+
+    Expected trace:
+        Input Dims: ((M, K), (K, N), (), (M, N), (), (), (), (), (), ())
+            e.g. ((192, 6144), (6144, 50016), (), (192, 50016), ...). Index 3 is
+            the preallocated output, not a bias: it carries the output shape,
+            and the bias operand is left empty in these traces.
+        Input type: (dtype_A, dtype_B, 'Scalar', dtype_out, ...)
+        Input Strides: ((K, 1), (1, K), (), (N, 1), ...); mat2 is column-major
+    """
+
+    @staticmethod
+    def get_param_details(event):
+        args = event.get("args") or {}
+        dims = args.get("Input Dims") or []
+        types = args.get("Input type") or []
+        strides = args.get("Input Strides") or []
+        A_shape = tuple(dims[0]) if len(dims) > 0 and dims[0] else ()
+        B_shape = tuple(dims[1]) if len(dims) > 1 and dims[1] else ()
+        if len(A_shape) != 2 or len(B_shape) != 2:
+            return {
+                "_no_perf": True,
+                "M": 0,
+                "N": 0,
+                "K": 0,
+                "bias": False,
+                "stride_A": None,
+                "stride_B": None,
+                "dtype_A_B": ("", ""),
+            }
+
+        def stride(i):
+            return tuple(strides[i]) if len(strides) > i and strides[i] else None
+
+        out_dtype = types[3] if len(types) > 3 and dims[3:4] and dims[3] else None
+        return {
+            "M": A_shape[0],
+            "K": A_shape[1],
+            "N": B_shape[1],
+            "bias": False,
+            "stride_A": stride(0),
+            "stride_B": stride(1),
+            "dtype_A_B": (
+                types[0] if types else "",
+                types[1] if len(types) > 1 else "",
+            ),
+            "dtype_out": out_dtype,
+        }
+
+    def bytes(self, bpe_mat1=None, bpe_mat2=None, bpe_bias=None, bpe_output=None):
+        p = self.param_details
+        if p.get("_no_perf"):
+            return None
+        bpe_a = name2bpe(p["dtype_A_B"][0])
+        bpe_b = name2bpe(p["dtype_A_B"][1])
+        bpe_out = name2bpe(p["dtype_out"]) if p.get("dtype_out") else bpe_a
+        if None in {bpe_a, bpe_b, bpe_out}:
+            return None
+        return super().bytes(
+            bpe_mat1=bpe_a, bpe_mat2=bpe_b, bpe_bias=bpe_out, bpe_output=bpe_out
+        )
+
+    def flops(self):
+        if self.param_details.get("_no_perf"):
+            return None
+        return super().flops()
+
+    def flops_bwd(self):
+        raise NotImplementedError("Backward pass for aiter::_hipb_mm is not defined.")
+
+    def bytes_bwd(self, bytes_per_element=None):
+        raise NotImplementedError("Backward pass for aiter::_hipb_mm is not defined.")
+
+
 class aiter_silu_and_mul(UnaryElementwise):
     """
     Performance model for aiter::silu_and_mul.
