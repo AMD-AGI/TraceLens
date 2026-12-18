@@ -990,10 +990,13 @@ def _pair_capture_roots(graph_tree, graph_roots, all_sources, preferred_mode):
         matching = [s for s in all_sources if s[3] == preferred_mode]
         if matching:
             all_sources = matching
-    # When a single source has the right root count, pair positionally
-    # (preserves the old 1:1 and 1:N behaviour and avoids mis-pairing
-    # roots that share the same dispatch count).
-    for src_tree, cap_roots, cap_root_data, _mode in all_sources:
+    # With a single candidate capture file, pair positionally (preserves the
+    # old 1:1 and 1:N behaviour and avoids mis-pairing roots that share the
+    # same dispatch count). With several, one execution root can replay
+    # graphs from different files (vLLM sample_* replays both the drafter's
+    # first-pass and decode graphs), so match each graph root by count.
+    if len(all_sources) == 1:
+        src_tree, cap_roots, cap_root_data, _mode = all_sources[0]
         if len(cap_roots) == 1:
             return (
                 [(cap_roots[0], g) for g in graph_roots],

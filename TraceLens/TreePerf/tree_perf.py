@@ -435,11 +435,11 @@ class TreePerfAnalyzer:
             f"marked {marked} events"
         )
 
-    def tag_spec_decode_roles(self, df_unified_perf: pd.DataFrame) -> pd.DataFrame:
-        """Copy of *df_unified_perf* with a leading ``spec_role`` column.
+    def tag_spec_decode_phases(self, df_unified_perf: pd.DataFrame) -> pd.DataFrame:
+        """Copy of *df_unified_perf* with a leading ``spec_phase`` column.
 
-        Each op takes the role of the innermost spec-decode span its CPU launch
-        falls in (``SpecDecodeSpans.role_at``). Graph-replayed ops carry their
+        Each op takes the phase of the innermost spec-decode span its CPU launch
+        falls in (``SpecDecodeSpans.phase_at``). Graph-replayed ops carry their
         launch's timestamp after the capture merge.
         """
         spans = SpecDecodeSpans.from_events(
@@ -448,9 +448,9 @@ class TreePerfAnalyzer:
         df = df_unified_perf.copy()
         df.insert(
             0,
-            "spec_role",
+            "spec_phase",
             df["UID"].map(
-                lambda uid: spans.role_at(
+                lambda uid: spans.phase_at(
                     self.tree.get_UID2event(uid)[TraceEventUtils.TraceKeys.TimeStamp]
                 )
             ),
@@ -2367,8 +2367,8 @@ class TreePerfAnalyzer:
             grouping_cols.append("num_kernels")
         if "is_recompute" in df_temp.columns:
             grouping_cols.append("is_recompute")
-        if "spec_role" in df_temp.columns:
-            grouping_cols.insert(0, "spec_role")
+        if "spec_phase" in df_temp.columns:
+            grouping_cols.insert(0, "spec_phase")
 
         # Convert columns to string for grouping
         str_col_names = []

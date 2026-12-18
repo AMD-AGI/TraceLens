@@ -28,12 +28,12 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     CAPTURE_ROLE_DRAFTER,
     CAPTURE_ROLE_DRAFTER_EXTEND,
     CAPTURE_ROLE_TARGET,
-    SPEC_STEP_DRAFT_DECODE,
-    SPEC_STEP_DRAFT_EXTEND,
-    SPEC_STEP_DRAFT_PREFILL,
-    SPEC_STEP_MIXED,
-    SPEC_STEP_PREFILL,
-    SPEC_STEP_VERIFY,
+    SPEC_PHASE_DRAFT_DECODE,
+    SPEC_PHASE_DRAFT_EXTEND,
+    SPEC_PHASE_DRAFT_PREFILL,
+    SPEC_PHASE_MIXED,
+    SPEC_PHASE_PREFILL,
+    SPEC_PHASE_VERIFY,
     CaptureAnnotation,
     IterationAnnotation,
     average_detail,
@@ -1229,20 +1229,20 @@ def test_find_phase_from_window_on_empty_input():
 
 
 @pytest.mark.parametrize(
-    "name,role",
+    "name,phase",
     [
-        ("step[VERIFY bs=32]", SPEC_STEP_VERIFY),
-        ("step[TARGET_VERIFY bs=7]", SPEC_STEP_VERIFY),
-        ("draft", SPEC_STEP_DRAFT_DECODE),
-        ("draft_extend", SPEC_STEP_DRAFT_EXTEND),
-        ("step[DRAFT bs=32]", SPEC_STEP_DRAFT_DECODE),
-        ("step[DRAFT bs=1 toks=1362]", SPEC_STEP_DRAFT_PREFILL),
-        ("step[EXTEND bs=2 toks=14721]", SPEC_STEP_PREFILL),
-        ("step[MIXED bs=2]", SPEC_STEP_MIXED),
-        (NATIVE_DECODE, SPEC_STEP_VERIFY),
-        (DETAILED_DECODE, SPEC_STEP_VERIFY),
-        ("execute_context_2(14721)_generation_0(0)", SPEC_STEP_PREFILL),
-        (DETAILED_MIXED, SPEC_STEP_MIXED),
+        ("step[VERIFY bs=32]", SPEC_PHASE_VERIFY),
+        ("step[TARGET_VERIFY bs=7]", SPEC_PHASE_VERIFY),
+        ("draft", SPEC_PHASE_DRAFT_DECODE),
+        ("draft_extend", SPEC_PHASE_DRAFT_EXTEND),
+        ("step[DRAFT bs=32]", SPEC_PHASE_DRAFT_DECODE),
+        ("step[DRAFT bs=1 toks=1362]", SPEC_PHASE_DRAFT_PREFILL),
+        ("step[EXTEND bs=2 toks=14721]", SPEC_PHASE_PREFILL),
+        ("step[MIXED bs=2]", SPEC_PHASE_MIXED),
+        (NATIVE_DECODE, SPEC_PHASE_VERIFY),
+        (DETAILED_DECODE, SPEC_PHASE_VERIFY),
+        ("execute_context_2(14721)_generation_0(0)", SPEC_PHASE_PREFILL),
+        (DETAILED_MIXED, SPEC_PHASE_MIXED),
         (
             "sample_4_context_0(sq0sk0sqsq0sqsk0)_generation_1(sq4sk46sqsq16sqsk184)",
             None,
@@ -1250,5 +1250,5 @@ def test_find_phase_from_window_on_empty_input():
         ("scheduler.run_batch", None),
     ],
 )
-def test_spec_span_roles_step(name, role):
-    assert spec_span_roles(name).step == role
+def test_spec_span_roles_phase(name, phase):
+    assert spec_span_roles(name).phase == phase

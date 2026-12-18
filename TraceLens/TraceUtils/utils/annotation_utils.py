@@ -10,8 +10,8 @@
 - ``IterationAnnotation`` / ``parse_annotation``: request, token and sq/sk
   counts of an iteration label, and its prefill / decode / mixed phase.
 - ``CaptureAnnotation``: graph-capture labels.
-- Speculative decoding: ``spec_span_roles`` (roles from a span name) and
-  ``SpecDecodeSpans`` (role of any timestamp in a trace).
+- Speculative decoding: ``spec_span_roles`` (spec-decode phase and capture
+  role from a span name) and ``SpecDecodeSpans`` (phase of any timestamp).
 - Root discovery for the capture merge and the trace splitter.
 """
 
@@ -180,17 +180,17 @@ CAPTURE_ROLE_TARGET = "target"
 CAPTURE_ROLE_DRAFTER = "drafter"
 CAPTURE_ROLE_DRAFTER_EXTEND = "drafter_extend"
 CAPTURE_ROLE_ENCODER = "encoder"
-# Step roles: the part of the speculative cycle (or other step) a kernel launch
-# is attributed to by its enclosing span.
-SPEC_STEP_VERIFY = "verify"
-SPEC_STEP_DRAFT_EXTEND = "draft_extend"
-SPEC_STEP_DRAFT_DECODE = "draft_decode"
-SPEC_STEP_DRAFT_PREFILL = "draft_prefill"
-SPEC_STEP_PREFILL = "prefill"
-SPEC_STEP_MIXED = "mixed"
+# Spec-decode phases: the part of the speculative cycle (or other step) a
+# kernel launch is attributed to by its enclosing span.
+SPEC_PHASE_VERIFY = "verify"
+SPEC_PHASE_DRAFT_EXTEND = "draft_extend"
+SPEC_PHASE_DRAFT_DECODE = "draft_decode"
+SPEC_PHASE_DRAFT_PREFILL = "draft_prefill"
+SPEC_PHASE_PREFILL = "prefill"
+SPEC_PHASE_MIXED = "mixed"
 # A vLLM sample_* span whose first draft pass could not be separated from decode.
-SPEC_STEP_DRAFT = "draft"
-SPEC_STEP_UNATTRIBUTED = "unattributed"
+SPEC_PHASE_DRAFT = "draft"
+SPEC_PHASE_UNATTRIBUTED = "unattributed"
 
 # --- graph-capture annotations -------------------------------------------------
 # capture_128_decode
@@ -519,19 +519,17 @@ def find_known_annotations(annotations: List[dict]) -> List[dict]:
 
 # --- speculative decoding -------------------------------------------------
 class SpanRoles(NamedTuple):
-    """Roles of one spec-decode span; None where the span has no such role."""
+    """Phase and capture role of one spec-decode span; None where it has none."""
 
-    step: Optional[str]  # SPEC_STEP_*: spec-decode step label used in perf report
-    capture: Optional[
-        str
-    ]  # CAPTURE_ROLE_*: spec-decode step label used for graph capture merging
+    phase: Optional[str]  # SPEC_PHASE_*: spec-decode phase, for the perf report
+    capture: Optional[str]  # CAPTURE_ROLE_*: capture shard, for graph-capture merging
 
 
 def spec_span_roles(name: str) -> SpanRoles:
-    """Step and capture roles of a spec-decode span, from its name.
+    """Spec-decode phase and capture role of a span, from its name.
 
     Each framework function returns None when *name* is not one of its spans,
-    and ``SpanRoles(None, None)`` for one of its spans that has no role.
+    and ``SpanRoles(None, None)`` for one of its spans with neither.
     """
     for framework_roles in (_sglang_span_roles, _vllm_span_roles, _atom_span_roles):
         roles = framework_roles(name)
@@ -542,50 +540,50 @@ def spec_span_roles(name: str) -> SpanRoles:
 
 def _sglang_span_roles(name: str) -> Optional[SpanRoles]:
     if SGLANG_DRAFT_DECODE_PATTERN.match(name):  # draft
-        return SpanRoles(SPEC_STEP_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
+        return SpanRoles(SPEC_PHASE_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
     if SGLANG_DRAFT_EXTEND_PATTERN.match(name):  # draft_extend
-        return SpanRoles(SPEC_STEP_DRAFT_EXTEND, CAPTURE_ROLE_DRAFTER_EXTEND)
+        return SpanRoles(SPEC_PHASE_DRAFT_EXTEND, CAPTURE_ROLE_DRAFTER_EXTEND)
     step = sglang_step(name)
     if step is None:
         return None
-    phase, fields = step
-    if phase in ("VERIFY", "TARGET_VERIFY"):  # step[VERIFY bs=32]
-        return SpanRoles(SPEC_STEP_VERIFY, CAPTURE_ROLE_TARGET)
-    if phase == "DRAFT":  # step[DRAFT bs=1 g_sq=8 ...] / step[DRAFT bs=1 toks=1362]
+    stage, fields = step
+    if stage in ("VERIFY", "TARGET_VERIFY"):  # step[VERIFY bs=32]
+        return SpanRoles(SPEC_PHASE_VERIFY, CAPTURE_ROLE_TARGET)
+    if stage == "DRAFT":  # step[DRAFT bs=1 g_sq=8 ...] / step[DRAFT bs=1 toks=1362]
         # toks= labels the drafter prefill; for EAGLE3 / MTP, the merge roots it at the
         # enclosing draft_extend span, so we don't treat step[DRAFT ...] as a capture root.
         # for DFlash / DSpark, step[DRAFT ...] IS the only drafter span, but it doesn't have an autoregressive prefill phase.
         if "toks" in fields:
-            return SpanRoles(SPEC_STEP_DRAFT_PREFILL, None)
-        return SpanRoles(SPEC_STEP_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
+            return SpanRoles(SPEC_PHASE_DRAFT_PREFILL, None)
+        return SpanRoles(SPEC_PHASE_DRAFT_DECODE, CAPTURE_ROLE_DRAFTER)
     # Target steps: iteration roots for the merge (find_known_annotations).
-    if phase == "EXTEND":  # step[EXTEND bs=2 toks=14721]
-        return SpanRoles(SPEC_STEP_PREFILL, None)
-    if phase == "MIXED":  # step[MIXED bs=2 c=1 g=1]
-        return SpanRoles(SPEC_STEP_MIXED, None)
+    if stage == "EXTEND":  # step[EXTEND bs=2 toks=14721]
+        return SpanRoles(SPEC_PHASE_PREFILL, None)
+    if stage == "MIXED":  # step[MIXED bs=2 c=1 g=1]
+        return SpanRoles(SPEC_PHASE_MIXED, None)
     return SpanRoles(None, None)
 
 
 def _vllm_span_roles(name: str) -> Optional[SpanRoles]:
-    # sample_128_context_0(...)_generation_32(...): split into step roles by
+    # sample_128_context_0(...)_generation_32(...): split into phases by
     # SpecDecodeSpans. Consists of draft prefill, extend, and decode so its not used for step attribution.
     if VLLM_SAMPLE_PATTERN.match(name):
         return SpanRoles(None, CAPTURE_ROLE_DRAFTER)
     if not is_vllm_execute(name):
         return None
     # execute_*: a target step, verify when decode-only.
-    phase = parse_annotation(name).phase
-    if phase == PHASE_PREFILL_ONLY:
-        return SpanRoles(SPEC_STEP_PREFILL, None)
-    if phase == PHASE_PREFILLDECODE:
-        return SpanRoles(SPEC_STEP_MIXED, None)
-    if phase == PHASE_DECODE_ONLY:  # a decode step verifies the drafts
-        return SpanRoles(SPEC_STEP_VERIFY, None)
+    batch_phase = parse_annotation(name).phase
+    if batch_phase == PHASE_PREFILL_ONLY:
+        return SpanRoles(SPEC_PHASE_PREFILL, None)
+    if batch_phase == PHASE_PREFILLDECODE:
+        return SpanRoles(SPEC_PHASE_MIXED, None)
+    if batch_phase == PHASE_DECODE_ONLY:  # a decode step verifies the drafts
+        return SpanRoles(SPEC_PHASE_VERIFY, None)
     return SpanRoles(None, None)
 
 
 def _atom_span_roles(name: str) -> Optional[SpanRoles]:
-    # Capture roles only; ATOM is out of scope for step roles.
+    # Capture roles only; ATOM is out of scope for spec-decode phases.
     if ATOM_VERIFY_PATTERN.match(name):  # decode[bs=32 tok=128 d=32 spec=3]
         return SpanRoles(None, CAPTURE_ROLE_TARGET)
     if ATOM_PROPOSE_EXTEND_PATTERN.match(name):  # propose_eagle[0/3 tok=4 bs=1]
@@ -612,10 +610,10 @@ def drop_shadowed_draft_steps(events: List[dict]) -> List[dict]:
 
 
 class SpecDecodeSpans:
-    """Spec-decode role lookup for one trace, built once from its events.
+    """Spec-decode phase lookup for one trace, built once from its events.
 
-    Spans are ``(start, end, role)``; nested spans are flattened so that
-    ``role_at`` returns the innermost one.
+    Spans are ``(start, end, phase)``; nested spans are flattened so that
+    ``phase_at`` returns the innermost one.
     """
 
     def __init__(self, spans: List[Tuple[float, float, str]]):
@@ -623,7 +621,7 @@ class SpecDecodeSpans:
 
     @classmethod
     def from_events(cls, events: Iterable[dict]) -> "SpecDecodeSpans":
-        """Role spans of a trace from its annotation and Python-frame events.
+        """Phase spans of a trace from its annotation and Python-frame events.
 
         Events need ``t_end`` (``TraceKeys.TimeEnd``), which ``TraceToTree``
         sets when it builds the tree.
@@ -643,38 +641,40 @@ class SpecDecodeSpans:
         spans += _vllm_sample_spans(annotations, frames)
         return cls(spans)
 
-    def role_at(self, ts: float) -> str:
-        """Role of the innermost span containing *ts*, else ``unattributed``."""
+    def phase_at(self, ts: float) -> str:
+        """Phase of the innermost span containing *ts*, else ``unattributed``."""
         i = bisect.bisect_right(self._starts, ts) - 1
         if i >= 0 and ts < self._ends[i]:
             return self._roles[i]
-        return SPEC_STEP_UNATTRIBUTED
+        return SPEC_PHASE_UNATTRIBUTED
 
 
 def _annotation_spans(annotations: List[dict]) -> List[Tuple[float, float, str]]:
-    """``(start, end, role)`` of every annotation whose name has a step role."""
+    """``(start, end, phase)`` of every annotation whose name has a phase."""
     spans = []
     for event in annotations:
-        role = spec_span_roles(event.get(_TraceKeys.Name, "")).step
-        if role is not None:
-            spans.append((event[_TraceKeys.TimeStamp], event[_TraceKeys.TimeEnd], role))
+        phase = spec_span_roles(event.get(_TraceKeys.Name, "")).phase
+        if phase is not None:
+            spans.append(
+                (event[_TraceKeys.TimeStamp], event[_TraceKeys.TimeEnd], phase)
+            )
     return spans
 
 
 def _vllm_sample_spans(
     annotations: List[dict], frames: List[dict]
 ) -> List[Tuple[float, float, str]]:
-    """``(start, end, role)`` spans of vLLM ``sample_*`` annotations.
+    """``(start, end, phase)`` spans of vLLM ``sample_*`` annotations.
 
     A ``sample_*`` holds the target's sampling, the first draft pass and the
-    draft decode passes, so its name gives no single role. It is split at the
+    draft decode passes, so its name gives no single phase. It is split at the
     end of the speculator's ``on_prefill_end`` frame (recorded with with_stack):
     before it is draft extend when the preceding ``execute_*`` was decode-only,
     draft prefill when it had prompt tokens; after it is draft decode. Without
     the frame or a preceding ``execute_*``, the whole span is ``draft``.
     """
     executes = sorted(
-        (e[_TraceKeys.TimeStamp], spec_span_roles(e[_TraceKeys.Name]).step)
+        (e[_TraceKeys.TimeStamp], spec_span_roles(e[_TraceKeys.Name]).phase)
         for e in annotations
         if is_vllm_execute(e.get(_TraceKeys.Name, ""))
     )
@@ -704,15 +704,15 @@ def _vllm_sample_spans(
         execute_role = preceding_execute_role(start)
         split = first_pass_end_within(start, end)
         if execute_role is None or split is None:
-            spans.append((start, end, SPEC_STEP_DRAFT))
+            spans.append((start, end, SPEC_PHASE_DRAFT))
             continue
         first_pass = (
-            SPEC_STEP_DRAFT_EXTEND
-            if execute_role == SPEC_STEP_VERIFY
-            else SPEC_STEP_DRAFT_PREFILL
+            SPEC_PHASE_DRAFT_EXTEND
+            if execute_role == SPEC_PHASE_VERIFY
+            else SPEC_PHASE_DRAFT_PREFILL
         )
         spans.append((start, split, first_pass))
-        spans.append((split, end, SPEC_STEP_DRAFT_DECODE))
+        spans.append((split, end, SPEC_PHASE_DRAFT_DECODE))
     return spans
 
 
@@ -724,7 +724,7 @@ def _promote_prefill_extends(spans):
     just the label, is the prefill.
     """
     prefill_starts = sorted(
-        start for start, _, role in spans if role == SPEC_STEP_DRAFT_PREFILL
+        start for start, _, phase in spans if phase == SPEC_PHASE_DRAFT_PREFILL
     )
 
     def contains_prefill(start, end):
@@ -733,35 +733,35 @@ def _promote_prefill_extends(spans):
 
     return [
         (
-            (start, end, SPEC_STEP_DRAFT_PREFILL)
-            if role == SPEC_STEP_DRAFT_EXTEND and contains_prefill(start, end)
-            else (start, end, role)
+            (start, end, SPEC_PHASE_DRAFT_PREFILL)
+            if phase == SPEC_PHASE_DRAFT_EXTEND and contains_prefill(start, end)
+            else (start, end, phase)
         )
-        for start, end, role in spans
+        for start, end, phase in spans
     ]
 
 
 def _flatten_spec_spans(spans):
-    """Sorted, non-overlapping ``(starts, ends, roles)``; the innermost span wins."""
+    """Sorted, non-overlapping ``(starts, ends, phases)``; the innermost span wins."""
     spans = [s for s in spans if s[1] > s[0]]
     points = sorted({t for start, end, _ in spans for t in (start, end)})
     opening: Dict[float, list] = {}
     for span in spans:
         opening.setdefault(span[0], []).append(span)
     active: list = []
-    starts, ends, roles = [], [], []
+    starts, ends, phases = [], [], []
     for left, right in zip(points, points[1:]):
         active = [s for s in active if s[1] > left] + opening.get(left, [])
         if not active:
             continue
-        role = max(active, key=lambda s: (s[0], -s[1]))[2]
-        if roles and roles[-1] == role and ends[-1] == left:
+        phase = max(active, key=lambda s: (s[0], -s[1]))[2]
+        if phases and phases[-1] == phase and ends[-1] == left:
             ends[-1] = right
         else:
             starts.append(left)
             ends.append(right)
-            roles.append(role)
-    return starts, ends, roles
+            phases.append(phase)
+    return starts, ends, phases
 
 
 def find_spec_decode_annotations(annotations: List[dict]) -> List[dict]:

@@ -480,7 +480,7 @@ def generate_perf_report_pytorch(
     group_by_parent_module: bool = False,
     group_by_num_kernels: bool = False,
     include_call_stack: bool = False,
-    # add spec_decode_unified_perf_summary, grouped by spec-decode role
+    # add spec_decode_unified_perf_summary, grouped by spec-decode phase
     speculative_decoding: bool = False,
 ) -> Dict[str, pd.DataFrame]:
     gpu_arch_json = resolve_gpu_arch(
@@ -922,7 +922,7 @@ def generate_perf_report_pytorch(
 
             if speculative_decoding:
                 df_spec_summary = perf_analyzer.summarize_df_unified_perf_table(
-                    perf_analyzer.tag_spec_decode_roles(df_unified_perf),
+                    perf_analyzer.tag_spec_decode_phases(df_unified_perf),
                     agg_metrics=agg_metrics,
                     include_pct=True,
                     group_by_num_kernels=group_by_num_kernels,
@@ -936,7 +936,7 @@ def generate_perf_report_pytorch(
                         new_col_name="trunc_kernel_details",
                     )
                     df_spec_summary.insert(
-                        0, "spec_role", df_spec_summary.pop("spec_role")
+                        0, "spec_phase", df_spec_summary.pop("spec_phase")
                     )
                     dict_name2df["spec_decode_unified_perf_summary"] = df_spec_summary
 
@@ -1306,7 +1306,7 @@ def main():
         default=False,
         help="The trace uses speculative decoding. Adds a "
         "spec_decode_unified_perf_summary sheet: unified_perf_summary grouped "
-        "by spec-decode role (verify, draft_extend, draft_decode, draft_prefill, "
+        "by spec-decode phase (verify, draft_extend, draft_decode, draft_prefill, "
         "prefill, mixed, draft, unattributed).",
     )
 

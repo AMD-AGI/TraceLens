@@ -222,9 +222,27 @@ def test_pair_capture_roots_prefers_mode_and_pairs_positionally():
     ]
     assert trees == ["full", "full"]
 
-    pairs, _, trees = _pair_capture_roots(None, graph_roots, sources, None)
+    pairs, _, trees = _pair_capture_roots(
+        None, graph_roots, [_source("PIECEWISE", 1, "pw")], None
+    )
     assert [c["name"] for c, _ in pairs] == ["pw0", "pw0"]
     assert trees == ["pw", "pw"]
+
+
+def test_pair_capture_roots_matches_by_count_with_several_files(monkeypatch):
+    # One execution root can replay graphs from different capture files (vLLM
+    # sample_*: the drafter's first-pass and decode graphs), so the first
+    # single-root file must not be paired with every graph root.
+    graph_roots = [{"name": "first_pass"}, {"name": "decode"}]
+    sources = [_source("FULL", 1, "decode_capture"), _source("FULL", 1, "first_pass")]
+    calls = []
+    monkeypatch.setattr(
+        merge,
+        "_match_graph_roots_to_captures",
+        lambda tree, roots, srcs: calls.append((roots, srcs)) or "by_count",
+    )
+    assert _pair_capture_roots(None, graph_roots, sources, None) == "by_count"
+    assert calls == [(graph_roots, sources)]
 
 
 def test_pair_capture_roots_falls_back_to_count_matching():

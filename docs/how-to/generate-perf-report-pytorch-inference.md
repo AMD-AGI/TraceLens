@@ -521,14 +521,14 @@ relevant to serving traces:
 | `--include_call_stack`     | `False` | Add the CPU call stack to the report.                                                                                                               |
 | `--include_overlap_info`   | `False` | Add kernel-overlap sheets (`*_kl_overlap`) when overlap data exists.                                                                              |
 | `--enable_pseudo_ops`      | `False` | Augment the tree with pseudo-ops to isolate kernels (for example, `FusedMoE`).                                                                     |
-| `--speculative_decoding`   | `False` | Add a `spec_decode_unified_perf_summary` sheet: `unified_perf_summary` with a leading `spec_role` column, grouped by role. See [Speculative-decoding roles](#speculative-decoding-roles). |
+| `--speculative_decoding`   | `False` | Add a `spec_decode_unified_perf_summary` sheet: `unified_perf_summary` with a leading `spec_phase` column, grouped by phase. See [Speculative-decoding phases](#speculative-decoding-phases). |
 
-### Speculative-decoding roles
+### Speculative-decoding phases
 
-With `--speculative_decoding`, each op takes the role of the innermost annotation span its
+With `--speculative_decoding`, each op takes the phase of the innermost annotation span its
 CPU launch falls in. Graph-replayed ops use their launch's timestamp after the capture merge.
 
-| Role | SGLang | vLLM |
+| Phase | SGLang | vLLM |
 | --- | --- | --- |
 | `verify` | `step[VERIFY ...]` | `execute_*` with only generation requests |
 | `draft_extend` | `draft_extend` | start of `sample_*` after a decode-only `execute_*`, up to the end of `on_prefill_end` |
