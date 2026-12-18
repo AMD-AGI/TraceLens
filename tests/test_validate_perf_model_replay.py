@@ -7,6 +7,7 @@
 import argparse
 import csv
 import json
+import os
 import subprocess
 import sys
 import types
@@ -26,7 +27,10 @@ from TraceLens.Agent.PerfModel.validate_perf_model.harnesses import (
 from TraceLens.Agent.PerfModel.validate_perf_model.validator import (
     _enrich_results,
     _extract_dims_for_existing_harness,
+    _fastest_rank,
+    _multirank_command,
     _read_csv_rows,
+    _world_size_of,
     main,
     parse_counter_csv,
     parse_kernel_runtime_ns,
@@ -194,7 +198,9 @@ def test_arch_is_required():
 def test_default_event_scores_with_its_perf_model(key):
     entry = OP_REGISTRY[key]
     flops, nbytes, _ = entry["model_fn"](argparse.Namespace(**entry["defaults"]))
-    assert flops > 0 and nbytes > 0
+    # Collective models count no FLOPs, only local bytes.
+    assert flops == 0 if entry["category"] == "collective" else flops > 0
+    assert nbytes > 0
 
 
 @pytest.mark.parametrize("key, trace_name", _GDN_OPS.items())
@@ -334,6 +340,7 @@ def rocprof(monkeypatch):
     class FakePopen:
         def __init__(self, cmd, **kwargs):
             self.cmd = cmd
+            self.pid = 0
             self.returncode = 0
             fake.cmds.append(cmd)
 
@@ -385,6 +392,9 @@ def rocprof(monkeypatch):
             _write(path, header, rows)
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    # The timeout path kills the process group; with the fake pid 0 that would be
+    # the test runner's own group, so the kill is stubbed out.
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: None)
     return fake
 
 
@@ -520,9 +530,10 @@ def test_category_batch_reports_each_op_and_marks_failures(
         "add_rmsnorm": "OK",
         "rmsnorm_dynamicquant": "OK",
         "fused_qk_rmsnorm": "FAIL",
+        "sglang_hc_combine_norm": "FAIL",
     }
     assert "perf-model-only" in (out / "rms_norm" / "validation_report.txt").read_text()
-    assert "3 passed, 1 model-only, 1 failed out of 5 ops" in capsys.readouterr().out
+    assert "3 passed, 1 model-only, 2 failed out of 6 ops" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -882,3 +893,47 @@ def test_gdn_packed_decode_scores_from_report_columns():
         concrete_inputs=None,
     )
     assert (flops, nbytes, precision) == (29483008, 33719472, "fp32")
+
+
+def test_world_size_defaults_to_one_gpu():
+    assert _world_size_of(["python", "_runner.py", "--op", "rms_norm"]) == 1
+    assert _world_size_of(["python", "_runner.py", "--world_size", "8"]) == 8
+
+
+def test_multirank_launch_wraps_each_rank_in_rocprofv3():
+    cmd = _multirank_command(
+        ["--kernel-trace"],
+        "kernel_trace",
+        ["python", "_runner.py", "--op", "sglang_outplace_all_reduce"],
+        8,
+        "/opt/rocprofv3",
+        "/tmp/out/kernel_trace",
+    )
+    assert cmd[1:3] == ["-m", "torch.distributed.run"]
+    assert cmd[cmd.index("--nproc_per_node") + 1] == "8"
+    assert cmd[-3:-1] == ["bash", "-c"]
+    script = cmd[-1]
+    # rocprofv3 must wrap the ranks, not torchrun: that launch hangs on the collective.
+    assert script.startswith('exec "$TL_ROCPROF" --kernel-trace --output-format csv')
+    assert '-d "$TL_RESULT_DIR/rank_$RANK" -- python _runner.py --op' in script
+
+
+def test_fastest_rank_is_the_one_that_launched_last(tmp_path):
+    # Each rank's measured kernel; the early ranks also count their wait for peers.
+    durations = {0: 100, 1: 5, 2: 50}
+    for rank, dur in durations.items():
+        root = tmp_path / "kernel_discovery" / f"rank_{rank}"
+        root.mkdir(parents=True)
+        _write(
+            root / "kernel_discovery_kernel_trace.csv",
+            ["Dispatch_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp"],
+            [
+                (1, "bitwise_not_kernel_cuda", 0, 1),
+                (2, "cross_device_reduce_2stage", 10, 10 + dur),
+            ],
+        )
+    rank, runtime_ns, csv_path = _fastest_rank(
+        str(tmp_path / "kernel_discovery"), "kernel_discovery", 3, None
+    )
+    assert (rank, runtime_ns) == (1, 5)
+    assert csv_path.endswith("rank_1/kernel_discovery_kernel_trace.csv")

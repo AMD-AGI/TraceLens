@@ -32,7 +32,7 @@ else:
 
 # Test modules searched for ``test_<op>``, in order. Add a module here when a
 # new op family gets its own file.
-MODULES = ("gemm", "moe", "attention", "rmsnorm", "other", "rope")
+MODULES = ("gemm", "moe", "attention", "rmsnorm", "other", "rope", "sglang_collectives")
 
 # Larger than the L2 and on-package cache of the supported GPUs.
 L2_FLUSH_BYTES = 512 * 1024 * 1024
@@ -59,6 +59,7 @@ INT_FLAGS = (
     "prefill_seq_len",
     "n_ctx",
     "ctx_qlen",
+    "world_size",
 )
 STR_FLAGS = (
     "in_dtype",
@@ -108,15 +109,24 @@ def measure(call, num_warmup):
     """
     import torch
 
+    # Multi-rank ops (a collective, one process per GPU): the ranks stay in
+    # lockstep through the collective itself, so no host sync may sit between
+    # the warmup and the measured call. A host sync wakes each rank at a
+    # different time, and the measured collective then spins on late peers.
+    # Buffers are allocated up front for the same reason: a first allocation
+    # would stall one rank's launch queue.
+    multirank = torch.distributed.is_initialized()
+    flush = torch.empty(L2_FLUSH_BYTES, dtype=torch.uint8, device="cuda")
+    marker = torch.zeros(1, dtype=torch.int32, device="cuda")
     for _ in range(num_warmup):
         call()
-    torch.cuda.synchronize()
+    if not multirank:
+        torch.cuda.synchronize()
     print("test: measured iteration...", flush=True)
-    flush = torch.empty(L2_FLUSH_BYTES, dtype=torch.uint8, device="cuda")
     flush.fill_(1)
-    marker = torch.zeros(1, dtype=torch.int32, device="cuda")
     marker.bitwise_not_()
-    torch.cuda.synchronize()
+    if not multirank:
+        torch.cuda.synchronize()
     call()
     torch.cuda.synchronize()
     print("test: done", flush=True)
