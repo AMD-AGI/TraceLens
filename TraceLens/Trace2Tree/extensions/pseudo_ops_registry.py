@@ -10,6 +10,7 @@ import logging
 import re
 
 from .pseudo_ops_utils import normalize_sglang_profiler_op_names
+from .v4_paged_decode_pseudo_ops import stamp_v4_sparse_mla_mode
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +131,6 @@ def apply_pseudo_op_extensions(tree, verbose: bool = False):
         if verbose:
             logger.info("Auto-detected DeepSeek-V4 sparse paged-decode operations")
     if "aiter::mla_sparse_prefill_fp8_asm_fwd" in tree.name2event_uids:
-        from .v4_paged_decode_pseudo_ops import stamp_v4_sparse_mla_mode
-
         extensions.append(("V4_Sparse_MLA_Mode", stamp_v4_sparse_mla_mode))
         if verbose:
             logger.info("Auto-detected DeepSeek-V4 sparse MLA; stamping layer modes")

@@ -1617,61 +1617,76 @@ class mla_decode_v4_asm(InferenceAttention):
 class mla_sparse_prefill_fp8_asm_fwd(mla_decode_v4_asm):
     """Performance model for aiter::mla_sparse_prefill_fp8_asm_fwd.
 
-    Reference implementation: ``aiter/ops/mla_sparse_prefill.py``
-    (``mla_sparse_prefill_fp8_asm_fwd``), kernel ``asm_mla_sparse_prefill.cu``.
+    Reference implementation:
+        aiter/ops/mla_sparse_prefill.py (mla_sparse_prefill_fp8_asm_fwd),
+        kernel csrc/py_itfs_cu/asm_mla_sparse_prefill.cu
+
     DeepSeek-V4 FP8 sparse MLA attention: each query token attends the KV rows
     its CSR index buffers select, from a paged prefix source and a flat extend
     source. The asm kernel exists only for gfx1250 and exactly H == 128 heads;
     other archs and head counts use other aiter ops.
 
-    Expected Input type from trace (slot: dtype):
-        0 q_nope fp8, 1 q_rope bf16, 2 unified_kv_nope fp8, 3 unified_kv_rope
-        bf16, 4 kv_indices_prefix int32, 11 out bf16. The other slots are not
-        read for dtype.
-
-    Signature (index: input/output, shape, meaning):
-        Input Dims[0]  in   q_nope (T, H, row)  NoPE row packs FP8 values with
-                            their E8M0 scales
-        Input Dims[1]  in   q_rope (T, H, RD)
-        Prefix source (paged):
-        Input Dims[2]  in   unified_kv_nope (pages, row)
-        Input Dims[3]  in   unified_kv_rope (pages, RD)
-        Input Dims[4]  in   kv_indices_prefix (nnz_prefix,)
-        Input Dims[5]  in   kv_indptr_prefix (T + 1,)
-        Extend source (flat):
-        Input Dims[6]  in   kv_nope (tokens, row)
-        Input Dims[7]  in   kv_rope (tokens, RD)
-        Input Dims[8]  in   kv_indices_extend (nnz_extend,)
-        Input Dims[9]  in   kv_indptr_extend (T + 1,)
-        Input Dims[10] in   attn_sink (H,)
-        Input Dims[11] out  out (T, H, D)
-        Input Dims[12] in   softmax_scale (scalar, not used by the model)
+    Signature:
+        def mla_sparse_prefill_fp8_asm_fwd(
+            q_nope: torch.Tensor,  # [0] input, fp8 [T, H, row]; the row packs the FP8 values with their E8M0 scales
+            q_rope: torch.Tensor,  # [1] input, bf16 [T, H, RD]
+            unified_kv_nope: torch.Tensor,  # [2] input, fp8 [pages, row], prefix source (paged)
+            unified_kv_rope: torch.Tensor,  # [3] input, bf16 [pages, RD], prefix source (paged)
+            kv_indices_prefix: torch.Tensor,  # [4] input, int32 [nnz_prefix]
+            kv_indptr_prefix: torch.Tensor,  # [5] input, int32 [T + 1]
+            kv_nope: torch.Tensor,  # [6] input, fp8 [tokens, row], extend source (flat)
+            kv_rope: torch.Tensor,  # [7] input, bf16 [tokens, RD], extend source (flat)
+            kv_indices_extend: torch.Tensor,  # [8] input, int32 [nnz_extend]
+            kv_indptr_extend: torch.Tensor,  # [9] input, int32 [T + 1]
+            attn_sink: torch.Tensor,  # [10] input, fp32 [H]
+            out: torch.Tensor,  # [11] output, bf16 [T, H, D]
+            softmax_scale: float,  # [12] scalar, not used by the model
+        ) -> None
 
     Options:
-        Prefill: no decode sq/sk step annotation and a non-empty extend index
-        (``Input Dims[8]``). Attended rows N_KV are the prefix index length
-        (``Input Dims[4]``) plus the extend index length (``Input Dims[8]``).
-        Decode: the index buffers are sized for the largest CUDA-graph batch, so
-        N_KV comes from the decode sq/sk step annotation: per live request
-        ``min(ctx, window)`` plus ``min(ctx / 4, index_topk)`` compressed rows
-        for CSA or ``ctx / 128`` for HCA. The annotation carries only sums, so
-        the mean context is used: exact when the requests have equal lengths.
-        The layer mode (CSA, HCA, SWA) is stamped from its compress kernels by
-        ``stamp_v4_sparse_mla_mode``, which runs only when the report enables
-        pseudo ops (``--enable_pseudo_ops``; the config route turns it on).
-        Without the stamp, decode rows are no-perf.
-        Any other step, or a missing dim or dtype, is no-perf.
+        Shape variants: prefill and decode; this model covers both.
+            Prefill: no decode sq/sk step annotation and a non-empty extend
+            index (Input Dims[8]). Attended rows N_KV are the prefix index
+            length (Input Dims[4]) plus the extend index length (Input Dims[8]).
+            Decode: the index buffers are sized for the largest CUDA-graph
+            batch, so N_KV comes from the decode sq/sk step annotation: per
+            live request min(ctx, window) plus min(ctx / 4, index_topk)
+            compressed rows for CSA or ctx / 128 for HCA. The annotation carries
+            only sums, so the mean context is used: exact when the requests
+            have equal lengths. The layer mode (CSA, HCA, SWA) is stamped from
+            its compress kernels by stamp_v4_sparse_mla_mode, which runs only
+            when the report enables pseudo ops (--enable_pseudo_ops; the config
+            route turns it on). Without the stamp, decode rows are no-perf.
+            Any other step, or a missing dim or dtype, is no-perf.
+        Allowed values: H == 128 (the kernel's head count).
+        Dtypes: q_nope, unified_kv_nope and kv_nope are Float8_e4m3fn or
+            Float8_e4m3fnuz (the model reads the bytes per element from the
+            dtype; both count 1 byte); q_rope, kv_rope and out are BFloat16;
+            the index and indptr buffers are int32; attn_sink is float32.
 
-    FLOPs: ``2 * H * N_KV * (d_qk + d_v)``, QK and PV per attended row, with
-    d_qk = d_v = D (the output's head dim, 512). The NoPE row width plus RoPE
-    is not the head dim, because the row packs its values with their scales.
-    Inherited from ``InferenceAttention``.
+    Expected Input Dims from trace:
+        [(T, H, row), (T, H, RD), (pages, row), (pages, RD), (nnz_prefix,),
+         (T + 1,), (tokens, row), (tokens, RD), (nnz_extend,), (T + 1,), (H,),
+         (T, H, D), ()]
 
-    Bytes (stored shape x stored dtype; the page pool is not read):
-        read  q_nope + q_rope = T * H * (row * bpe_q + RD * bpe_rope)
-        read  KV rows         = N_KV * (row * bpe_kv + RD * bpe_kvrope + bpe_index)
-        read  indptr + sink   = (len(Dims[5]) + len(Dims[9]) + H) * 4
-        write out             = T * H * D * bpe_out
+    Expected Input type from trace:
+        [Float8_e4m3fn, BFloat16, Float8_e4m3fn, BFloat16, int, int,
+         Float8_e4m3fn, BFloat16, int, int, float, BFloat16, Scalar]
+        Slots 0, 2, 6 may be Float8_e4m3fnuz.
+
+    Roofline -- FLOPs:
+        2 * H * N_KV * (d_qk + d_v), with d_qk = d_v = D (the output's head
+        dim, 512). Inherited from InferenceAttention.
+        Counts: QK and PV per attended row. Leaves out: softmax and the
+        attn_sink term. The NoPE row width plus RoPE is not the head dim,
+        because the row packs its values with their scales.
+
+    Roofline -- bytes moved (stored shape x stored dtype; the page pool is not read):
+        bytes_read_q      = T * H * (row * bpe_q + RD * bpe_rope)
+        bytes_read_kv     = N_KV * (row * bpe_kv + RD * bpe_kvrope + bpe_index)
+        bytes_read_meta   = (len(Dims[5]) + len(Dims[9]) + H) * 4   # indptr + attn_sink
+        bytes_write_out   = T * H * D * bpe_out
+        Total             = bytes_read_q + bytes_read_kv + bytes_read_meta + bytes_write_out
     """
 
     @staticmethod
