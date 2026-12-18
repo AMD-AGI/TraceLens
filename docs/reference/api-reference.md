@@ -118,6 +118,22 @@ trace).
 | `--gpu_arch_json_path` / `--gpu_arch_platform` | None | GPU architecture JSON file, or a bundled platform name such as `MI300X`. Mutually exclusive. |
 | `--enable-origami-gemm` | off | Add `Origami` GEMM times when a GPU arch is given. |
 
+### TraceLens_generate_trace_diff_jax
+
+Compare two JAX XPlane traces op by op, on the same or on different hardware
+vendors. Requires the `[jax]` extra (`pip install 'TraceLens[jax]'`); without it
+the command exits with an install hint. See
+[Compare two JAX traces](../how-to/compare-traces.md#compare-two-jax-traces).
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--baseline_xplane_path` | required | Baseline JAX `xplane.pb`. |
+| `--variant_xplane_path` | required | Variant JAX `xplane.pb`. |
+| `--output_dir` | `jax_trace_diff` | Directory for the diff files. |
+| `--module` | busiest module | HLO module to compare, for example `jit_train_step`. |
+| `--device` | first device | Device (trace pid) to compare. |
+| `--step` | median duration | Index of the module execution to compare. |
+
 ### TraceLens_generate_perf_report_rocprof
 
 Generate a report from a rocprofv3 `*_results.json` trace.
@@ -302,6 +318,7 @@ example notebook under `examples/`.
 | `NcclAnalyser` | Multi-rank collective latency/bandwidth/skew analysis. | [Analyze collectives with NcclAnalyser](../how-to/nccl-analysis.md), [`nccl_analyser_example.ipynb`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/nccl_analyser_example.ipynb) |
 | `IdleTimeAnalyser` | Break down GPU idle gaps by cause (CPU ops, runtime calls, launch overhead, sync drain). | [Analyze GPU idle time](../how-to/analyze-idle-time.md), [Idle time sheet reference](./idle-time-columns.md) |
 | `TraceDiff` | Morphological comparison of two trace trees. | [Compare two traces](../how-to/compare-traces.md), [`trace_diff_example.ipynb`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/trace_diff_example.ipynb) |
+| `JaxTraceDiff` | Op-level comparison of two JAX traces, including across hardware vendors. | [Compare two JAX traces](../how-to/compare-traces.md#compare-two-jax-traces) |
 | `EventReplay` | Extract and replay isolated operations. | [Replay a single operation](../how-to/event-replay.md), [`event_replayer_example.ipynb`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/event_replayer_example.ipynb) |
 | `TraceFusion` | Merge multi-rank traces for Perfetto visualization. | [Fuse multi-rank traces](../how-to/trace-fusion.md), [`trace_fusion_example.py`](https://github.com/AMD-AGI/TraceLens/blob/main/examples/trace_fusion_example.py) |
 | `Reporting` | The report generators behind the CLI tools; importable to return pandas data frames. | [Generate a PyTorch performance report](../how-to/generate-perf-report-pytorch.md) |
