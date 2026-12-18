@@ -8936,6 +8936,51 @@ class TestFlashDSv41PseudoOps:
         create_pseudo_ops_sglang_sparse_decode(tree)
         assert self._sparse_pseudos(tree) == []
 
+    def test_sglang_sparse_decode_nested_owners_get_one_pseudo_op(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # pa_decode_sparse() calls _pa_decode_sparse_gfx950_gluon(): both match the
+        # owner pattern, and wrapping both would put the same kernels under two
+        # pseudo ops.
+        for extra, mode in (
+            ((), "swa"),
+            (("fused_compress_attn_kernel",), "csa"),
+            (("hca_compress_forward_kernel",), "hca"),
+        ):
+            attn = self._evt("aiter::v4_attention_with_output", cat="cpu_op")
+            outer = self._evt(
+                "aiter/ops/triton/attention/pa_decode_sparse.py(10): pa_decode_sparse"
+            )
+            inner = self._evt(self._SPARSE_OWNER)
+            launcher = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+            partial = self._evt(self._SWA_KERNEL, cat="kernel")
+            others = [self._evt(n, cat="kernel") for n in extra]
+            tree = self._make_tree([attn, outer, inner, launcher, partial, *others])
+            attn["children"] = [outer["UID"]]
+            outer["parent"] = attn["UID"]
+            outer["children"] = [inner["UID"]]
+            inner["parent"] = outer["UID"]
+            inner["children"] = [launcher["UID"]]
+            launcher["parent"] = inner["UID"]
+            launcher["children"] = [partial["UID"]]
+            partial["parent"] = launcher["UID"]
+            for e in (outer, inner):
+                e["gpu_events"] = [partial["UID"]]
+            attn["gpu_events"] = [partial["UID"]] + [o["UID"] for o in others]
+
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert self._sparse_pseudos(tree) == [f"pseudo_v4_paged_decode_{mode}"]
+            pseudo = tree.get_UID2event(outer["children"][0])
+            assert pseudo["name"] == f"pseudo_v4_paged_decode_{mode}"
+            assert pseudo["children"] == [inner["UID"]]  # nest kept under one wrapper
+            assert inner["parent"] == pseudo["UID"]
+            # Re-running adds nothing (the inner owner sits under the wrapper).
+            before = len(tree.events)
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert len(tree.events) == before
+
     def test_sglang_sparse_decode_modes_and_edges(self):
         from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
             create_pseudo_ops_sglang_sparse_decode,

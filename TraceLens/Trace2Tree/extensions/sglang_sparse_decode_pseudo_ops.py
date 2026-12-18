@@ -89,9 +89,24 @@ def _find_owners(trace_tree):
         if SPARSE_OWNER_RE.search(e.get("name", ""))
         or FLASH_MLA_OWNER_RE.search(e.get("name", ""))
     ]
-    if sparse_first:
-        return sparse_first
-    return matched
+    return _outermost(trace_tree, sparse_first or matched)
+
+
+def _outermost(trace_tree, owners):
+    """Drop owners nested inside another owner.
+
+    ``inject_pseudo_op_wrap_children`` wraps a whole subtree, so wrapping both an
+    owner and the owner it calls would give two pseudo ops over the same kernels.
+    """
+    owner_uids = {e.get("UID") for e in owners}
+    kept = []
+    for owner in owners:
+        cur = trace_tree.get_parent_event(owner)
+        while cur is not None and cur.get("UID") not in owner_uids:
+            cur = trace_tree.get_parent_event(cur)
+        if cur is None:
+            kept.append(owner)
+    return kept
 
 
 def _safe_int(value, default=None):
