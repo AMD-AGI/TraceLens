@@ -11,6 +11,12 @@ Flash SGLang launches `_pa_decode_sparse_*` (and optional
 `aiter/.../pa_decode_sparse.py` / `aiter_sparse_decode_reduce.py`, not under
 ATOM `sparse_attn_v4_paged_decode`. This injector bridges those owners to the
 mode-specific V4 paged-decode pseudo ops already modeled on main.
+
+The mode (SWA / CSA / HCA) is read from the kernels of the enclosing
+``aiter::v4_attention_with_output`` op, using the same helpers as the ATOM
+injector in ``v4_paged_decode_pseudo_ops``. The sparse-decode kernels do not
+carry the mode in their names, so an owner with no such ancestor is skipped
+rather than assumed to be SWA.
 """
 
 import os
@@ -18,6 +24,12 @@ import re
 import logging
 
 from .pseudo_ops_utils import inject_pseudo_op_wrap_children
+from .v4_paged_decode_pseudo_ops import (
+    V4_ATTN_OP_NAME,
+    _detect_v4_mode,
+    _find_v4_attn_ancestor,
+    _kernel_names_under,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,15 +44,13 @@ FLASH_MLA_OWNER_RE = re.compile(
     r"hip_flash_mla\.py\(\d+\):\s*aiter_sparse_decode_fwd\b"
 )
 
-PARTIAL_KERNEL = "_pa_decode_sparse_"
-REDUCE_KERNEL = "_aiter_sparse_decode_reduce"
-
 
 def create_pseudo_ops_sglang_sparse_decode(trace_tree):
     """Inject pseudo_v4_paged_decode_{mode} under each sparse-decode owner.
 
-    Mode comes from kernel-name heuristics (swa/csa/hca); no model-name
-    branching. Optional ``TL_TP`` stamps tensor-parallel width when set.
+    Mode (swa/csa/hca) comes from the enclosing v4_attention_with_output's
+    kernels; no model-name branching. Optional ``TL_TP`` stamps
+    tensor-parallel width when set.
     """
     owners = _find_owners(trace_tree)
     if not owners:
@@ -84,35 +94,6 @@ def _find_owners(trace_tree):
     return matched
 
 
-def _kernel_names_under(trace_tree, evt):
-    names = []
-    for uid in evt.get("gpu_events", []):
-        kevt = trace_tree.get_UID2event(uid)
-        if kevt is not None:
-            names.append(kevt.get("name", ""))
-    # Also scan children launchers for Synthetic Op naming.
-    stack = list(evt.get("children") or [])
-    while stack:
-        uid = stack.pop()
-        child = trace_tree.get_UID2event(uid)
-        if child is None:
-            continue
-        n = child.get("name") or ""
-        if PARTIAL_KERNEL in n or REDUCE_KERNEL in n:
-            names.append(n)
-        stack.extend(child.get("children") or [])
-    return names
-
-
-def _detect_mode(kernel_names):
-    joined = " ".join(kernel_names).lower()
-    if "hca" in joined:
-        return "hca"
-    if "csa" in joined or "compress" in joined:
-        return "csa"
-    return "swa"
-
-
 def _safe_int(value, default=None):
     try:
         return int(value)
@@ -134,8 +115,23 @@ def _inject_owner(trace_tree, owner, tp, call_idx):
         if child and str(child.get("name", "")).startswith("pseudo_v4_paged_decode_"):
             return
 
-    kernel_names = _kernel_names_under(trace_tree, owner)
-    mode = _detect_mode(kernel_names)
+    v4_attn_evt = _find_v4_attn_ancestor(trace_tree, owner)
+    if v4_attn_evt is None:
+        logger.warning(
+            "No %s ancestor for sparse-decode owner UID %s; skip (mode unknown)",
+            V4_ATTN_OP_NAME,
+            owner.get("UID"),
+        )
+        return
+    kernel_names = _kernel_names_under(trace_tree, v4_attn_evt)
+    if not kernel_names:
+        logger.warning(
+            "No GPU kernels under %s UID %s; skip (mode unknown)",
+            V4_ATTN_OP_NAME,
+            v4_attn_evt.get("UID"),
+        )
+        return
+    mode = _detect_v4_mode(kernel_names)
     # Stamp mode/tp only — paged-decode models use their own geometry defaults
     # when v4_model_name is absent (no TL_MODEL / DeepSeek name branching here).
     extra_args = {

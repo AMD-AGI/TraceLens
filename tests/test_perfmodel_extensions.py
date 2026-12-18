@@ -8849,38 +8849,92 @@ class TestFlashDSv41PseudoOps:
         base.update(extra)
         return base
 
+    _SPARSE_OWNER = "aiter/ops/triton/attention/pa_decode_sparse.py(458): _pa_decode_sparse_gfx950_gluon"
+    _SWA_KERNEL = "_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_1_UNIFORM_0_MAIN_IS_FP8_1"
+
+    def _sparse_decode_tree(
+        self, extra_kernels=(), owner_name=None, with_ancestor=True, attn_kernels=True
+    ):
+        """An SGLang sparse-decode owner nested under v4_attention_with_output.
+
+        The sparse-decode kernel is the same for every mode; the mode lives in
+        the *other* kernels the enclosing attention op launches.
+        """
+        owner = self._evt(owner_name or self._SPARSE_OWNER)
+        launcher = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
+        partial = self._evt(self._SWA_KERNEL, cat="kernel", args={"correlation": 1})
+        extras = [self._evt(n, cat="kernel") for n in extra_kernels]
+        attn = self._evt("aiter::v4_attention_with_output", cat="cpu_op")
+        tree = self._make_tree([attn, owner, launcher, partial, *extras])
+        owner["children"] = [launcher["UID"]]
+        launcher["parent"] = owner["UID"]
+        launcher["children"] = [partial["UID"]]
+        partial["parent"] = launcher["UID"]
+        owner["gpu_events"] = [partial["UID"]]
+        if with_ancestor:
+            attn["children"] = [owner["UID"]]
+            owner["parent"] = attn["UID"]
+            if attn_kernels:
+                attn["gpu_events"] = [partial["UID"]] + [e["UID"] for e in extras]
+        return tree, owner
+
+    @staticmethod
+    def _sparse_pseudos(tree):
+        return [
+            e["name"]
+            for e in tree.events
+            if str(e.get("name", "")).startswith("pseudo_v4_paged_decode_")
+        ]
+
     def test_sglang_sparse_decode_single_owner(self):
         from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
             create_pseudo_ops_sglang_sparse_decode,
         )
 
-        owner = self._evt(
-            "aiter/ops/triton/attention/pa_decode_sparse.py(458): _pa_decode_sparse_gfx950_gluon",
-        )
-        launcher = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
-        kernel = self._evt(
-            "hipModuleLaunchKernel->_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_1_UNIFORM_0_MAIN_IS_FP8_1 (Synthetic Op)",
-            cat="kernel",
-            args={"correlation": 1},
-        )
-        tree = self._make_tree([owner, launcher, kernel])
-        owner["children"] = [launcher["UID"]]
-        launcher["parent"] = owner["UID"]
-        launcher["children"] = [kernel["UID"]]
-        kernel["parent"] = launcher["UID"]
-        owner["gpu_events"] = [kernel["UID"]]
+        tree, _ = self._sparse_decode_tree()
         create_pseudo_ops_sglang_sparse_decode(tree)
-        pseudos = [
-            e
-            for e in tree.events
-            if str(e.get("name", "")).startswith("pseudo_v4_paged_decode_")
-        ]
-        assert len(pseudos) == 1
-        assert pseudos[0]["name"] == "pseudo_v4_paged_decode_swa"
+        assert self._sparse_pseudos(tree) == ["pseudo_v4_paged_decode_swa"]
         # Idempotent: already-injected sole child is skipped.
         before = len(tree.events)
         create_pseudo_ops_sglang_sparse_decode(tree)
         assert len(tree.events) == before
+
+    def test_sglang_sparse_decode_mode_from_enclosing_attention(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # Same sparse-decode kernel in every case; mode comes from the sibling
+        # kernels of the enclosing aiter::v4_attention_with_output.
+        for extra, mode in (
+            ((), "swa"),
+            (("fused_compress_attn_kernel", "_update_compressor_states_kernel"), "csa"),
+            (("hca_compress_forward_kernel", "hca_norm_rope_scatter_kernel"), "hca"),
+        ):
+            tree, owner = self._sparse_decode_tree(extra)
+            create_pseudo_ops_sglang_sparse_decode(tree)
+            assert self._sparse_pseudos(tree) == [f"pseudo_v4_paged_decode_{mode}"]
+            donor = next(
+                e
+                for e in tree.events
+                if e["name"].startswith("pseudo_v4_paged_decode_")
+            )
+            assert donor["args"]["v4_mode"] == mode
+
+    def test_sglang_sparse_decode_skips_without_attention_ancestor(self):
+        from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
+            create_pseudo_ops_sglang_sparse_decode,
+        )
+
+        # No aiter::v4_attention_with_output ancestor: mode is unknowable, so no
+        # pseudo op is injected (it must not default to swa).
+        tree, _ = self._sparse_decode_tree(with_ancestor=False)
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == []
+        # Ancestor present but it launched no GPU kernels: also skipped.
+        tree, _ = self._sparse_decode_tree(attn_kernels=False)
+        create_pseudo_ops_sglang_sparse_decode(tree)
+        assert self._sparse_pseudos(tree) == []
 
     def test_sglang_sparse_decode_modes_and_edges(self):
         from TraceLens.Trace2Tree.extensions.sglang_sparse_decode_pseudo_ops import (
@@ -8893,33 +8947,11 @@ class TestFlashDSv41PseudoOps:
         create_pseudo_ops_sglang_sparse_decode(empty)
 
         # Reduce-only owner when no sparse owner is present.
-        reduce_owner = self._evt(
-            "aiter/ops/triton/attention/aiter_sparse_decode_reduce.py(12): aiter_sparse_split_reduce",
+        tree, _ = self._sparse_decode_tree(
+            owner_name="aiter/ops/triton/attention/aiter_sparse_decode_reduce.py(12): aiter_sparse_split_reduce",
         )
-        launch = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
-        tree = self._make_tree([reduce_owner, launch])
-        reduce_owner["children"] = [launch["UID"]]
-        launch["parent"] = reduce_owner["UID"]
         create_pseudo_ops_sglang_sparse_decode(tree)
-        assert any(e.get("name") == "pseudo_v4_paged_decode_swa" for e in tree.events)
-
-        # HCA / CSA mode detection from kernel names.
-        for mark, mode in (("HCA", "hca"), ("compress_csa", "csa")):
-            owner = self._evt(
-                "aiter/ops/triton/attention/pa_decode_sparse.py(10): pa_decode_sparse",
-            )
-            kern = self._evt(
-                f"hipModuleLaunchKernel->_pa_decode_sparse_{mark}_MAIN (Synthetic Op)",
-                cat="kernel",
-            )
-            t = self._make_tree([owner, kern])
-            owner["children"] = [kern["UID"]]
-            kern["parent"] = owner["UID"]
-            owner["gpu_events"] = [kern["UID"]]
-            create_pseudo_ops_sglang_sparse_decode(t)
-            assert any(
-                e.get("name") == f"pseudo_v4_paged_decode_{mode}" for e in t.events
-            )
+        assert self._sparse_pseudos(tree) == ["pseudo_v4_paged_decode_swa"]
 
         # Owner with no children/gpu_events is skipped.
         barren = self._evt(
@@ -8927,19 +8959,12 @@ class TestFlashDSv41PseudoOps:
         )
         t2 = self._make_tree([barren])
         create_pseudo_ops_sglang_sparse_decode(t2)
-        assert not any(
-            str(e.get("name", "")).startswith("pseudo_v4_paged_decode_")
-            for e in t2.events
-        )
+        assert self._sparse_pseudos(t2) == []
 
         # Bad TL_TP falls back via _safe_int.
-        owner = self._evt(
-            "sglang/kernels/hip_flash_mla.py(9): aiter_sparse_decode_fwd",
+        t3, _ = self._sparse_decode_tree(
+            owner_name="sglang/kernels/hip_flash_mla.py(9): aiter_sparse_decode_fwd",
         )
-        child = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
-        t3 = self._make_tree([owner, child])
-        owner["children"] = [child["UID"]]
-        child["parent"] = owner["UID"]
         old = os.environ.get("TL_TP")
         os.environ["TL_TP"] = "not-an-int"
         try:
@@ -8949,25 +8974,7 @@ class TestFlashDSv41PseudoOps:
                 os.environ.pop("TL_TP", None)
             else:
                 os.environ["TL_TP"] = old
-        assert any(
-            str(e.get("name", "")).startswith("pseudo_v4_paged_decode_")
-            for e in t3.events
-        )
-
-        # Direct unit coverage for dangling child UID in kernel-name walk.
-        from TraceLens.Trace2Tree.extensions import (
-            sglang_sparse_decode_pseudo_ops as sparse_mod,
-        )
-
-        owner2 = self._evt(
-            "aiter/ops/triton/attention/pa_decode_sparse.py(2): pa_decode_sparse",
-        )
-        child2 = self._evt("hipModuleLaunchKernel", cat="cuda_runtime")
-        t4 = self._make_tree([owner2, child2])
-        owner2["children"] = [child2["UID"], 424242]
-        child2["parent"] = owner2["UID"]
-        names = sparse_mod._kernel_names_under(t4, owner2)
-        assert isinstance(names, list)
+        assert self._sparse_pseudos(t3) == ["pseudo_v4_paged_decode_swa"]
 
     def test_sglang_flash_misc_and_moe_injectors(self):
         from TraceLens.Trace2Tree.extensions.sglang_flash_misc_pseudo_ops import (
