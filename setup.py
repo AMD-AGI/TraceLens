@@ -114,9 +114,8 @@ def _extras_require():
         "jax": [
             "xprof==2.23.2",  # Current release; still writes HLO sidecars.
             "protobuf>=6.33.5",  # Minimum pulled in with xprof; protobuf 7 works.
-            # Reads HLO op_name scopes for TraceLens_generate_trace_diff_jax. Only
-            # validated with jaxlib 0.12.1; without it the diff still runs, matching
-            # ops by signature alone.
+            # Reads HLO metadata (op_name scopes and schedules) for JAX trace diffs.
+            # Validated with jaxlib 0.12.1.
             "jaxlib",
         ],
         "comparative": [

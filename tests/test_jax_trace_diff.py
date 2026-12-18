@@ -168,14 +168,15 @@ def test_find_hlo_proto_prefers_the_program_id(tmp_path):
     assert scopes_mod.find_hlo_proto(str(xplane), "jit_other") is None
 
 
-def test_read_hlo_op_scopes_degrades_to_empty_when_unreadable(tmp_path, caplog):
+def test_read_hlo_text_raises_when_unreadable(tmp_path):
+    scopes_mod.read_hlo_text.cache_clear()
     scopes_mod.read_hlo_op_scopes.cache_clear()
-    with caplog.at_level("WARNING"):
-        assert scopes_mod.read_hlo_op_scopes(str(tmp_path / "missing.pb")) == {}
-    assert "Could not read HLO op scopes" in caplog.text
+    with pytest.raises(FileNotFoundError):
+        scopes_mod.read_hlo_op_scopes(str(tmp_path / "missing.pb"))
 
 
 def test_read_hlo_op_scopes_decodes_module_with_jaxlib(tmp_path):
+    scopes_mod.read_hlo_text.cache_clear()
     scopes_mod.read_hlo_op_scopes.cache_clear()
     proto = tmp_path / "m.hlo_proto.pb"
     proto.write_bytes(_varint(1 << 3 | 2) + _varint(3) + b"abc")
@@ -338,7 +339,7 @@ def test_collect_folds_attributed_kernels_and_keeps_unattributed_separate():
     ]
     with patch.object(opx, "find_hlo_proto", return_value="/x.pb"), patch.object(
         opx, "read_hlo_op_scopes", return_value={"custom-call.1": GEMM_SCOPE}
-    ):
+    ), patch.object(opx, "read_hlo_schedule", return_value=None):
         ops, sel = opx.collect_op_executions(
             analyzer(events, pb="/t.xplane.pb"), module="jit_m", device=1
         )
@@ -533,7 +534,7 @@ def _diff(baseline_events, variant_events, **kwargs):
     }
     with patch.object(opx, "find_hlo_proto", return_value="/x.pb"), patch.object(
         opx, "read_hlo_op_scopes", return_value=scopes
-    ):
+    ), patch.object(opx, "read_hlo_schedule", return_value=None):
         diff = JaxTraceDiff(
             analyzer(baseline_events, pb="/b.xplane.pb"),
             analyzer(variant_events, pb="/v.xplane.pb"),
@@ -607,7 +608,7 @@ def test_scope_rollup_rows_report_which_side_has_the_scope():
     }
     with patch.object(opx, "find_hlo_proto", return_value="/x.pb"), patch.object(
         opx, "read_hlo_op_scopes", return_value=scopes
-    ):
+    ), patch.object(opx, "read_hlo_schedule", return_value=None):
         diff = JaxTraceDiff(analyzer(baseline, "/b.pb"), analyzer(variant, "/v.pb"))
     diff.generate_tracediff_report()
     regions = diff.diff_stats_df[diff.diff_stats_df.row_type == jax_report.ROW_REGION]

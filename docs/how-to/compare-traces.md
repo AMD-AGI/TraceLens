@@ -214,8 +214,7 @@ Install the `jax` extra, which provides the XPlane converter (`xprof`) and
 pip install 'TraceLens[jax]'
 ```
 
-The `TraceLens_generate_trace_diff_jax` command is only usable with this extra.
-Without `jaxlib`, the SDK still runs but matches ops by signature only.
+The `TraceLens_generate_trace_diff_jax` command requires this extra.
 
 ### Run the comparison
 

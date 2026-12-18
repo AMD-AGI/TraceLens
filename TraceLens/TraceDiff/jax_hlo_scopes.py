@@ -17,12 +17,9 @@ xprof's text dump of the HLO drops this metadata, so it is read from the dumped
 
 import functools
 import glob
-import logging
 import os
 import re
 from typing import Dict, Optional
-
-logger = logging.getLogger(__name__)
 
 _OP_LINE = re.compile(r"\s*(?:ROOT\s+)?%(?P<name>\S+)\s+=\s")
 _OP_NAME = re.compile(r'op_name="(?P<scope>[^"]*)"')
@@ -111,21 +108,14 @@ def parse_op_scopes(hlo_text: str) -> Dict[str, str]:
 
 
 @functools.lru_cache(maxsize=16)
-def read_hlo_op_scopes(hlo_proto_path: str) -> Dict[str, str]:
-    """Scope path of every HLO instruction in ``hlo_proto_path``.
+def read_hlo_text(hlo_proto_path: str) -> str:
+    """Decode a dumped ``.hlo_proto.pb`` to HLO text with metadata via ``jaxlib``."""
+    with open(hlo_proto_path, "rb") as f:
+        module_bytes = hlo_module_bytes(f.read())
+    return _hlo_text_with_metadata(module_bytes)
 
-    Returns an empty dict (and logs why) when ``jaxlib`` is unavailable or cannot
-    decode the proto, so callers fall back to matching on op signatures only.
-    """
-    try:
-        with open(hlo_proto_path, "rb") as f:
-            module_bytes = hlo_module_bytes(f.read())
-        return parse_op_scopes(_hlo_text_with_metadata(module_bytes))
-    except (ImportError, AttributeError, ValueError, OSError, RuntimeError) as e:
-        logger.warning(
-            "Could not read HLO op scopes from %s (%s). Ops will be matched by "
-            "signature only; install jaxlib via TraceLens[jax] for scope matching.",
-            hlo_proto_path,
-            e,
-        )
-        return {}
+
+@functools.lru_cache(maxsize=16)
+def read_hlo_op_scopes(hlo_proto_path: str) -> Dict[str, str]:
+    """Scope path of every HLO instruction in ``hlo_proto_path``."""
+    return parse_op_scopes(read_hlo_text(hlo_proto_path))

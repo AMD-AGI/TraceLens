@@ -150,16 +150,27 @@ def test_launches_kernel_excludes_trivial_done_and_unmodelled_custom_calls():
     assert not HloInstruction("c", "custom-call", "main", 4, "f32[]").launches_kernel
 
 
-def test_read_hlo_schedule_parses_the_text_of_the_dumped_program(tmp_path):
+def test_read_hlo_schedule_shares_cached_hlo_read_with_scopes(tmp_path):
+    from TraceLens.TraceDiff import jax_hlo_scopes as scopes_mod
+
     proto = tmp_path / "jit_m(7).hlo_proto.pb"
     proto.write_bytes(b"proto")
+    scopes_mod.read_hlo_text.cache_clear()
+    scopes_mod.read_hlo_op_scopes.cache_clear()
     sched_mod.read_hlo_schedule.cache_clear()
     with patch.object(
-        sched_mod, "hlo_module_bytes", return_value=b"module"
-    ), patch.object(sched_mod, "_hlo_text_with_metadata", return_value=ENTRY_HLO):
+        scopes_mod, "hlo_module_bytes", return_value=b"module"
+    ), patch.object(
+        scopes_mod, "_hlo_text_with_metadata", return_value=ENTRY_HLO
+    ) as decode:
+        scopes = scopes_mod.read_hlo_op_scopes(str(proto))
         read = sched_mod.read_hlo_schedule(str(proto))
+    decode.assert_called_once_with(b"module")
+    assert scopes["custom-call.1"] == "jit(s)/dot_general"
     assert read.entry == "main.1"
     assert "custom-call.1" in read.instructions
+    scopes_mod.read_hlo_text.cache_clear()
+    scopes_mod.read_hlo_op_scopes.cache_clear()
     sched_mod.read_hlo_schedule.cache_clear()
 
 

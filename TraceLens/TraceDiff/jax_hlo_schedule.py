@@ -12,19 +12,15 @@ events from the same program can be placed in that order, which is what lets
 kernels that carry no HLO metadata (inside command buffers) be matched to the
 instruction they came from.
 
-Parsing needs ``jaxlib`` (the ``[jax]`` extra). Without it, :func:`read_hlo_schedule`
-returns None and callers keep the trace's own metadata only.
+Parsing requires ``jaxlib`` (the ``[jax]`` extra).
 """
 
 import functools
-import logging
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .jax_hlo_scopes import _hlo_text_with_metadata, hlo_module_bytes
-
-logger = logging.getLogger(__name__)
+from .jax_hlo_scopes import read_hlo_text
 
 _COMPUTATION = re.compile(r"(?:ENTRY\s+)?%?(?P<name>[\w.\-]+)\s*\(")
 _INSTRUCTION = re.compile(
@@ -200,17 +196,9 @@ def _is_kernel_target(target: str) -> bool:
 
 
 @functools.lru_cache(maxsize=8)
-def read_hlo_schedule(hlo_proto_path: str) -> Optional[HloSchedule]:
-    """Schedule of the program in a dumped ``.hlo_proto.pb``; None without jaxlib."""
-    try:
-        with open(hlo_proto_path, "rb") as f:
-            module_bytes = hlo_module_bytes(f.read())
-        return parse_schedule(_hlo_text_with_metadata(module_bytes))
-    except (ImportError, AttributeError, ValueError, OSError, RuntimeError) as e:
-        logger.warning(
-            "Could not read the HLO schedule from %s (%s).", hlo_proto_path, e
-        )
-        return None
+def read_hlo_schedule(hlo_proto_path: str) -> HloSchedule:
+    """Schedule of the program in a dumped ``.hlo_proto.pb``."""
+    return parse_schedule(read_hlo_text(hlo_proto_path))
 
 
 def instructions_named(
