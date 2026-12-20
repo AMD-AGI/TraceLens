@@ -411,8 +411,8 @@ class NcclAnalyser:
         if include_count:
             agg_dict["collective_id"] = "count"
 
-        # Group and aggregate
-        summary_df = df.groupby(group_by_cols).agg(agg_dict)
+        # Missing metadata does not invalidate recorded durations or operation counts.
+        summary_df = df.groupby(group_by_cols, dropna=False).agg(agg_dict)
 
         # Flatten the multi-index columns
         summary_df.columns = [
