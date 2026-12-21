@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import torch
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 
 _log = logging.getLogger(__name__)
 
@@ -58,8 +58,11 @@ _STYLE_EFFECTS: dict[str, tuple[str, str, str]] = {
     "mla_kv_a_proj": ("output features", "sharded output", "tp"),
 }
 
-_TP_WIDTH_KEYS = {"intermediate_size", "moe_intermediate_size"}
-_EP_COUNT_KEYS = ("num_experts", "num_local_experts", "n_routed_experts")
+_TP_WIDTH_KEYS = {
+    TraceConstants.INTERMEDIATE_SIZE,
+    TraceConstants.MOE_INTERMEDIATE_SIZE,
+}
+_EP_COUNT_KEYS = TraceConstants.keys(TraceConstants.NUM_EXPERTS)
 _PLAN_FIELDS = {
     "base_model_tp_plan": "tp",
     "base_model_pp_plan": "pp",
@@ -1070,6 +1073,9 @@ def _is_activation_dtype(dtype: str | None) -> bool:
 def _dtype_bytes(dtype: str | None) -> int | None:
     """Bytes per element, read from the real ``torch.dtype`` -- never a hand-kept
     table of numbers that can drift from what the installed torch build does."""
+    # Importing ModelUtils must not require torch.
+    import torch
+
     if not dtype:
         return None
     key = dtype.lower()
@@ -1862,10 +1868,13 @@ def _apply_tied_embedding(groups: list[ClassPlans], raw: dict[str, Any]) -> None
 
 
 def _tied(raw: dict[str, Any]) -> bool:
-    if raw.get("tie_word_embeddings") is True:
+    if TraceConstants(raw).read(TraceConstants.TIE_WORD_EMBEDDINGS) is True:
         return True
     for value in raw.values():
-        if isinstance(value, dict) and value.get("tie_word_embeddings") is True:
+        if (
+            isinstance(value, dict)
+            and TraceConstants(value).read(TraceConstants.TIE_WORD_EMBEDDINGS) is True
+        ):
             return True
     return False
 

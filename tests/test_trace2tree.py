@@ -1326,7 +1326,6 @@ class TestPseudoOpsExtensionsExtended:
         assert len(pseudo_ops) == 2
 
     def test_apply_v4_paged_decode_extension(self, monkeypatch):
-        monkeypatch.setenv("TL_MODEL", "deepseek-v4")
         monkeypatch.setenv("TL_TP", "4")
         events = [
             _mk_event(

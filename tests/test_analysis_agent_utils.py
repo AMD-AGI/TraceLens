@@ -46,6 +46,7 @@ from TraceLens.Agent.Analysis.utils.report_utils import (
     load_findings,
     load_manifest,
     load_manifest_categories,
+    fill_limited_analysis_warning,
     prepare_model_identification_data,
 )
 from TraceLens.Agent.Analysis.utils.validation_utils import (
@@ -1447,6 +1448,57 @@ def test_validate_report_passes_with_top_warning_markers(tmp_path):
     passed, missing = validate_report(str(tmp_path))
     assert passed, missing
     assert missing == []
+
+
+def _write_trace_checks(out, status):
+    report = out / "perf_report_csvs"
+    report.mkdir(parents=True)
+    check = {
+        "status": status,
+        "message": "Performance models need model constants. Pass --model with "
+        "the model's HF id, checkpoint directory, or config.json",
+        "details": "Affected performance models and their model constants: "
+        "{'pseudo_op::mfma_moe1_silu_mul': ['moe_intermediate_size']}",
+    }
+    (report / "trace_checks.json").write_text(
+        json.dumps({"_check_trace_constants_available": check})
+    )
+
+
+_LIMITED_ANALYSIS_BLOCK = (
+    "<!-- report-begin kind=warning -->\n"
+    "> **⚠ Limited performance analysis.** Some performance models were missing "
+    "arguments. Pass the HuggingFace model ID of the model via "
+    "`--model <org_name/namespace>`\n"
+    ">\n"
+    "> Affected performance models and their arguments: "
+    "{'pseudo_op::mfma_moe1_silu_mul': ['moe_intermediate_size']}\n"
+    "<!-- report-end -->\n"
+)
+
+
+def _report_with_placeholder():
+    return _passing_report().replace(
+        "<!-- report-end -->\n\n## Executive Summary",
+        "<!-- report-end -->\n\n{{LIMITED_ANALYSIS_WARNING}}\n## Executive Summary",
+    )
+
+
+@pytest.mark.parametrize("status", [None, "PASS", "WARN"])
+def test_fill_limited_analysis_warning(tmp_path, status):
+    (tmp_path / "priority_data.json").write_text(json.dumps(_priority_data_two()))
+    if status is not None:
+        _write_trace_checks(tmp_path, status)
+    _write(str(tmp_path / "analysis.md"), _report_with_placeholder())
+    warning = fill_limited_analysis_warning(str(tmp_path))
+    assert warning == (_LIMITED_ANALYSIS_BLOCK if status == "WARN" else "")
+    expected = _passing_report().replace(
+        "<!-- report-end -->\n\n## Executive Summary",
+        "<!-- report-end -->\n\n" + warning + "## Executive Summary",
+    )
+    assert (tmp_path / "analysis.md").read_text() == expected
+    passed, missing = validate_report(str(tmp_path))
+    assert passed, missing
 
 
 def test_validate_report_missing_file(tmp_path):

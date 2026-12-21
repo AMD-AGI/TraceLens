@@ -21,6 +21,7 @@ import json
 import sys
 from pathlib import Path
 
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.Agent.Analysis.utils.arch_utils import list_platforms, load_arch
 from TraceLens.ModelUtils.cli_common import (
     add_engine_argument,
@@ -364,7 +365,10 @@ def run_projection(args):
 
         conv_ops = conv_ops_from_meta(
             trace_meta_conv_ops(checkpoint, batch_size=args.batch_size),
-            dtype=str((spec.raw_config or {}).get("torch_dtype") or "bfloat16"),
+            dtype=str(
+                TraceConstants(spec.raw_config).read(TraceConstants.TORCH_DTYPE)
+                or "bfloat16"
+            ),
             gpu_arch=gpu_arch,
         )
         if conv_ops:

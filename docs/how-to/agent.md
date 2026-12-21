@@ -99,8 +99,9 @@ In a chat with a capable model, invoke one of:
 If prompted, provide the trace file path, the platform of the first trace, the
 analysis mode (`default` for training and eager inference outside vLLM, SGLang, and ATOM,
 or `inference` for vLLM, SGLang, or ATOM), the execution mode and capture-folder path for
-inference, environment details (node, container, or virtual environment), and an
-optional output directory.
+inference, environment details (node, container, or virtual environment), an
+optional output directory, and the model: its Hugging Face id, checkpoint directory or
+`config.json`. The model is optional, but strongly recommended for accurate analysis (see [TraceLens model constants](../reference/trace-constants.md)).
 
 ### Run the agent from a YAML config
 
@@ -129,6 +130,7 @@ For example, a `multi_trace` config for a prefill trace and a decode trace:
 ```yaml
 analysis_mode: inference
 output_dir: /abs/path/analysis_output
+model: namespace/repo_name
 aggregation:
   policy: combine_by_node
 jobs:

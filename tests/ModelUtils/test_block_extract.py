@@ -18,6 +18,7 @@ import pytest
 import TraceLens.ModelUtils.block_tree as bt
 import TraceLens.ModelUtils.extract as extract
 import TraceLens.ModelUtils.layer_repeat_simplify as repeat
+from TraceLens.ModelUtils.config_resolve import TraceConstants
 from TraceLens.ModelUtils.ast_analyze import ClassStructure, SideInputSpec
 from TraceLens.ModelUtils.basic_ops import (
     BasicOpFilter,
@@ -484,7 +485,7 @@ def test_kv_cache_and_moe_layer_helpers():
         num_attention_heads=4,
         attention_type="MLA",
     )
-    _estimate_kv_cache(mla, {"kv_lora_rank": 8})
+    _estimate_kv_cache(mla, TraceConstants({"kv_lora_rank": 8}))
     assert mla.kv_cache_per_token_bf16 == "128 B"
 
     assert _config_moe_layer(2, {"num_experts": 8, "moe_layer_freq": [0, 1, 1]})
@@ -1146,8 +1147,10 @@ def test_extract_conditional_and_default_resolution_helpers():
     )
     registry = {"Decoder": decoder}
 
-    assert extract._config_has_per_layer_typing({"nested": {"linear_layers": [1, 2]}})
-    assert not extract._config_has_per_layer_typing({"layer_types": ["full"]})
+    nested = {"nested": {"linear_layers": [1, 2]}}
+    assert extract._config_has_per_layer_typing(nested, TraceConstants(nested))
+    flat = {"layer_types": ["full"]}
+    assert not extract._config_has_per_layer_typing(flat, TraceConstants(flat))
     assert (
         extract._resolve_conditional_class(
             2,
@@ -1215,6 +1218,7 @@ def test_infer_layer_variants_from_config_moe_pattern():
 
     extract._infer_layer_variants(
         config,
+        TraceConstants(config),
         spec,
         class_registry={"Decoder": decoder},
         decoder_class="Decoder",
@@ -1405,7 +1409,7 @@ def test_attention_and_ffn_config_list_resolution():
     assert (
         extract._resolve_attention_from_config_lists(
             0,
-            {"layer_types": ["linear_attention"]},
+            TraceConstants({"layer_types": ["linear_attention"]}),
             class_registry=registry,
             decoder_class="Decoder",
         )
@@ -1414,7 +1418,7 @@ def test_attention_and_ffn_config_list_resolution():
     assert (
         extract._resolve_attention_from_config_lists(
             1,
-            {"layer_types": ["linear_attention", "full_attention"]},
+            TraceConstants({"layer_types": ["linear_attention", "full_attention"]}),
             class_registry=registry,
             decoder_class="Decoder",
         )
@@ -1423,7 +1427,7 @@ def test_attention_and_ffn_config_list_resolution():
     assert (
         extract._resolve_attention_from_config_lists(
             3,
-            {"layer_types": ["full_attention"]},
+            TraceConstants({"layer_types": ["full_attention"]}),
             class_registry=registry,
             decoder_class="Decoder",
         )
@@ -1458,16 +1462,18 @@ def test_infer_hybrid_attention_variants_from_layer_types():
         num_hidden_layers=4,
     )
 
+    config = {
+        "layer_types": [
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        "mlp_layer_types": ["dense", "sparse", "dense", "sparse"],
+    }
     extract._infer_layer_variants(
-        {
-            "layer_types": [
-                "linear_attention",
-                "full_attention",
-                "linear_attention",
-                "full_attention",
-            ],
-            "mlp_layer_types": ["dense", "sparse", "dense", "sparse"],
-        },
+        config,
+        TraceConstants(config),
         spec,
         class_registry={"Decoder": decoder},
         decoder_class="Decoder",
@@ -1492,8 +1498,10 @@ def test_infer_uniform_variant_updates_attention_and_ffn():
         block_components=[BlockComponent("mlp", "OldMLP", "ffn", "Old", 1)],
     )
 
+    config = {"special_layers": [1]}
     extract._infer_layer_variants(
-        {"special_layers": [1]},
+        config,
+        TraceConstants(config),
         spec,
         class_registry={"Decoder": decoder},
         decoder_class="Decoder",

@@ -635,3 +635,54 @@ def test_capture_folder_must_be_a_real_directory(tmp_path):
     job["capture_folder"] = str(tmp_path / "missing_capture")
     with pytest.raises(ConfigError, match="not found"):
         plan_reports(_config(tmp_path, mode="inference", jobs=[job]))
+
+
+def test_model_constants_reach_the_report_from_the_top_level_or_a_job(tmp_path):
+    top = _config(tmp_path, model_constants={"qk_rope_head_dim": 64})
+    calls, _ = _run(top)
+    assert calls[0]["model_constants"] == {"qk_rope_head_dim": 64}
+
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model_constants": {"index_topk": 1024},
+    }
+    calls, _ = _run(_config(tmp_path, jobs=[job]))
+    assert calls[0]["model_constants"] == {"index_topk": 1024}
+
+
+def test_model_constants_are_checked_before_any_report_runs(tmp_path):
+    with pytest.raises(ConfigError, match="unknown model constant 'head_dims'"):
+        plan_reports(_config(tmp_path, model_constants={"head_dims": 64}))
+    with pytest.raises(ConfigError, match="must be a mapping"):
+        plan_reports(_config(tmp_path, model_constants=64))
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model_constants": {"head_dim": 64},
+    }
+    with pytest.raises(ConfigError, match="model_constants is set both"):
+        plan_reports(_config(tmp_path, jobs=[job], model_constants={"head_dim": 64}))
+
+
+def test_a_job_model_reaches_its_report_and_the_resolved_config(tmp_path):
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model": "deepseek-ai/DeepSeek-V4-Flash",
+    }
+    calls, _ = _run(_config(tmp_path, jobs=[job]))
+    assert calls[0]["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+    resolved = resolve_config(_config(tmp_path, jobs=[job]))
+    assert resolved["jobs"][0]["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+
+
+@pytest.mark.parametrize("model", ["", "   ", 64])
+def test_a_job_model_must_name_a_model(tmp_path, model):
+    job = {
+        "trace_path": _touch(tmp_path, "rank0.json.gz"),
+        "platform": "MI300X",
+        "model": model,
+    }
+    with pytest.raises(ConfigError, match=r"jobs\[0\]\.model must be"):
+        plan_reports(_config(tmp_path, jobs=[job]))

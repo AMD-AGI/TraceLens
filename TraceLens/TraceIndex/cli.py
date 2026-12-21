@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import List, Optional
 
+from TraceLens.ModelUtils.config_resolve import model_constant_arg
 from TraceLens.TraceIndex.importer import (
     append_trace,
     build_traces,
@@ -47,6 +48,8 @@ def append_cmd(args: argparse.Namespace) -> int:
             root=args.root,
             force=args.force,
             enable_pseudo_ops=args.enable_pseudo_ops,
+            model=args.model,
+            model_constants=args.model_constants,
             report_root=args.report_root,
         )
         print_json(
@@ -82,6 +85,8 @@ def build_cmd(args: argparse.Namespace) -> int:
             root=args.root,
             force=args.force,
             enable_pseudo_ops=args.enable_pseudo_ops,
+            model=args.model,
+            model_constants=args.model_constants,
         )
         print_json(
             {
@@ -152,6 +157,22 @@ def add_generate_args(parser: argparse.ArgumentParser) -> None:
         help="Regenerate CSV reports even if they already exist",
     )
     parser.add_argument("--enable-pseudo-ops", action="store_true")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Hugging Face model id, local checkpoint directory or config.json of the "
+        "traced model, for generated reports. Used to populate model architecture "
+        "constants in performance models.",
+    )
+    parser.add_argument(
+        "--model-constant",
+        dest="model_constants",
+        action="append",
+        type=model_constant_arg,
+        default=None,
+        metavar="KEY=VALUE",
+        help="A model constant for the generated reports' performance models. See list of config keys in docs/reference/trace-constants.md. Pass --model-constant per model constant. Example: --model-constant qk_rope_head_dim=64 --model-constant is_causal=true",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

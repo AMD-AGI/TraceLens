@@ -48,10 +48,10 @@ Use vendor-agnostic terminology throughout such as GPU kernels, collective commu
 
 The prompt selects the input mode:
 
-- **YAML mode**: the prompt says "from config `<config_path>`", optionally with a scope (`standalone`, `comparative`, `semantic` or `multi_trace`). Resolve `<config_path>` to an absolute path. Read `output_dir` from the file and ask only the environment questions (item 5), unless the prompt answers them. Skip the other items. Item 8 is not asked; apply its YAML-mode rule.
+- **YAML mode**: the prompt says "from config `<config_path>`", optionally with a scope (`standalone`, `comparative`, `semantic` or `multi_trace`). Resolve `<config_path>` to an absolute path. Read `output_dir` from the file and ask only the environment questions (item 5), unless the prompt answers them. Skip the other items. Items 8 and 9 are not asked; apply their YAML-mode rules.
 - **Interactive mode**: the prompt names no config.
 
-**In Interactive mode, when this skill is invoked, immediately ask the user for:**
+**In Interactive mode, when this skill is invoked, immediately ask the user for every item below that the prompt does not explicitly answer. A missing answer is never a skip: only the user can skip an item.**
 
 ### Required Information:
 
@@ -116,20 +116,32 @@ The prompt selects the input mode:
        - Ask "Are you working in a containerized environment (e.g. Docker)?" → if yes, ask for container name → `<container>`
        - Ask "Are you using a virtual environment?" → if yes, ask for venv path → `<venv_path>`
 
-6. **Output Directory** (Optional)
+6. **Output Directory**
    - Ask: "Where should we save analysis results? (Press Enter for default: <trace_directory>/analysis_output)"
    - Default: Same directory as trace file, in `analysis_output/` subdirectory
 
-7. **Extension File** (Optional) → `<extension_file>`
+7. **Extension File** → `<extension_file>`
    - Ask: "Do you have a TraceLens extension file to apply? Press Enter to skip."
    - If provided, resolve to an absolute path and assign to `<extension_file>`.
    - If skipped, set `<extension_file>` to empty (no `extension_file` is set in the config).
 
-8. **Analytical Roofline Augmentation** (Optional) → `<augment_analytical_roofline>`
+8. **Analytical Roofline Augmentation** → `<augment_analytical_roofline>`
    - Ask: "Would you like to augment the roofline with one derived from the model config? Note this will involve additional runtime. Press Enter to skip."
    - If the user agrees, set `<augment_analytical_roofline>`.
    - If skipped, leave `<augment_analytical_roofline>` empty. Step 10.2 does not run.
    - In YAML mode, do not ask. Set `<augment_analytical_roofline>` only when the invoking prompt requests this augmentation; otherwise leave it empty. Do not put this flag in the run YAML.
+
+9. **Model** → `<model>`
+   - If the user's prompt names the model's Hugging Face id, checkpoint directory or `config.json`, use that without asking.
+   - If the answer is a local path (a checkpoint directory or `config.json`), resolve it to an absolute path; a Hugging Face id stays as given.
+   **`standalone`, `multi_trace`**
+     - Ask: "Which model produced this trace? Give its Hugging Face model id (ex. `deepseek-ai/DeepSeek-V4-Flash`), a local checkpoint directory, or a path to the model's `config.json`. Providing it may give better analysis and is strongly recommended. Press Enter to skip."
+     - One model for the run.
+   **`comparative`, `semantic`**
+     - Ask: "Which model produced each trace? If both traces come from the same model, give it once. Providing it may give better analysis and is strongly recommended. Press Enter to skip."
+     - If there's one model → `<model>` for both traces. If two different models → `<model>` for the primary trace (trace1) and `<model2>` for the comparison trace (trace2).
+   - If skipped, leave `<model>` (and `<model2>`) empty and continue; the model is not required.
+   - In YAML mode, do not ask. If it has no top-level `model:` and some jobs have no `model:`, warn the user once, without asking for it, naming those jobs: "Jobs <jobs> in the run config have no `model`. Providing it may give better analysis and is strongly recommended. Add a top-level `model:` key with the model's Hugging Face id, checkpoint directory or `config.json`, or a `model:` key on each job if their models differ." Then continue.
 
 ### Build and Cache Command Prefix
 
@@ -207,16 +219,17 @@ Run one `config_utils` command. It completes the config, writes `<output_dir>/ca
   --scope <scope> \
   --analysis_mode <analysis_mode> \
   --output_dir <output_dir> \
-  --job trace_path=<trace_path>,platform=<platform>[,capture_folder=<capture_folder_path_1>] \
-  [--job trace_path=<trace2_path>,platform=<platform2>[,capture_folder=<capture_folder_path_2>]] \
-  [--set extension_file=<extension_file>]
+  --job trace_path=<trace_path>,platform=<platform>[,capture_folder=<capture_folder_path_1>][,model=<model>] \
+  [--job trace_path=<trace2_path>,platform=<platform2>[,capture_folder=<capture_folder_path_2>][,model=<model2>]] \
+  [--set extension_file=<extension_file>] \
+  [--set model=<model>]
 ```
 
-Pass the second `--job` for `comparative` and `semantic`, a `capture_folder` only for graph replay + capture, and `--set extension_file` only when an extension file was provided. For `multi_trace`, pass one `--job phase=<phase>,node=<index>,...` per job (2 or more, same platform), the focus job first; the variables then describe the focus job and include `focus_job`.
+Pass the second `--job` for `comparative` and `semantic`, a `capture_folder` only for graph replay + capture, and `--set extension_file` only when an extension file was provided. For the model, if there's one model for the run, pass `--set model=<model>`; if there's two different models for `comparative`, `semantic` modes, pass `model=<model>` and `model=<model2>` on the two `--job`s instead. Never set `model` as both a top-level key **and** a per-job key. For `multi_trace`, pass one `--job phase=<phase>,node=<index>,...` per job (2 or more, same platform), the focus job first; the variables then describe the focus job and include `focus_job`.
 
 If it exits non-zero, the errors are on stderr. In YAML mode, show them and stop. In Interactive mode, re-ask the field an error names once and rebuild.
 
-Otherwise, show the change lines to the user and assign each `key=value` line to the variable `<key>`. Assign the variables once, from this run. Never run `check` on `<output_dir>/cache/run_config.yaml`: it is the wrapper's input only, and it no longer holds the original `platform2`.
+Otherwise, show the change lines to the user and assign each `key=value` line to the variable `<key>`. Assign the variables once, from this run. If `model=` (the primary or focus job's model) and `model2=` (the comparison trace's model) are not present, leave `<model>` and `<model2>` empty. Never run `check` on `<output_dir>/cache/run_config.yaml`: it is the wrapper's input only, and it no longer holds the original `platform2`.
 
 ---
 
@@ -271,6 +284,19 @@ If it exits non-zero or times out, show the tail of its output, emit `[DIAG:pipe
 
 ## Step 2: Trace-Quality Gate
 
+### 2.1 Missing Model Constants
+
+Report which operations lacked model constants.
+
+Each report directory under `<output_dir>` has a `trace_checks.json`; print the `_check_trace_constants_available` entry of each:
+
+```bash
+<prefix> find <output_dir> -name trace_checks.json -exec grep -H -A3 _check_trace_constants_available {} +
+```
+
+Each match starts with the file's path (its directory is the report), followed by the check's `status`, `message` and `details`. If no match has `"status": "WARN"`, every performance model had the constants it needed; say nothing. Otherwise, for each report whose status is `WARN`, show the user its `message` and `details` (the affected operations and the config keys they need), say that these operations have no performance numbers and the analysis of them is limited, and to pass the model of the trace whose report is listed (item 9; in YAML mode, a top-level `model:` key, or a `model:` on that job when the jobs' models differ) and rerun. Then continue.
+
+### 2.2 Graph Replay Coverage
 
 `<unified_perf_csv>` is under `<output_dir>/perf_report_csvs/` (`standalone`), `<output_dir>/perf_report_aggregated_csvs/` (`multi_trace`), or `<output_dir>/perf_report_trace1_csvs/` (`comparative`, primary trace), as `unified_perf_summary.csv`.
 
@@ -548,7 +574,7 @@ load_findings(sys.argv[1])
 
 ### 10.1 Model Identification (Subagent, retry once on failure)
 
-Launch a Task subagent (generalPurpose) that reads and follows `TraceLens/Agent/Analysis/skills/analysis-orchestrator/agents/model-identification-agent.md` with context: <output_dir>. Wait for completion.
+Launch a Task subagent (generalPurpose) that reads and follows `TraceLens/Agent/Analysis/skills/analysis-orchestrator/agents/model-identification-agent.md` with context: <output_dir>, and `<model>` when `<model>` is set. Wait for completion.
 
 **On failure (subagent error or timeout), retry exactly once** by re-launching the same subagent with the same prompt.
 
@@ -609,7 +635,7 @@ If the plot fails (extension-absent branch), retry once. If still failing, proce
 
 **Write order (one heredoc per step):**
 
-   a. **Initialize** — truncate and write the title line, the `report_mode` + any `kind=warning` markers (see the template title block and the Warnings rule below), then `## Executive Summary` (metrics table, `{{PERF_PLOT}}` placeholder). Use `<prefix> tee <output_dir>/analysis.md << 'SECTION_EOF'` (truncating `tee`, not append) for this first write only.
+   a. **Initialize** — truncate and write the title line, the `report_mode` marker, the `{{LIMITED_ANALYSIS_WARNING}}` line + any `kind=warning` markers (see the template title block and the Warnings rule below), then `## Executive Summary` (metrics table, `{{PERF_PLOT}}` placeholder). Use `<prefix> tee <output_dir>/analysis.md << 'SECTION_EOF'` (truncating `tee`, not append) for this first write only.
       - Data sources: `category_data/category_manifest.json` (`gpu_utilization` keys), `priority_data.json` (top bottleneck).
       - `multi_trace`: use the template's MULTI_TRACE Executive Summary.
 
@@ -634,6 +660,16 @@ If the plot fails (extension-absent branch), retry once. If still failing, proce
    f. **Appendix** — append `## Appendix` with `### Model Architecture` and `### Hardware Reference`. Use `<prefix> tee -a <output_dir>/analysis.md << 'SECTION_EOF'`.
       - `cache/model_info.json` — substitute `<model>`, `<architecture>`, `<scale>`, `<precision>` with the four field values.
       - Hardware peaks — read `platform` and `platform_specs` from `category_manifest.json`. For `### Hardware Reference`: substitute `<platform>`, Peak Memory BW = `platform_specs.peak_mem_bw_tbs` TB/s, Peak MAF (BF16) = `platform_specs.max_achievable_tflops.matrix_bf16` TFLOPS, Peak MAF (FP8) = `platform_specs.max_achievable_tflops.matrix_fp8` TFLOPS if present.
+
+After the last write, fill the `{{LIMITED_ANALYSIS_WARNING}}` placeholder:
+
+```bash
+<prefix> python3 -c \"
+import sys
+from TraceLens.Agent.Analysis.utils.report_utils import fill_limited_analysis_warning
+fill_limited_analysis_warning(sys.argv[1])
+\" '<output_dir>'
+```
 
 **Failure exclusion:** Skip any category listed in `load_findings()` output as `failed_system` or `failed_compute`; emit one top `kind=warning` marker per failure and per `high_variance` operation (CoV > 1.0 in `*_metrics.json`) instead. No mid-document `## Warnings` section — validation rejects it.
 

@@ -165,6 +165,52 @@ def _split_failed(raw: dict) -> tuple[dict, list]:
     return findings, failed
 
 
+LIMITED_ANALYSIS_WARNING = "> **⚠ Limited performance analysis.** Some performance models were missing arguments. Pass the HuggingFace model ID of the model via `--model <org_name/namespace>`"
+
+
+def fill_limited_analysis_warning(
+    output_dir,
+    report_filename="analysis.md",
+    placeholder="{{LIMITED_ANALYSIS_WARNING}}",
+):
+    """Replace the placeholder line in the report with a ``kind=warning``
+    marker when a perf report under ``output_dir`` has a ``WARN`` from the
+    trace-constants check in its ``trace_checks.json`` (perf models needed
+    model constants the run did not have), one line per such report naming
+    the affected operations and their arguments. Otherwise remove the line.
+    Returns the warning written.
+    """
+    lines = []
+    for root, dirs, files in os.walk(output_dir):
+        dirs.sort()
+        if "trace_checks.json" not in files:
+            continue
+        with open(os.path.join(root, "trace_checks.json")) as f:
+            check = json.load(f).get("_check_trace_constants_available", {})
+        if check.get("status") == "WARN":
+            details = check["details"].replace(
+                "their model constants", "their arguments"
+            )
+            lines.extend([">", f"> {details}"])
+    warning = ""
+    if lines:
+        warning = "\n".join(
+            [
+                "<!-- report-begin kind=warning -->",
+                LIMITED_ANALYSIS_WARNING,
+                *lines,
+                "<!-- report-end -->",
+                "",
+            ]
+        )
+    report_path = os.path.join(output_dir, report_filename)
+    with open(report_path) as f:
+        report = f.read()
+    with open(report_path, "w") as f:
+        f.write(report.replace(placeholder + "\n", warning))
+    return warning
+
+
 def load_findings(output_dir):
     """Load all findings from system-level and compute kernel subagents.
 
