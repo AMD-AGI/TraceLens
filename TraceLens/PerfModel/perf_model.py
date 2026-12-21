@@ -2351,6 +2351,7 @@ class aiter__flash_attn_forward(SDPA):
         input_dims = event["args"]["Input Dims"]
         concrete_inputs = event["args"]["Concrete Inputs"]
         q_shape, k_shape, v_shape = input_dims[0], input_dims[1], input_dims[2]
+        dtype_A_B = tuple(event["args"]["Input type"][:2])
         bhnd_idx = 0, 2, 1, 3
         sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
         B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
@@ -2375,30 +2376,23 @@ class aiter__flash_attn_forward(SDPA):
             "dropout": dropout_p,
             "causal": is_causal,
             "flash_impl": True,
+            "dtype_A_B": dtype_A_B,
         }
 
 
 class aiter__flash_attn_backward(SDPA):
+    # aiter::_flash_attn_backward(dout, q, k, v, out, softmax_lse, dq, dk, dv,
+    #     alibi_slopes, dropout_p, softmax_scale, causal, window_size_left,
+    #     window_size_right, ...)
     category = "SDPA_bwd"
+    qkv_input_idx = (1, 2, 3)
 
     @staticmethod
     def get_param_details(event):
-        # the order of arguments for aiter::_flash_attn_backward is:
-        # q: torch.Tensor
-        # k: torch.Tensor
-        # v: torch.Tensor
-        # dropout_p: float
-        # softmax_scale: float
-        # causal: bool
-        # window_size_left: int
-        # window_size_right: int
-        # bias: Optional[torch.Tensor]
-        # alibi_slopes: Optional[torch.Tensor]
-        # return_lse: bool
-        # return_softmax: bool
         input_dims = event["args"]["Input Dims"]
         concrete_inputs = event["args"]["Concrete Inputs"]
-        q_shape, k_shape, v_shape = input_dims[0], input_dims[1], input_dims[2]
+        q_shape, k_shape, v_shape = input_dims[1], input_dims[2], input_dims[3]
+        dtype_A_B = tuple(event["args"]["Input type"][1:3])
         bhnd_idx = 0, 2, 1, 3
         sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
         B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
@@ -2423,6 +2417,7 @@ class aiter__flash_attn_backward(SDPA):
             "dropout": dropout_p,
             "causal": is_causal,
             "flash_impl": True,
+            "dtype_A_B": dtype_A_B,
         }
 
     def flops(self):
@@ -2439,6 +2434,7 @@ class flash_attn_v3_forward(SDPA):
         input_dims = event["args"]["Input Dims"]
         concrete_inputs = event["args"]["Concrete Inputs"]
         q_shape, k_shape, v_shape = input_dims[0], input_dims[1], input_dims[2]
+        dtype_A_B = tuple(event["args"]["Input type"][:2])
         bhnd_idx = 0, 2, 1, 3
         sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
         B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
@@ -2463,78 +2459,51 @@ class flash_attn_v3_forward(SDPA):
             "dropout": dropout_p,
             "causal": is_causal,
             "flash_impl": True,
+            "dtype_A_B": dtype_A_B,
         }
+
+
+def _without_aiter_dummy(event):
+    """Drop the leading dummy tensor older aiter passed to ``wrapper_*`` ops.
+
+    aiter releases up to early October 2025 registered these ops as
+    ``(Tensor dummy, ...)`` and called them with ``torch.empty(1)`` first;
+    later ones register the function's own signature. The first two real
+    inputs (Q and K, or dout and Q) always share a rank, so a first input of
+    another rank is the dummy.
+    """
+    args = event["args"]
+    dims = args["Input Dims"]
+    if len(dims[0]) == len(dims[1]):
+        return event
+    per_input = ("Input Dims", "Input type", "Input Strides", "Concrete Inputs")
+    trimmed = {k: v[1:] if k in per_input else v for k, v in args.items()}
+    return {**event, "args": trimmed}
 
 
 class aiter__fmha_v3_forward(SDPA):
-    qkv_input_idx = (1, 2, 3)
+    """``aiter::wrapper_fmha_v3_fwd``: the ``aiter::mha_fwd`` argument layout."""
+
+    def __init__(self, event, arch=None):
+        super().__init__(_without_aiter_dummy(event), arch)
 
     @staticmethod
     def get_param_details(event):
-        input_dims = event["args"]["Input Dims"]
-        concrete_inputs = event["args"]["Concrete Inputs"]
-        q_shape, k_shape, v_shape = input_dims[1], input_dims[2], input_dims[3]
-        bhnd_idx = 0, 2, 1, 3
-        sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
-        B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
-            sdpa_cfg[key]
-            for key in ["B", "N_Q", "H_Q", "N_KV", "H_KV", "d_h_qk", "d_h_v"]
-        )
-        dropout_p = optional_float(concrete_inputs[4])
-        is_causal = (
-            concrete_inputs[6].lower() == "true"
-            if concrete_inputs[6] not in ("", "None")
-            else False
-        )
-
-        return {
-            "B": B,
-            "N_Q": N_Q,
-            "H_Q": H_Q,
-            "N_KV": N_KV,
-            "H_KV": H_KV,
-            "d_h_qk": d_h_qk,
-            "d_h_v": d_h_v,
-            "dropout": dropout_p,
-            "causal": is_causal,
-            "flash_impl": True,
-        }
+        return _parse_aiter_mha_fwd_args(event)
 
 
 class aiter__fmha_v3_backward(SDPA):
+    """``aiter::wrapper_fmha_v3_bwd``: the ``aiter::mha_bwd`` argument layout."""
+
     category = "SDPA_bwd"
     qkv_input_idx = (1, 2, 3)
 
+    def __init__(self, event, arch=None):
+        super().__init__(_without_aiter_dummy(event), arch)
+
     @staticmethod
     def get_param_details(event):
-        input_dims = event["args"]["Input Dims"]
-        concrete_inputs = event["args"]["Concrete Inputs"]
-        q_shape, k_shape, v_shape = input_dims[1], input_dims[2], input_dims[3]
-        bhnd_idx = 0, 2, 1, 3
-        sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
-        B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
-            sdpa_cfg[key]
-            for key in ["B", "N_Q", "H_Q", "N_KV", "H_KV", "d_h_qk", "d_h_v"]
-        )
-        dropout_p = optional_float(concrete_inputs[7])
-        is_causal = (
-            concrete_inputs[9].lower() == "true"
-            if concrete_inputs[9] not in ("", "None")
-            else False
-        )
-
-        return {
-            "B": B,
-            "N_Q": N_Q,
-            "H_Q": H_Q,
-            "N_KV": N_KV,
-            "H_KV": H_KV,
-            "d_h_qk": d_h_qk,
-            "d_h_v": d_h_v,
-            "dropout": dropout_p,
-            "causal": is_causal,
-            "flash_impl": True,
-        }
+        return aiter__mha_bwd.get_param_details(event)
 
     def flops(self):
         return self.flops_bwd()
@@ -2544,9 +2513,10 @@ class aiter__fmha_v3_backward(SDPA):
 
 
 def _parse_aiter_mha_fwd_args(event):
-    """Shared parser for aiter::mha_fwd and aiter::fmha_v3_fwd.
+    """Shared parser for aiter::mha_fwd, aiter::fmha_v3_fwd and
+    aiter::wrapper_fmha_v3_fwd.
 
-    Both ops share the same argument layout:
+    All three ops share the same argument layout:
       q[0], k[1], v[2] — raw shape (B, N, H, d_h) in bnhd order;
       bhnd_idx=(0,2,1,3) extracts B, H, N, d_h from the bnhd tuple.
       dropout_p[3], softmax_scale[4], is_causal[5].
@@ -2554,6 +2524,7 @@ def _parse_aiter_mha_fwd_args(event):
     input_dims = event["args"]["Input Dims"]
     concrete_inputs = event["args"]["Concrete Inputs"]
     q_shape, k_shape, v_shape = input_dims[0], input_dims[1], input_dims[2]
+    dtype_A_B = tuple(event["args"]["Input type"][:2])
     bhnd_idx = 0, 2, 1, 3
     sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
     B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
@@ -2576,6 +2547,7 @@ def _parse_aiter_mha_fwd_args(event):
         "dropout": dropout_p,
         "causal": is_causal,
         "flash_impl": True,
+        "dtype_A_B": dtype_A_B,
     }
 
 
@@ -2701,6 +2673,7 @@ class aiter__mha_bwd(SDPA):
         input_dims = event["args"]["Input Dims"]
         concrete_inputs = event["args"]["Concrete Inputs"]
         q_shape, k_shape, v_shape = input_dims[1], input_dims[2], input_dims[3]
+        dtype_A_B = tuple(event["args"]["Input type"][1:3])
         bhnd_idx = 0, 2, 1, 3
         sdpa_cfg = extract_sdpa_cfg(q_shape, k_shape, v_shape, bhnd_idx)
         B, N_Q, H_Q, N_KV, H_KV, d_h_qk, d_h_v = (
@@ -2724,6 +2697,7 @@ class aiter__mha_bwd(SDPA):
             "dropout": dropout_p,
             "causal": is_causal,
             "flash_impl": True,
+            "dtype_A_B": dtype_A_B,
         }
 
     def flops(self):
@@ -2757,18 +2731,13 @@ class aiter__fmha_v3_bwd(SDPA):
         return self.bytes_bwd(bytes_per_element, kv_bytes_per_element)
 
 
-def _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0):
+def _parse_aiter_fmha_v3_varlen_fwd_args(event):
     """Shared parser for ``aiter::(wrapper_)fmha_v3_varlen_fwd``. Issue #650 / #290.
 
-    Direct variant (``aiter::fmha_v3_varlen_fwd``, ``tensor_offset=0``):
-        Input Dims: q[0], k[1], v[2], cu_seqlens_q[3], cu_seqlens_k[4], scalars...
-        Concrete Inputs: ..., max_seqlen_q[5], max_seqlen_k[6], min_seqlen_q[7],
-                         dropout_p[8], softmax_scale[9], logits_soft_cap[10],
-                         is_causal[11], ...
-
-    Wrapper variant (``aiter::wrapper_fmha_v3_varlen_fwd``, ``tensor_offset=1``):
-        Extra leading ``out`` tensor — all indices shift by +1. Mirrors the
-        precedent set by ``aiter__fmha_v3_forward`` vs ``aiter__fmha_v3_fwd``.
+    Input Dims: q[0], k[1], v[2], cu_seqlens_q[3], cu_seqlens_k[4], scalars...
+    Concrete Inputs: ..., max_seqlen_q[5], max_seqlen_k[6], min_seqlen_q[7],
+                     dropout_p[8], softmax_scale[9], logits_soft_cap[10],
+                     zero_tensors[11], is_causal[12], ...
 
     Q/K/V are packed varlen tensors in (T, H, d_h) layout. Cross-attention is
     supported: K/V may have different T than Q.
@@ -2777,16 +2746,11 @@ def _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0):
     input_types = event["args"].get("Input type", [])
     concrete_inputs = event["args"]["Concrete Inputs"]
 
-    q_idx = tensor_offset + 0
-    k_idx = tensor_offset + 1
-    v_idx = tensor_offset + 2
-    cu_q_idx = tensor_offset + 3
-    cu_k_idx = tensor_offset + 4
-    scalar_base = tensor_offset + 5
-    max_q_idx = scalar_base + 0
-    max_kv_idx = scalar_base + 1
-    dropout_idx = scalar_base + 3
-    causal_idx = scalar_base + 6
+    q_idx, k_idx, v_idx = 0, 1, 2
+    cu_q_idx, cu_k_idx = 3, 4
+    max_q_idx, max_kv_idx = 5, 6
+    dropout_idx = 8
+    causal_idx = 12
 
     q_shape, k_shape, v_shape = (
         input_dims[q_idx],
@@ -2845,17 +2809,13 @@ def _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0):
     }
 
 
-def _parse_aiter_fmha_v3_varlen_bwd_args(event, tensor_offset=0):
+def _parse_aiter_fmha_v3_varlen_bwd_args(event):
     """Shared parser for ``aiter::(wrapper_)fmha_v3_varlen_bwd``. Issue #650.
 
-    Direct variant (``aiter::fmha_v3_varlen_bwd``, ``tensor_offset=0``):
-        Input Dims: dout[0], q[1], k[2], v[3], out[4], softmax_lse[5],
-                    cu_seqlens_q[6], cu_seqlens_k[7], scalars...
-        Concrete Inputs: ..., max_seqlen_q[8], max_seqlen_k[9],
-                         dropout_p[10], softmax_scale[11], is_causal[12], ...
-
-    Wrapper variant (``aiter::wrapper_fmha_v3_varlen_bwd``, ``tensor_offset=1``):
-        Extra leading tensor — all indices shift by +1.
+    Input Dims: dout[0], q[1], k[2], v[3], out[4], softmax_lse[5],
+                cu_seqlens_q[6], cu_seqlens_k[7], scalars...
+    Concrete Inputs: ..., max_seqlen_q[8], max_seqlen_k[9], dropout_p[10],
+                     softmax_scale[11], zero_tensors[12], is_causal[13], ...
 
     Q/K/V are packed varlen tensors in (T, H, d_h) layout; cross-attention with
     differing N_Q vs N_KV is supported.
@@ -2864,16 +2824,11 @@ def _parse_aiter_fmha_v3_varlen_bwd_args(event, tensor_offset=0):
     input_types = event["args"].get("Input type", [])
     concrete_inputs = event["args"]["Concrete Inputs"]
 
-    q_idx = tensor_offset + 1
-    k_idx = tensor_offset + 2
-    v_idx = tensor_offset + 3
-    cu_q_idx = tensor_offset + 6
-    cu_k_idx = tensor_offset + 7
-    scalar_base = tensor_offset + 8
-    max_q_idx = scalar_base + 0
-    max_kv_idx = scalar_base + 1
-    dropout_idx = scalar_base + 2
-    causal_idx = scalar_base + 4
+    q_idx, k_idx, v_idx = 1, 2, 3
+    cu_q_idx, cu_k_idx = 6, 7
+    max_q_idx, max_kv_idx = 8, 9
+    dropout_idx = 10
+    causal_idx = 13
 
     q_shape, k_shape, v_shape = (
         input_dims[q_idx],
@@ -2956,7 +2911,7 @@ class aiter__fmha_v3_varlen_fwd(SDPA):
 
     @staticmethod
     def get_param_details(event):
-        return _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=0)
+        return _parse_aiter_fmha_v3_varlen_fwd_args(event)
 
     def flops(self):
         # Varlen FLOPs accumulator (mirrors ``flash_attention_varlen_forward``):
@@ -2993,15 +2948,12 @@ class aiter__fmha_v3_varlen_fwd(SDPA):
 class aiter__fmha_v3_varlen_forward(SDPA):
     """Perf model for ``aiter::wrapper_fmha_v3_varlen_fwd``. Issue #290.
 
-    Same kernel as :class:`aiter__fmha_v3_varlen_fwd` accessed via the Python
-    wrapper layer; the wrapper traces an extra leading ``out`` tensor, so all
-    arg indices shift by +1.
+    Same kernel and argument layout as :class:`aiter__fmha_v3_varlen_fwd`;
+    older aiter also passed a leading dummy tensor, dropped before parsing.
     """
 
-    qkv_input_idx = (1, 2, 3)
-
     def __init__(self, event, arch=None):
-        super().__init__(event, arch)
+        super().__init__(_without_aiter_dummy(event), arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3009,7 +2961,7 @@ class aiter__fmha_v3_varlen_forward(SDPA):
 
     @staticmethod
     def get_param_details(event):
-        return _parse_aiter_fmha_v3_varlen_fwd_args(event, tensor_offset=1)
+        return _parse_aiter_fmha_v3_varlen_fwd_args(event)
 
     def flops(self):
         # See note on ``aiter__fmha_v3_varlen_fwd.flops()``.
@@ -3058,7 +3010,7 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
 
     @staticmethod
     def get_param_details(event):
-        return _parse_aiter_fmha_v3_varlen_bwd_args(event, tensor_offset=0)
+        return _parse_aiter_fmha_v3_varlen_bwd_args(event)
 
     def flops(self):
         # See note on ``aiter__fmha_v3_varlen_fwd.flops()``; the bwd FLOPs
@@ -3097,15 +3049,15 @@ class aiter__fmha_v3_varlen_bwd(SDPA):
 class aiter__fmha_v3_varlen_backward(SDPA):
     """Perf model for ``aiter::wrapper_fmha_v3_varlen_bwd``. Issue #650.
 
-    Same kernel as :class:`aiter__fmha_v3_varlen_bwd` accessed via the Python
-    wrapper layer; tensor indices shift by +1 for the extra leading tensor.
+    Same kernel and argument layout as :class:`aiter__fmha_v3_varlen_bwd`;
+    older aiter also passed a leading dummy tensor, dropped before parsing.
     """
 
     category = "SDPA_bwd"
-    qkv_input_idx = (2, 3, 4)
+    qkv_input_idx = (1, 2, 3)
 
     def __init__(self, event, arch=None):
-        super().__init__(event, arch)
+        super().__init__(_without_aiter_dummy(event), arch)
         self.num_seqs_q = self.param_details["num_seqs_q"]
         self.num_seqs_kv = self.param_details["num_seqs_kv"]
         self.max_seqlen_q = self.param_details["max_seqlen_q"]
@@ -3113,7 +3065,7 @@ class aiter__fmha_v3_varlen_backward(SDPA):
 
     @staticmethod
     def get_param_details(event):
-        return _parse_aiter_fmha_v3_varlen_bwd_args(event, tensor_offset=1)
+        return _parse_aiter_fmha_v3_varlen_bwd_args(event)
 
     def flops(self):
         # See note on ``aiter__fmha_v3_varlen_bwd.flops()``.

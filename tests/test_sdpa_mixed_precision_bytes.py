@@ -109,8 +109,8 @@ class TestBackward:
         fp8_dout = flash_attention_backward(_bwd_event(dout=FP8))
         assert fp8_dout.bytes() == 7 * _ELEMS * 2
 
-        # The wrapper's varlen backward leads with the out tensor.
-        assert aiter__fmha_v3_varlen_backward.qkv_input_idx == (2, 3, 4)
+        # The wrapper's varlen backward drops any aiter dummy, then leads with dout.
+        assert aiter__fmha_v3_varlen_backward.qkv_input_idx == (1, 2, 3)
 
 
 class TestTileModel:
