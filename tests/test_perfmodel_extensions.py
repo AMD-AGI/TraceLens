@@ -62,6 +62,7 @@ from TraceLens.PerfModel.extensions.perf_model_extensions import (
     aiter_fused_dynamic_mxfp4_quant_moe_sort_hip,
     aiter_gelu_and_mul,
     aiter_gelu_tanh_and_mul,
+    aiter_hipb_mm,
     aiter_rope_cached_positions_2c_fwd_impl,
     aiter_silu_and_mul,
     aiter_topk_softmax,
@@ -3910,6 +3911,101 @@ class TestElementwiseReduceCoverage:
         model = perf_model.aten_reduce(event)
         assert model.flops() == flops_per_elem * 4 * 256
 
+    def test_aten_fill_pays_for_the_store_only(self):
+        """The fill value is a kernel argument, so there is nothing to read."""
+        event = {
+            "name": "aten::fill_",
+            "args": {
+                "Input Dims": [[4, 8, 1024], []],
+                "Input type": ["c10::BFloat16", "Scalar"],
+                "Input Strides": [[8192, 1024, 1], []],
+                "Concrete Inputs": ["", "0."],
+            },
+        }
+        model = op_to_perf_model_class_map["aten::fill_"](event)
+        assert model.flops() == 0
+        assert model.bytes() == 4 * 8 * 1024 * 2
+
+    def test_aten_zero_is_left_to_the_fill_it_calls(self):
+        """``aten::zero_`` launches ``aten::fill_``; mapping both would list one kernel twice."""
+        assert "aten::zero_" not in op_to_perf_model_class_map
+
+    @pytest.mark.parametrize("name", ["aten::argmax", "aten::argmin"])
+    def test_aten_argreduce_writes_int64_indices(self, name):
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [[4, 200064], [], []],
+                "Input type": ["float", "Scalar", "Scalar"],
+                "Input Strides": [[200064, 1], [], []],
+                "Concrete Inputs": ["", "-1", "False"],
+            },
+        }
+        model = op_to_perf_model_class_map[name](event)
+        assert model.flops() == 4 * 200064
+        # reducing the last dim of a (4, 200064) tensor leaves four indices
+        assert model.bytes() == 4 * 200064 * 4 + 4 * 8
+
+    def test_aten_argreduce_honours_keepdim(self):
+        event = {
+            "name": "aten::argmax",
+            "args": {
+                "Input Dims": [[4, 8], [], []],
+                "Input type": ["float", "Scalar", "Scalar"],
+                "Input Strides": [[8, 1], [], []],
+                "Concrete Inputs": ["", "1", "True"],
+            },
+        }
+        model = op_to_perf_model_class_map["aten::argmax"](event)
+        assert model.bytes() == 4 * 8 * 4 + 4 * 8
+
+    def test_aten_argreduce_without_a_parseable_dim(self):
+        """A full reduction, and the fallback when the dim is missing."""
+        event = {
+            "name": "aten::argmax",
+            "args": {
+                "Input Dims": [[4, 8], [], []],
+                "Input type": ["float", "Scalar", "Scalar"],
+                "Input Strides": [[8, 1], [], []],
+                "Concrete Inputs": ["", "", ""],
+            },
+        }
+        model = op_to_perf_model_class_map["aten::argmax"](event)
+        assert model.bytes() == 4 * 8 * 4 + 1 * 8
+
+    @pytest.mark.parametrize("name", ["aten::any", "aten::all"])
+    def test_aten_boolreduce_writes_a_bool(self, name):
+        """The result is a bool whatever the input width is."""
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [[64]],
+                "Input type": ["float"],
+                "Input Strides": [[1]],
+                "Concrete Inputs": [""],
+            },
+        }
+        model = op_to_perf_model_class_map[name](event)
+        assert model.flops() == 64
+        assert model.bytes() == 64 * 4 + 1 * 1
+
+    @pytest.mark.parametrize("name", ["aten::any", "aten::all"])
+    def test_aten_boolreduce_on_a_bool_input_has_no_compute_precision(self, name):
+        """Bool has no floating-point precision; FLOPs and bytes are still reported."""
+        event = {
+            "name": name,
+            "args": {
+                "Input Dims": [[64, 1024]],
+                "Input type": ["bool"],
+                "Input Strides": [[1024, 1]],
+                "Concrete Inputs": [""],
+            },
+        }
+        model = op_to_perf_model_class_map[name](event)
+        assert model.get_compute_precision() is None
+        assert model.flops() == 64 * 1024
+        assert model.bytes() == 64 * 1024 * 1 + 1 * 1
+
 
 class TestNormalizationCoverage:
     def test_batch_norm_fwd(self):
@@ -4427,6 +4523,48 @@ class TestPerfModelExtensionsCoverage:
             }
         )
         assert sample.flops() > 0
+
+
+def _mm_event(M, K, N):
+    return {
+        "name": "aiter::_hipb_mm",
+        "args": {
+            "Input Dims": [[M, K], [K, N], [], [M, N], [], [], [], [], [], []],
+            "Input type": [
+                "c10::BFloat16",
+                "c10::BFloat16",
+                "Scalar",
+                "c10::BFloat16",
+                "",
+                "",
+                "",
+                "",
+                "Scalar",
+                "",
+            ],
+            "Input Strides": [[K, 1], [1, K], [], [N, 1], [], [], [], [], [], []],
+            "Concrete Inputs": ["", "", "439546", "", "", "", "", "", "False", ""],
+        },
+    }
+
+
+class TestAiterHipbMmCoverage:
+    """aiter::_hipb_mm."""
+
+    def test_hipb_mm_is_a_plain_gemm(self):
+        model = aiter_hipb_mm(_mm_event(192, 6144, 50016))
+        assert model.flops() == 2 * 192 * 6144 * 50016
+        assert model.bytes() == (192 * 6144 * 2 + 6144 * 50016 * 2 + 192 * 50016 * 2)
+        assert model.param_details["bias"] is False
+        # mat2 arrives column-major
+        assert model.param_details["stride_B"] == (1, 6144)
+
+    def test_hipb_mm_without_matrix_shapes(self):
+        event = _mm_event(1, 1, 1)
+        event["args"]["Input Dims"][0] = []
+        model = aiter_hipb_mm(event)
+        assert model.flops() is None
+        assert model.bytes() is None
 
 
 class TestMoeExtensionsCoverage:
