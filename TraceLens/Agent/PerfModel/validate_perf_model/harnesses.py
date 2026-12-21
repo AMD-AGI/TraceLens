@@ -1076,8 +1076,7 @@ def _flash_attn_forward_event(args):
     The upstream perf-model class (``aiter__flash_attn_forward``) hardcodes
     ``bytes_per_element=2`` in its ``bytes()`` method, so changing
     ``in_dtype`` does not affect predicted bytes; it only flows through to
-    the test runner. ``get_compute_precision()`` returns ``None`` for this
-    class (it never populates ``param_details["dtype_A_B"]``).
+    the test runner.
     """
     S = args.seq_len
     d = args.head_dim
@@ -1119,13 +1118,13 @@ def _wrapper_fmha_v3_fwd_event(args):
     H_Q = args.num_heads_q
     in_t = _dtype_from_args(args, "in_dtype", "c10::BFloat16")
     concrete = [""] * 9
-    concrete[4] = "0.0"
-    concrete[6] = "true"
+    concrete[3] = "0.0"
+    concrete[5] = "true"
     event = {
         "name": "aiter::wrapper_fmha_v3_fwd",
         "args": {
-            "Input Dims": [[], [1, S, H_Q, d], [1, S, H_KV, d], [1, S, H_KV, d]],
-            "Input type": ["", in_t, in_t, in_t],
+            "Input Dims": [[1, S, H_Q, d], [1, S, H_KV, d], [1, S, H_KV, d]],
+            "Input type": [in_t, in_t, in_t],
             "Concrete Inputs": concrete,
         },
     }

@@ -5,6 +5,9 @@
 ###############################################################################
 
 from TraceLens.PerfModel.perf_model import (
+    aiter__flash_attn_backward,
+    aiter__fmha_v3_backward,
+    aiter__fmha_v3_forward,
     aiter__mha_fwd,
     aiter__fmha_v3_fwd,
     aiter__fmha_v4_fwd,
@@ -68,6 +71,7 @@ def _fwd_event(name, concrete=None):
         "name": name,
         "args": {
             "Input Dims": [_Q_SHAPE, _K_SHAPE, _V_SHAPE],
+            "Input type": ["c10::BFloat16"] * 3,
             "Concrete Inputs": concrete or _FWD_CONCRETE,
         },
     }
@@ -78,6 +82,7 @@ def _bwd_event():
         "name": "aiter::mha_bwd",
         "args": {
             "Input Dims": [_Q_SHAPE, _Q_SHAPE, _K_SHAPE, _V_SHAPE],
+            "Input type": ["c10::BFloat16"] * 4,
             "Concrete Inputs": _BWD_CONCRETE,
         },
     }
@@ -137,6 +142,104 @@ def test_aiter_mha_bwd_flops_greater_than_fwd():
     bwd = aiter__mha_bwd(_bwd_event())
     # Backward FLOPs > forward FLOPs (flash bwd is ~2.5x fwd for causal)
     assert bwd.flops() > fwd.flops()
+
+
+# ---------------------------------------------------------------------------
+# Traced layouts of the wrapper_fmha_v3 and _flash_attn_backward ops
+# ---------------------------------------------------------------------------
+
+# Cross-attention, so a Q/K/V index off by one fails or changes N_KV.
+_XQ_SHAPE = [2, 64, 16, 64]
+_XKV_SHAPE = [2, 96, 16, 64]
+_LSE_SHAPE = [2, 16, 64]
+_SCALE = "0.125"
+
+
+def _traced_event(name, dims, concrete):
+    return {
+        "name": name,
+        "args": {
+            "Input Dims": dims + [[]] * (len(concrete) - len(dims)),
+            "Input type": ["c10::BFloat16"] * len(dims)
+            + [""] * (len(concrete) - len(dims)),
+            "Concrete Inputs": concrete,
+        },
+    }
+
+
+def _assert_cross_attention(params, causal):
+    assert (params["N_Q"], params["N_KV"]) == (64, 96)
+    assert params["dropout"] == 0.0
+    assert params["causal"] is causal
+
+
+def test_wrapper_fmha_v3_fwd_uses_mha_fwd_layout():
+    # q, k, v, dropout_p, softmax_scale, is_causal, window_left, window_right, ...
+    event = _traced_event(
+        "aiter::wrapper_fmha_v3_fwd",
+        [_XQ_SHAPE, _XKV_SHAPE, _XKV_SHAPE],
+        ["", "", "", "0.", _SCALE, "False", "-1", "-1", "True", "False"],
+    )
+    model = aiter__fmha_v3_forward(event)
+    _assert_cross_attention(model.param_details, causal=False)
+    assert model.flops() == aiter__mha_fwd(event).flops()
+
+
+def test_wrapper_fmha_v3_bwd_uses_mha_bwd_layout():
+    # dout, q, k, v, out, lse, dropout_p, softmax_scale, is_causal, ...
+    event = _traced_event(
+        "aiter::wrapper_fmha_v3_bwd",
+        [_XQ_SHAPE, _XQ_SHAPE, _XKV_SHAPE, _XKV_SHAPE, _XQ_SHAPE, _LSE_SHAPE],
+        [""] * 6 + ["0.", _SCALE, "False", "-1", "-1", "False", "True", "0"],
+    )
+    model = aiter__fmha_v3_backward(event)
+    _assert_cross_attention(model.param_details, causal=False)
+    assert model.flops() == aiter__mha_bwd(event).flops()
+
+
+def _with_aiter_dummy(event):
+    # 2025 aiter called wrapper_* ops with torch.empty(1) before the real args.
+    args = event["args"]
+    return {
+        **event,
+        "args": {
+            "Input Dims": [[1]] + args["Input Dims"],
+            "Input type": ["float"] + args["Input type"],
+            "Concrete Inputs": [""] + args["Concrete Inputs"],
+        },
+    }
+
+
+def test_wrapper_fmha_v3_ops_skip_the_older_aiter_dummy():
+    fwd = _traced_event(
+        "aiter::wrapper_fmha_v3_fwd",
+        [_XQ_SHAPE, _XKV_SHAPE, _XKV_SHAPE],
+        ["", "", "", "0.", _SCALE, "True", "-1", "-1", "True", "False"],
+    )
+    bwd = _traced_event(
+        "aiter::wrapper_fmha_v3_bwd",
+        [_XQ_SHAPE, _XQ_SHAPE, _XKV_SHAPE, _XKV_SHAPE, _XQ_SHAPE, _LSE_SHAPE],
+        [""] * 6 + ["0.", _SCALE, "True", "-1", "-1", "False", "True", "0"],
+    )
+    for cls, event in ((aiter__fmha_v3_forward, fwd), (aiter__fmha_v3_backward, bwd)):
+        model = cls(_with_aiter_dummy(event))
+        _assert_cross_attention(model.param_details, causal=True)
+        assert model.param_details == cls(event).param_details
+        assert model.bytes() == cls(event).bytes()
+
+
+def test_flash_attn_backward_reads_q_after_dout():
+    # dout, q, k, v, out, lse, dq, dk, dv, alibi_slopes, dropout_p,
+    # softmax_scale, causal, ...
+    q, kv = _XQ_SHAPE, _XKV_SHAPE
+    event = _traced_event(
+        "aiter::_flash_attn_backward",
+        [q, q, kv, kv, q, _LSE_SHAPE, q, kv, kv],
+        [""] * 10 + ["0.", _SCALE, "False", "-1", "-1"],
+    )
+    model = aiter__flash_attn_backward(event)
+    _assert_cross_attention(model.param_details, causal=False)
+    assert model.flops() == aiter__mha_bwd(event).flops()
 
 
 # ---------------------------------------------------------------------------

@@ -31,6 +31,7 @@ from TraceLens.Agent.PerfModel.validate_perf_model.validator import (
     parse_counter_csv,
     parse_kernel_runtime_ns,
 )
+from TraceLens.PerfModel.perf_model import aiter__flash_attn_forward
 
 # Warmup, L2 flush and marker, then a measured call that launches two kernels.
 _DISPATCHES = [
@@ -476,12 +477,6 @@ def test_rocprofv3_failures_fail_the_row_unless_the_pass_is_optional(
             "MISMATCH",
             "Reason:               fp4 counter (SQ_INSTS_VALU_MFMA_MOPS_F6F4) is not available on gfx942",
         ),
-        (
-            "--op _flash_attn_forward",
-            {},
-            "N/A",
-            "SKIPPED - perf model returned no compute precision",
-        ),
     ],
 )
 def test_precision_check_compares_the_dominant_counter(
@@ -498,6 +493,26 @@ def test_precision_check_compares_the_dominant_counter(
     (row,) = _read_csv_rows(out / "validation_report.csv")
     assert row["precision_check"] == precision_check
     assert report_line in (out / "validation_report.txt").read_text()
+
+
+def test_precision_check_skips_without_compute_precision(
+    rocprof, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        aiter__flash_attn_forward, "get_compute_precision", lambda self: None
+    )
+    rocprof.counters = {}
+    out = tmp_path / "out"
+    _run_main(
+        monkeypatch,
+        *"--op _flash_attn_forward --arch gfx942 --output-dir".split(),
+        str(out),
+    )
+    (row,) = _read_csv_rows(out / "validation_report.csv")
+    assert row["precision_check"] == "N/A"
+    assert "SKIPPED - perf model returned no compute precision" in (
+        (out / "validation_report.txt").read_text()
+    )
 
 
 def test_category_batch_reports_each_op_and_marks_failures(

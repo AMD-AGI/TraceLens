@@ -512,34 +512,69 @@ def test_aten_flash_attention_forward_flops_matches_expected():
     assert m.flops() == expected
 
 
-def test_wrapper_varlen_fwd_indices_shift_by_one():
-    """The wrapper variant adds a leading ``out`` tensor; arg indices shift by +1."""
-    wrapper_event = {
-        "name": "aiter::wrapper_fmha_v3_varlen_fwd",
+def _renamed(event, name):
+    return {**event, "name": name}
+
+
+def _with_aiter_dummy(event):
+    # aiter up to early October 2025 called wrapper_* ops with torch.empty(1)
+    # before the real arguments.
+    args = event["args"]
+    return {
+        **event,
         "args": {
-            "Input Dims": (
-                [[32760, 40, 128]] + [[32760, 40, 128]] * 3 + [[2], [2]] + [[]] * 19
-            ),
-            "Input type": ["c10::BFloat16"] * 4
-            + ["int"] * 2
-            + ["Scalar"] * 13
-            + [""] * 6,
-            "Input Strides": [[5120, 128, 1]] * 4 + [[1], [1]] + [[]] * 19,
-            "Concrete Inputs": (
-                ["", "", "", "", "", ""]
-                + ["32760", "32760", "0"]
-                + ["0.", "0.088388347648318447", "0."]
-                + ["False", "False", "-1", "-1", "True", "False", "1"]
-                + [""] * 5
-            ),
+            "Input Dims": [[1]] + list(args["Input Dims"]),
+            "Input type": ["float"] + list(args["Input type"]),
+            "Input Strides": [[1]] + list(args["Input Strides"]),
+            "Concrete Inputs": [""] + list(args["Concrete Inputs"]),
         },
     }
-    m = aiter__fmha_v3_varlen_forward(wrapper_event)
-    p = m.param_details
-    assert p["N_Q"] == 32760 and p["N_KV"] == 32760
-    assert p["H_Q"] == 40 and p["d_h_qk"] == 128
-    assert p["max_seqlen_q"] == 32760.0
-    assert p["causal"] is False
+
+
+def _causal(event, idx):
+    concrete = list(event["args"]["Concrete Inputs"])
+    concrete[idx] = "True"
+    return {**event, "args": {**event["args"], "Concrete Inputs": concrete}}
+
+
+def test_varlen_causal_comes_after_zero_tensors():
+    # fwd: ..., logits_soft_cap[10], zero_tensors[11], is_causal[12]
+    # bwd: ..., softmax_scale[11], zero_tensors[12], is_causal[13]
+    for cls, event, causal_idx in (
+        (aiter__fmha_v3_varlen_fwd, _WAN22_VARLEN_FWD, 12),
+        (aiter__fmha_v3_varlen_bwd, _WAN22_VARLEN_BWD, 13),
+    ):
+        assert cls(event).param_details["causal"] is False
+        causal = cls(_causal(event, causal_idx))
+        assert causal.param_details["causal"] is True, cls
+        zero_tensors = cls(_causal(event, causal_idx - 1))
+        assert zero_tensors.param_details["causal"] is False, cls
+
+
+def test_wrapper_varlen_ops_parse_with_and_without_the_aiter_dummy():
+    # Causal forward, so an off-by-one scalar read changes the result. The
+    # backward event is cross-attention, which the model only allows non-causal.
+    for wrapper, direct, event, name in (
+        (
+            aiter__fmha_v3_varlen_forward,
+            aiter__fmha_v3_varlen_fwd,
+            _causal(_WAN22_VARLEN_FWD, 12),
+            "aiter::wrapper_fmha_v3_varlen_fwd",
+        ),
+        (
+            aiter__fmha_v3_varlen_backward,
+            aiter__fmha_v3_varlen_bwd,
+            _WAN22_VARLEN_BWD,
+            "aiter::wrapper_fmha_v3_varlen_bwd",
+        ),
+    ):
+        event = _renamed(event, name)
+        expected = direct(event)
+        for traced in (event, _with_aiter_dummy(event)):
+            model = wrapper(traced)
+            assert model.param_details == expected.param_details, name
+            assert model.flops() == expected.flops(), name
+            assert model.bytes() == expected.bytes(), name
 
 
 def test_aiter_fmha_v3_bwd_uses_mha_bwd_layout():
@@ -549,6 +584,7 @@ def test_aiter_fmha_v3_bwd_uses_mha_bwd_layout():
         "name": "aiter::fmha_v3_bwd",
         "args": {
             "Input Dims": [qkv, qkv, qkv, qkv],
+            "Input type": ["c10::BFloat16"] * 4,
             "Concrete Inputs": [
                 "",
                 "",

@@ -5099,15 +5099,19 @@ class TestSdpaExtendedCoverage:
             (perf_model.flash_attn_v3_forward, [""] * 24 + ["True"], None),
             (
                 perf_model.aiter__fmha_v3_forward,
-                [""] * 4 + ["0.0"] + [""] + ["True"],
-                [(), [2, 64, 8, 64], [2, 64, 8, 64], [2, 64, 8, 64]],
+                [""] * 3 + ["0.0"] + [""] + ["True"],
+                None,
             ),
             (
                 perf_model.aiter__fmha_v3_backward,
-                [""] * 9 + ["True"],
-                [(), [2, 64, 8, 64], [2, 64, 8, 64], [2, 64, 8, 64], ()],
+                [""] * 6 + ["0.0"] + [""] + ["True"],
+                [[2, 64, 8, 64]] * 5,
             ),
-            (perf_model.aiter__flash_attn_backward, [""] * 12 + ["True"], None),
+            (
+                perf_model.aiter__flash_attn_backward,
+                [""] * 12 + ["True"],
+                [[2, 64, 8, 64]] * 9,
+            ),
         ],
     )
     def test_sdpa_v3_variants(self, cls, concrete, dims):
