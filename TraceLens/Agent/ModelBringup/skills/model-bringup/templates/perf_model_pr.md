@@ -17,7 +17,7 @@ Keep the sections in order. Changes lists only the lines that apply. Omit Ratio 
 - Performance model: `<class>` in `<extension file>`, a subclass of `<base class>`. FLOPs are `<formula>`. Bytes are `<terms>`.
 - Perf model mapping: `<op>` in `get_pseudo_op_mappings()` (`pseudo_ops_perf_utils.py`).
 - Category mapping: `<op>` → `<category>` in `get_pseudo_op_category_only_mappings()` (`pseudo_ops_perf_utils.py`). Category only: <why no perf model, e.g. a `(Synthetic Op)` name>.
-- Validator harness: `<name>` in `harnesses.py`.
+- Tests: `<test methods>` in `tests/test_perfmodel_extensions.py`.
 
 ## Validation
 
