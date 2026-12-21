@@ -25,9 +25,15 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     PHASE_DECODE_ONLY,
     PHASE_PREFILL_ONLY,
     PHASE_PREFILLDECODE,
-    SPEC_ROLE_DRAFTER,
-    SPEC_ROLE_DRAFTER_EXTEND,
-    SPEC_ROLE_TARGET,
+    CAPTURE_ROLE_DRAFTER,
+    CAPTURE_ROLE_DRAFTER_EXTEND,
+    CAPTURE_ROLE_TARGET,
+    SPEC_PHASE_DRAFT_DECODE,
+    SPEC_PHASE_DRAFT_EXTEND,
+    SPEC_PHASE_DRAFT_PREFILL,
+    SPEC_PHASE_MIXED,
+    SPEC_PHASE_PREFILL,
+    SPEC_PHASE_VERIFY,
     CaptureAnnotation,
     IterationAnnotation,
     average_detail,
@@ -42,7 +48,7 @@ from TraceLens.TraceUtils.utils.annotation_utils import (
     is_prefill_only,
     iteration_details,
     spec_decode_batch_sizes,
-    spec_decode_role,
+    spec_span_roles,
 )
 
 # Case tables: (name, kind, expected_fields, expected_meta)
@@ -950,14 +956,14 @@ def test_draft_spans_are_not_iteration_roots(name):
     assert find_known_annotations([_event(name)]) == []
 
 
-def test_spec_decode_role():
-    assert spec_decode_role("step[VERIFY bs=32]") == SPEC_ROLE_TARGET
-    assert spec_decode_role("step[TARGET_VERIFY bs=7]") == SPEC_ROLE_TARGET
-    assert spec_decode_role("draft") == SPEC_ROLE_DRAFTER
-    assert spec_decode_role("draft_extend") == SPEC_ROLE_DRAFTER_EXTEND
-    assert spec_decode_role("step[DRAFT bs=32]") == SPEC_ROLE_DRAFTER
-    assert spec_decode_role("step[DRAFT bs=1 toks=1362]") is None
-    assert spec_decode_role("step[DECODE bs=32]") is None
+def test_spec_span_roles_capture():
+    assert spec_span_roles("step[VERIFY bs=32]").capture == CAPTURE_ROLE_TARGET
+    assert spec_span_roles("step[TARGET_VERIFY bs=7]").capture == CAPTURE_ROLE_TARGET
+    assert spec_span_roles("draft").capture == CAPTURE_ROLE_DRAFTER
+    assert spec_span_roles("draft_extend").capture == CAPTURE_ROLE_DRAFTER_EXTEND
+    assert spec_span_roles("step[DRAFT bs=32]").capture == CAPTURE_ROLE_DRAFTER
+    assert spec_span_roles("step[DRAFT bs=1 toks=1362]").capture is None
+    assert spec_span_roles("step[DECODE bs=32]").capture is None
 
 
 DFLASH_DRAFT = "step[DRAFT bs=1 g_sq=8 g_sqsq=64 g_sqsk=16512 g_sk=2064 forward_id=7]"
@@ -1005,7 +1011,7 @@ VLLM_SAMPLE_PARTIAL = (
 
 
 def test_vllm_sample_is_drafter_not_an_iteration_root():
-    assert spec_decode_role(VLLM_SAMPLE) == SPEC_ROLE_DRAFTER
+    assert spec_span_roles(VLLM_SAMPLE).capture == CAPTURE_ROLE_DRAFTER
     assert not IterationAnnotation(VLLM_SAMPLE).matched
     assert find_known_annotations([_event(VLLM_SAMPLE)]) == []
     assert [e["name"] for e in find_spec_decode_annotations([_event(VLLM_SAMPLE)])] == [
@@ -1068,22 +1074,30 @@ def test_atom_proposer_spans_are_not_iteration_roots(name):
     assert find_known_annotations([_event(name)]) == []
 
 
-def test_atom_spec_decode_role():
-    assert spec_decode_role("decode[bs=32 tok=128 d=32 spec=3]") == SPEC_ROLE_TARGET
+def test_atom_spec_span_roles_capture():
     assert (
-        spec_decode_role(
+        spec_span_roles("decode[bs=32 tok=128 d=32 spec=3]").capture
+        == CAPTURE_ROLE_TARGET
+    )
+    assert (
+        spec_span_roles(
             "decode[bs=32 tok=128 d=32 spec=3 sqsq=512 sqsk=262144 sk=65536]"
-        )
-        == SPEC_ROLE_TARGET
+        ).capture
+        == CAPTURE_ROLE_TARGET
     )
-    assert spec_decode_role("decode[bs=64 tok=64 d=64]") is None
-    assert spec_decode_role("prefill[bs=2 tok=14721 ctx=[7803, 6918]]") is None
-    assert spec_decode_role("propose_eagle[0/3 tok=4 bs=1]") == SPEC_ROLE_DRAFTER_EXTEND
+    assert spec_span_roles("decode[bs=64 tok=64 d=64]").capture is None
+    assert spec_span_roles("prefill[bs=2 tok=14721 ctx=[7803, 6918]]").capture is None
     assert (
-        spec_decode_role("propose_eagle[1/3 tok=1 bs=1/1 graph]") == SPEC_ROLE_DRAFTER
+        spec_span_roles("propose_eagle[0/3 tok=4 bs=1]").capture
+        == CAPTURE_ROLE_DRAFTER_EXTEND
     )
     assert (
-        spec_decode_role("propose_eagle[2/3 tok=1 bs=1/1 graph]") == SPEC_ROLE_DRAFTER
+        spec_span_roles("propose_eagle[1/3 tok=1 bs=1/1 graph]").capture
+        == CAPTURE_ROLE_DRAFTER
+    )
+    assert (
+        spec_span_roles("propose_eagle[2/3 tok=1 bs=1/1 graph]").capture
+        == CAPTURE_ROLE_DRAFTER
     )
 
 
@@ -1212,3 +1226,29 @@ def test_find_phase_from_window_on_empty_input():
         "avg_bs": 0,
         "avg_conc": 0,
     }
+
+
+@pytest.mark.parametrize(
+    "name,phase",
+    [
+        ("step[VERIFY bs=32]", SPEC_PHASE_VERIFY),
+        ("step[TARGET_VERIFY bs=7]", SPEC_PHASE_VERIFY),
+        ("draft", SPEC_PHASE_DRAFT_DECODE),
+        ("draft_extend", SPEC_PHASE_DRAFT_EXTEND),
+        ("step[DRAFT bs=32]", SPEC_PHASE_DRAFT_DECODE),
+        ("step[DRAFT bs=1 toks=1362]", SPEC_PHASE_DRAFT_PREFILL),
+        ("step[EXTEND bs=2 toks=14721]", SPEC_PHASE_PREFILL),
+        ("step[MIXED bs=2]", SPEC_PHASE_MIXED),
+        (NATIVE_DECODE, SPEC_PHASE_VERIFY),
+        (DETAILED_DECODE, SPEC_PHASE_VERIFY),
+        ("execute_context_2(14721)_generation_0(0)", SPEC_PHASE_PREFILL),
+        (DETAILED_MIXED, SPEC_PHASE_MIXED),
+        (
+            "sample_4_context_0(sq0sk0sqsq0sqsk0)_generation_1(sq4sk46sqsq16sqsk184)",
+            None,
+        ),
+        ("scheduler.run_batch", None),
+    ],
+)
+def test_spec_span_roles_phase(name, phase):
+    assert spec_span_roles(name).phase == phase

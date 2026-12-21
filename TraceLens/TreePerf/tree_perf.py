@@ -34,6 +34,7 @@ from ..PerfModel.torch_op_mapping import (
 from ..Trace2Tree.extensions import apply_pseudo_op_extensions
 from ..Trace2Tree.trace_capture_merge_experimental import merge_capture_trace_into_graph
 from ..Trace2Tree.trace_to_tree import JaxTraceToTree, TraceToTree
+from ..TraceUtils.utils.annotation_utils import SpecDecodeSpans
 from ..util import DataLoader, JaxProfileProcessor, TraceEventUtils, merge_intervals
 from .gpu_event_analyser import GPUEventAnalyser, JaxGPUEventAnalyser
 from .jax_analyses import JaxAnalyses
@@ -433,6 +434,28 @@ class TreePerfAnalyzer:
             f"Recompute detection: found {len(recompute_roots)} recompute_fn regions, "
             f"marked {marked} events"
         )
+
+    def tag_spec_decode_phases(self, df_unified_perf: pd.DataFrame) -> pd.DataFrame:
+        """Copy of *df_unified_perf* with a leading ``spec_phase`` column.
+
+        Each op takes the phase of the innermost spec-decode span its CPU launch
+        falls in (``SpecDecodeSpans.phase_at``). Graph-replayed ops carry their
+        launch's timestamp after the capture merge.
+        """
+        spans = SpecDecodeSpans.from_events(
+            self.tree.annotation_events + self.tree.python_function_events
+        )
+        df = df_unified_perf.copy()
+        df.insert(
+            0,
+            "spec_phase",
+            df["UID"].map(
+                lambda uid: spans.phase_at(
+                    self.tree.get_UID2event(uid)[TraceEventUtils.TraceKeys.TimeStamp]
+                )
+            ),
+        )
+        return df
 
     def agg_kernels_in_subtree(self, event, filter_func=None, verbose=False):
         if filter_func is None:
@@ -2344,6 +2367,8 @@ class TreePerfAnalyzer:
             grouping_cols.append("num_kernels")
         if "is_recompute" in df_temp.columns:
             grouping_cols.append("is_recompute")
+        if "spec_phase" in df_temp.columns:
+            grouping_cols.insert(0, "spec_phase")
 
         # Convert columns to string for grouping
         str_col_names = []
