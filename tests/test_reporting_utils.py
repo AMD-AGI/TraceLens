@@ -3182,6 +3182,25 @@ class TestWriteReportOutputs:
         )
         assert xlsx.exists()
 
+    def test_trace_checks_json_named_after_xlsx_when_no_csvs_dir(self, tmp_path):
+        from TraceLens.TraceUtils.utils import trace_check
+
+        trace_check.run_trace_checks([], framework="pytorch")
+        xlsx = tmp_path / "my_report.xlsx"
+        write_report_outputs(self._dfs(), xlsx_path=str(xlsx))
+        assert (tmp_path / "my_report_trace_checks.json").exists()
+        assert not (tmp_path / "trace_checks.json").exists()
+
+    def test_trace_checks_json_plain_name_when_csvs_dir_given(self, tmp_path):
+        from TraceLens.TraceUtils.utils import trace_check
+
+        trace_check.run_trace_checks([], framework="pytorch")
+        xlsx = tmp_path / "my_report.xlsx"
+        csvs = tmp_path / "csvs"
+        write_report_outputs(self._dfs(), xlsx_path=str(xlsx), csvs_dir=str(csvs))
+        assert (csvs / "trace_checks.json").exists()
+        assert not (csvs / "my_report_trace_checks.json").exists()
+
     def test_sheet_named_like_openpyxl_default(self, tmp_path):
         # "sheet" collides case-insensitively with openpyxl's default "Sheet",
         # so openpyxl renames it; the worksheet lookup must not rely on the

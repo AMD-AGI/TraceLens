@@ -201,12 +201,22 @@ def write_report_outputs(
                     worksheet.column_dimensions[col_letter].hidden = True
         logger.info("Wrote %s", xlsx_path)
 
-    output_dir = csvs_dir or (os.path.dirname(xlsx_path) or "." if xlsx_path else None)
+    if csvs_dir:
+        output_dir = csvs_dir
+        trace_checks_filename = "trace_checks.json"
+    elif xlsx_path:
+        output_dir = os.path.dirname(xlsx_path) or "."
+        xlsx_stem = os.path.splitext(os.path.basename(xlsx_path))[0]
+        trace_checks_filename = f"{xlsx_stem}_trace_checks.json"
+    else:
+        output_dir = None
+        trace_checks_filename = "trace_checks.json"
+
     if output_dir:
         try:
             from TraceLens.TraceUtils.utils import trace_check
 
-            trace_check.write_accumulated_json(output_dir)
+            trace_check.write_accumulated_json(output_dir, trace_checks_filename)
         except ImportError:
             pass
 
