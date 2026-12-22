@@ -19,6 +19,7 @@ import functools
 import importlib
 import inspect
 import os
+import re
 from pathlib import Path
 
 from TraceLens.PerfModel.torch_op_mapping import op_to_perf_model_class_map
@@ -29,6 +30,7 @@ PERF_MODEL_EXT = "TraceLens.PerfModel.extensions.perf_model_extensions"
 MOE_EXT = "TraceLens.PerfModel.extensions.moe_perf_model_extensions"
 RMSNORM_EXT = "TraceLens.PerfModel.extensions.rmsnorm_perf_model_extensions"
 ATTN_EXT = "TraceLens.PerfModel.extensions.attention_perf_model_extensions"
+DSV41_MONO_EXT = "TraceLens.PerfModel.extensions.dsv41_mono_perf_model_extensions"
 PERF_MODEL = "TraceLens.PerfModel.perf_model"
 CORE_OP_MAP = "TraceLens.PerfModel.torch_op_mapping"
 
@@ -57,6 +59,14 @@ _TRACE_DTYPE_MAP = {
     "u16": "unsigned short",
     "u32": "unsigned int",
 }
+_DSV41_K1_TRACE_NAME = "launcher_shapes::DSV41MonoRunner_k1"
+_DSV41_K1_BUILD_KEYS = (
+    "s12_tp4_kt1_f1_i0",
+    "s12_tp4_kt0_f1_i1",
+    "s12_tp4_kt1_f0_i0",
+    "s12_tp4_kt0_f0_i1",
+    "s10_tp4_kt1_f0_i0_e128_k3_u1_w192",
+)
 _TRACE_DTYPE_NAMES = (
     "unsigned short",
     "unsigned char",
@@ -248,11 +258,14 @@ def run_perf_model_from_event(
     input_strides,
     concrete_inputs,
     attn_params=None,
+    trace_kernels=None,
 ):
     """Evaluate the perf model for a ``unified_perf_summary.csv`` row.
 
     Builds the event from the row's columns and resolves the class from
-    TraceLens's ``op_to_perf_model_class_map``.
+    TraceLens's ``op_to_perf_model_class_map``. ``trace_kernels`` (the row's
+    kernel names) become the event's ``kernel_details``, for models that read
+    the launched kernel; without them a placeholder kernel is used.
     """
     event = {
         "name": trace_name,
@@ -267,8 +280,9 @@ def run_perf_model_from_event(
         event["args"]["Concrete Inputs"] = list(concrete_inputs)
     if attn_params:
         event["annotation"] = chunk_stats_annotation(attn_params)
-    event["kernel_names"] = ["placeholder_kernel"]
-    event["kernel_details"] = [{"name": "placeholder_kernel"}]
+    kernels = list(trace_kernels or ["placeholder_kernel"])
+    event["kernel_names"] = kernels
+    event["kernel_details"] = [{"name": name} for name in kernels]
     model_cls = op_to_perf_model_class_map.get(trace_name)
     if model_cls is None:
         raise ValueError(f"No perf model class found for trace name '{trace_name}'")
@@ -1765,6 +1779,91 @@ def _fused_rms_mxfp4_quant_event(args):
 
 
 # ---------------------------------------------------------------------------
+# DeepSeek-V4.1 AMD mono decode (sgl-amd-mono), replay/dsv41_mono.py
+# ---------------------------------------------------------------------------
+_DSV41_K2 = "launcher_shapes::DSV41MonoRunner_k2"
+
+
+@register(
+    "dsv41_mono_k2",
+    category="dsv41_mono",
+    description="sgl-amd-mono DeepSeek-V4.1 K2 decode launch (attention back + MoE, TP all-reduces)",
+    model=(DSV41_MONO_EXT, "dsv41_mono_k2"),
+    defaults={
+        "M": 12,
+        "E": 384,
+        "topk": 6,
+        "tp": 4,
+        "ug_groups": 2,
+        "swa_width": 128,
+        "compressed": 1,
+        "index_source": 0,
+        "kv_window": 128,
+        "kv_topk": 512,
+        "swa_block": 256,
+        "comp_block": 128,
+    },
+    required_args=["M", "E", "topk", "tp", "compressed", "kv_window", "kv_topk"],
+    trace_names=(_DSV41_K2,),
+    csv_harness=True,
+)
+def _dsv41_mono_k2_event(args):
+    """Event for a ``DSV41MonoRunner.k2`` launch; every row fills its key
+    budget (``kv_window`` = ``swa_width``, ``kv_topk`` = 512 on a compressed
+    layer), the model's no-annotation case."""
+    M, c, i = args.M, int(bool(args.compressed)), int(bool(args.index_source))
+    route = {"e": (args.E, 384), "k": (args.topk, 6), "u": (args.ug_groups, 2)}
+    route["w"] = (args.swa_width, 128)
+    suffix = "".join(f"_{f}{v}" for f, (v, base) in route.items() if v != base)
+    topk_rows = M if c or i else 48
+    comp_page = -(-args.comp_block * 584 // 576) * 576 if c else 0
+    swa_page = -(-args.swa_block * 584 // 576) * 576
+    key = f"s{M}_tp{args.tp}_c{c}_i{i}{suffix}"
+    return {
+        "name": _DSV41_K2,
+        "kernel_details": [{"name": f"aiter::dsv41_mono_k2_{key}"}],
+        "args": {
+            "Input Dims": [
+                [],
+                [M],
+                [64, swa_page],
+                [],
+                [64, comp_page] if c else [],
+                [],
+                [],
+                [M],
+                [[M, args.swa_width], [M], [topk_rows, 512], [topk_rows]],
+                [],
+            ],
+            "Input type": [
+                "Scalar",
+                "long int",
+                "unsigned char",
+                "Scalar",
+                "unsigned char" if c else "",
+                "Scalar",
+                "",
+                "long int",
+                "TensorList",
+                "Scalar",
+            ],
+            "Concrete Inputs": [
+                str(M),
+                "",
+                "",
+                str(args.swa_block),
+                "",
+                str(args.comp_block if c else 0),
+                "",
+                "",
+                "",
+                str(bool(i)),
+            ],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # ATOM FlyDSL ops (replay/ has no test_<key> for these yet, so only the perf
 # model is exercised)
 # ---------------------------------------------------------------------------
@@ -1830,6 +1929,118 @@ def _atom_flydsl_gdr_decode_event(args):
         H_K=max(1, args.num_heads_kv // 2),
         annotation=f"attn_0_0_{args.seq_len}_0_0_0_0",
     )
+
+
+@register(
+    "sglang_topk_transform_paged_v2",
+    category="attention",
+    description="SGLang DeepSeek-V4 paged top-k v2 (topk_transform_paged_v2)",
+    model=(ATTN_EXT, "sglang_topk_transform_paged_v2"),
+    defaults={
+        "M": 12,
+        "N": 1048704,
+        "K": 512,
+        "page_size": 64,
+        "page_table_cols": 16392,
+        "with_raw": 1,
+        "annotation": (
+            "step[VERIFY bs=2 g_sq=12 g_sqsq=72 g_sqsk=3168768 g_sk=528128 forward_id=0]"
+        ),
+    },
+    required_args=["M", "N", "K", "page_size", "page_table_cols", "with_raw"],
+    trace_names=("launcher_shapes::topk_transform_paged_v2",),
+    csv_harness=True,
+)
+def _sglang_topk_transform_paged_v2_event(args):
+    """Event for ``launcher_shapes::topk_transform_paged_v2``.
+
+    ``M`` rows, ``N`` scores width, ``K`` top-k, ``page_table_cols`` page-table
+    columns (0: no page table), ``with_raw`` whether ``out_raw_indices`` is
+    given; ``annotation`` is the detailed step annotation that sets each row's
+    length.
+    """
+    rows, width, topk = args.M, args.N, args.K
+    pt = [rows, args.page_table_cols] if args.page_table_cols else []
+    raw = [rows, topk] if args.with_raw else []
+    return {
+        "name": "launcher_shapes::topk_transform_paged_v2",
+        "args": {
+            "Input Dims": [
+                [rows, width],
+                [rows],
+                pt,
+                [rows, topk],
+                [],
+                [rows + 1, 2],
+                raw,
+            ],
+            "Input type": [
+                "float",
+                "int",
+                "int" if pt else "",
+                "int",
+                "Scalar",
+                "int",
+                "int" if raw else "",
+            ],
+            "Concrete Inputs": ["", "", "", "", str(args.page_size), "", ""],
+        },
+        "annotation": args.annotation,
+        "kernel_names": ["placeholder_kernel"],
+        "kernel_details": [{"name": "placeholder_kernel"}],
+    }
+
+
+# ---------------------------------------------------------------------------
+# SGLang AMD monokernels (sgl-amd-mono)
+# ---------------------------------------------------------------------------
+@register(
+    "dsv41_mono_k1",
+    category="dsv41_mono",
+    description="DeepSeek-V4.1 monokernel K1: mHC attention seam and attention front",
+    model=(DSV41_MONO_EXT, "dsv41_mono_k1"),
+    defaults={"build_key": _DSV41_K1_BUILD_KEYS[0]},
+    trace_names=(_DSV41_K1_TRACE_NAME,),
+    csv_harness=True,
+)
+def _dsv41_mono_k1_event(args):
+    """Event for one K1 build key, laid out as the trace records the launch."""
+    build = dict(re.findall(r"([a-z]+)(\d+)", args.build_key))
+    S, fold, index = int(build["s"]), build["f"] == "1", build["i"] == "1"
+    hc, hidden, window = 4, 5120, int(build.get("w", 128))
+    mix_dims = ([S, hidden], [S, hc], [S, hc, hc]) if fold else ([], [], [])
+    mix_types = (_BF16, "float", "float") if fold else ("", "", "")
+    return {
+        "name": _DSV41_K1_TRACE_NAME,
+        "args": {
+            "Input Dims": [
+                mix_dims[0],
+                [S, hc, hidden],
+                *mix_dims[1:],
+                [S, hc],
+                [S],
+                [S],
+                [551, 149760],
+                [],
+                [[S, window], [S], [S, 512], [S]],
+                [],
+            ],
+            "Input type": [
+                mix_types[0],
+                _BF16,
+                *mix_types[1:],
+                "float",
+                "long int",
+                "long int",
+                "unsigned char",
+                "Scalar",
+                "TensorList",
+                "Scalar",
+            ],
+            "Concrete Inputs": [""] * 8 + ["256", "", str(index)],
+        },
+        "kernel_details": [{"name": f"aiter::dsv41_mono_k1_{args.build_key}"}],
+    }
 
 
 # ---------------------------------------------------------------------------

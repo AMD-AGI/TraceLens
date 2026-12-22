@@ -79,6 +79,8 @@ _INFERENCE_ANNOTATION_OP_PREFIXES = [
     "launcher_shapes::triton_sparse_mla_decode_splitk",
     "launcher_shapes::fp8_mqa_logits",
     "launcher_shapes::Gfx950FusedIndexer_run",
+    "launcher_shapes::topk_transform_paged_v2",
+    "launcher_shapes::DSV41MonoRunner_k2",
 ]
 
 
