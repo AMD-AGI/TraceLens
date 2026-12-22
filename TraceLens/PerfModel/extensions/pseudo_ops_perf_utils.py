@@ -94,6 +94,17 @@ def _get_attention_mappings():
         "aiter::linear_attention_with_output_base": attention_perf_model_extensions.gdn_attention_core,
         "sglang_profiler::fused_recurrent_fused_recurrent_gated_delta_rule_packed_decode": attention_perf_model_extensions.sglang_gdn_packed_decode,
         # DeepSeek-V4 MXFP4 indexer logits
+        # SGLang Trace2Tree pseudo parents (injectors)
+        "pseudo_pa_mqa_logits_fp4": attention_perf_model_extensions.pseudo_pa_mqa_logits_fp4,
+        "pseudo_quantize_fp4_indexer": attention_perf_model_extensions.pseudo_quantize_fp4_indexer,
+        "pseudo_hc_boundary": perf_model_extensions.hc_boundary,
+        "pseudo_hc_mix_reduce_sinkhorn": perf_model_extensions.hc_mix_reduce_sinkhorn,
+        "pseudo_mxfp8_gemv": perf_model_extensions.mxfp8_gemv,
+        "pseudo_router_gemv_split_k": perf_model_extensions.router_gemv_split_k,
+        "pseudo_router_gate": perf_model_extensions.router_gate,
+        "pseudo_rmsnorm_fake_quant_fp8": rmsnorm_perf_model_extensions.rmsnorm_fake_quant_fp8,
+        "pseudo_op::moe_flydsl_gemm2_a4w4": moe_perf_model_extensions.moe_flydsl_stage2,
+        # Direct cpu_op maps (landed with #1176)
         "aiter::_fwd_sched_raw": attention_perf_model_extensions.pa_mqa_logits_mxfp4,
         "sgl_kernel::deepseek_v4_topk_transform_512": attention_perf_model_extensions.sgl_kernel_deepseek_v4_topk_transform_512,
         "sgl_kernel::fast_topk": attention_perf_model_extensions.sgl_kernel_fast_topk,
@@ -268,6 +279,45 @@ def get_pseudo_op_mappings():
     return pseudo_op_mappings
 
 
+def _get_flash_category_only_mappings():
+    """Category-only fallbacks for Flash SGLang synthetic ops (FLOPs live on injected pseudo parents)."""
+    return {
+        # Flash SGLang Synthetic Op fallbacks (category only — FLOPs live on
+        # injected pseudo parents). Exact names observed on Flash non-MTP CSVs.
+        "hipModuleLaunchKernel->pa_mqa_logits_fp4_kernel_0 (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->pa_mqa_logits_fp4_prefill_kernel_0 (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_quantize_fp4_indexer_kernel (Synthetic Op)": "GroupQuant",
+        "hipModuleLaunchKernel->_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_1_UNIFORM_0_MAIN_IS_FP8_1 (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_3_UNIFORM_0_MAIN_IS_FP8_1 (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_4_UNIFORM_0_MAIN_IS_FP8_1 (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_aiter_sparse_decode_reduce_kernel (Synthetic Op)": "InferenceAttention",
+        "hipModuleLaunchKernel->_hc_boundary_partial_kernel (Synthetic Op)": "mHC",
+        "hipLaunchKernel->void sglang::hc_boundary_hip::hc_boundary_prefill_kernel<true, true>(sglang::hc_boundary_hip::Params) (Synthetic Op)": "mHC",
+        "hipLaunchKernel->void sglang::hc_boundary_hip::hc_boundary_prefill_kernel<false, false>(sglang::hc_boundary_hip::Params) (Synthetic Op)": "mHC",
+        "hipModuleLaunchKernel->_hc_mix_reduce_sinkhorn_vec_kernel (Synthetic Op)": "mHC",
+        "hipModuleLaunchKernel->_rmsnorm_fake_quant_fp8_kernel (Synthetic Op)": "RMSNorm",
+        "hipModuleLaunchKernel->_router_gemv_split_k_kernel (Synthetic Op)": "MoE_aux",
+        "hipModuleLaunchKernel->_router_gate_kernel (Synthetic Op)": "MoE_aux",
+        "hipModuleLaunchKernel->_mxfp8_shuffled_gemm_kernel (Synthetic Op)": "GEMM",
+        "hipModuleLaunchKernel->_mxfp8_quant_kernel (Synthetic Op)": "GroupQuant",
+        # No reduction perf model: stage2 FLOPs/bytes describe the GEMM, not the
+        # reduction kernel, so keep it category-only (same bucket as stage2).
+        "pseudo_op::moe_flydsl_moe_reduction": "MoE_unfused",
+        "hipLaunchKernel->void sglang::fused_k_norm_rope_q_flashmla<__hip_bfloat16, 512l, 64l, long, 8, false>(sglang::FusedKNormRopeQFlashMLAParams) (Synthetic Op)": "FusedRoPE",
+        "aten::repeat_interleave->void compute_cuda_kernel<long>(long const*, long const*, long*, long, long) (Synthetic Op)": "InferenceAttention",
+        # Decode-only / CUDA-graph capture name variants (category-only).
+        "hipGraphLaunch->pa_mqa_logits_fp4_kernel_0 (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_quantize_fp4_indexer_kernel (Synthetic Op)": "GroupQuant",
+        "hipGraphLaunch->_pa_decode_sparse_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_NUM_SPLITS_4_UNIFORM_0_MAIN_IS_FP8_1 (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_aiter_sparse_decode_reduce_kernel (Synthetic Op)": "InferenceAttention",
+        "hipGraphLaunch->_hc_boundary_partial_kernel (Synthetic Op)": "mHC",
+        "hipGraphLaunch->_hc_mix_reduce_sinkhorn_vec_kernel (Synthetic Op)": "mHC",
+        "hipGraphLaunch->_rmsnorm_fake_quant_fp8_kernel (Synthetic Op)": "RMSNorm",
+        "hipGraphLaunch->_router_gemv_split_k_kernel (Synthetic Op)": "MoE_aux",
+        "hipGraphLaunch->_router_gate_kernel (Synthetic Op)": "MoE_aux",
+    }
+
+
 def get_pseudo_op_category_only_mappings():
     """
     Return a dictionary mapping pseudo-op names to category labels only.
@@ -279,7 +329,7 @@ def get_pseudo_op_category_only_mappings():
         dict: Mapping of op names to category strings.
     """
 
-    return {
+    mappings = {
         # MoE sort/permutation aux kernels (aiter moe_op_mxfp4.py); memory-bound, negligible FLOPs, classify only.
         "aiter::fused_dynamic_mxfp4_quant_moe_sort_hip": "MoE_aux",
         "aiter::unified_attention_with_output_base->_fused_qk_rope_reshape_and_cache_kernel (Synthetic Op)": "FusedRoPE",
@@ -335,3 +385,5 @@ def get_pseudo_op_category_only_mappings():
         "hipModuleLaunchKernel->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
         "launcher_shapes::Qwen4ExpPLEEmbeddingMethod_lookup_from_pinned->_lookup_ple_embedding_from_pinned_kernel.kd (Synthetic Op)": "IndexedCopy",
     }
+    mappings.update(_get_flash_category_only_mappings())
+    return mappings
