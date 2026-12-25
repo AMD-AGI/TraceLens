@@ -215,7 +215,8 @@ def generate_collective_report(
     report_dfs["nccl_summary_implicit_sync"] = (
         nccl_analyser.build_df_summary_nccl_implicit_sync_cat(agg_metrics=agg_metrics)
     )
-    report_dfs["nccl_summary_long"] = nccl_analyser.build_df_summary_long()
+    # Keep per-rank timings and counts even when collective metadata is missing.
+    report_dfs["nccl_summary_long"] = nccl_analyser.build_df_summary_long(dropna=False)
 
     print("Generating all2allv summary...")
     df_summary_all2allv = nccl_analyser.build_df_summary_nccl_all2allv(

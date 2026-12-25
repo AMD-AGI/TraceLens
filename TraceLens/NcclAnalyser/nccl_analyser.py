@@ -372,6 +372,7 @@ class NcclAnalyser:
             "stream",
         ],
         include_count=True,
+        dropna=True,
     ):
         """
         Summarizes df_long based on specified aggregation metrics.
@@ -384,6 +385,8 @@ class NcclAnalyser:
             Columns to group by
         include_count : bool
             Whether to include count of operations in the summary
+        dropna : bool
+            Exclude rows with missing grouping keys by default.
 
         Returns:
         --------
@@ -412,7 +415,7 @@ class NcclAnalyser:
             agg_dict["collective_id"] = "count"
 
         # Group and aggregate
-        summary_df = df.groupby(group_by_cols).agg(agg_dict)
+        summary_df = df.groupby(group_by_cols, dropna=dropna).agg(agg_dict)
 
         # Flatten the multi-index columns
         summary_df.columns = [

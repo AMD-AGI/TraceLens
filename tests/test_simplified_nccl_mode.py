@@ -199,6 +199,39 @@ class TestSimplifiedStragglerAnalysis:
 class TestSimplifiedSummary:
     """Verify the summary table works in simplified mode."""
 
+    def test_long_summary_without_metadata(self, tmpdir):
+        from TraceLens.Reporting.generate_multi_rank_collective_report_pytorch import (
+            generate_collective_report,
+        )
+
+        _write_traces(tmpdir, 2, 3, include_pg=False)
+        report = generate_collective_report(
+            trace_pattern=os.path.join(tmpdir, "rank_*.json.gz"),
+            world_size=2,
+            gpus_per_node=2,
+            output_csvs_dir=os.path.join(tmpdir, "report"),
+        )
+        summary = report["nccl_summary_long"]
+
+        assert summary["rank"].tolist() == [1, 0]
+        assert summary["operation_count"].tolist() == [3, 3]
+        assert summary["dur_sum"].tolist() == [159, 150]
+        assert summary["In msg size (MB)_first"].isna().all()
+
+    def test_long_summary_with_partial_metadata(self):
+        events = {}
+        for rank in range(4):
+            events[rank] = _make_trace(rank, 3, include_pg=True)["traceEvents"]
+            del events[rank][1]["args"]["dtype"]
+        analyser = NcclAnalyser([], world_size=4, preloaded_events=events)
+        # The single-profile coll_analysis sheet uses the default grouping.
+        assert analyser.build_df_summary_long()["operation_count"].sum() == 8
+        summary = analyser.build_df_summary_long(group_by_cols=["dtype"], dropna=False)
+
+        assert summary["operation_count"].tolist() == [8, 4]
+        assert summary["dur_sum"].tolist() == [436, 218]
+        assert summary["dtype"].isna().tolist() == [False, True]
+
     def test_summary_not_empty(self, tmpdir):
         files = _write_traces(tmpdir, 4, 20, include_pg=False)
         analyser = NcclAnalyser(files, world_size=4)
