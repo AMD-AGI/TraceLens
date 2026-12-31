@@ -384,7 +384,7 @@ ATOM is **single-node only** in Magpie — the cross-node Ray branch logs and sk
 
 #### AgentX workload
 
-AgentX has no targeted window or full-run choice: Magpie starts each capture after AIPerf's measured phase begins, so skip **Profiling mode** below and the `num_prompts` patch. Magpie also owns the AgentX profiler configuration: with `detailed_annotations: true` it sets the annotation, shape, stack and graph-capture options itself and rejects `--profiler-config` in `EXTRA_<FRAMEWORK>_ARGS`, so skip the **Common profiler flags** too, except the TraceLens kernel shape tool. Magpie does not pass `envs` to the AgentX server, so copy the tool to `<ifx>/kernel_shape_tool` (as in **Common SGLang flags**, step 1) and enable it through the AgentX launch overrides; the server container mounts `<ifx>` at the same path:
+AgentX has no targeted window or full-run choice: Magpie starts each capture after AIPerf's measured phase begins, so skip **Profiling mode** below and the `num_prompts` patch. Magpie also owns the AgentX profiler configuration: with `detailed_annotations: true` it asks TraceLens's `tracelens_patch` which profiler options the server supports, turns on the annotation, shape, stack and graph-capture ones itself, and rejects `--profiler-config` in `EXTRA_<FRAMEWORK>_ARGS`, so skip the **Common profiler flags** too, except the TraceLens kernel shape tool. Magpie does not pass `envs` to the AgentX server, so copy the tool to `<ifx>/kernel_shape_tool` (as in **Common SGLang flags**, step 1) and enable it through the AgentX launch overrides; the server container mounts `<ifx>` at the same path:
 
 ```yaml
 agentx:
@@ -405,7 +405,19 @@ start_seconds: 300        # wait this long after the measured phase starts
 detailed_annotations: true  # required: TraceLens needs the detailed annotations
 ```
 
-Magpie verifies that the serving framework supports `detailed_annotations` before the run and fails if it does not, which usually means the image needs the Step 1b patch. With `agentx.mode: fast` the measured phase lasts 1200 s, so `start_seconds` plus the capture must fit inside it.
+Magpie verifies that the serving framework supports `detailed_annotations` before the run and fails if it does not, which usually means the image needs the Step 1b patch. It runs `tracelens_patch` from a TraceLens checkout for this even with `tracelens.enabled: false`, so set these under `benchmark.profiler.tracelens` (the template has them):
+
+```yaml
+tracelens:
+  enabled: false
+  tracelens_repo_path: <TraceLens_repo>
+  capabilities: [detailed_annotations, graph_capture_trace, record_shapes, with_stack, trace_markers]
+```
+
+- Without `tracelens_repo_path`, Magpie uses `$TRACELENS_REPO_PATH` or clones TraceLens `main` into its cache, which needs network access and may not match the checkout that built the image.
+- `capabilities` is Magpie's default list without `kernel_shapes`. With `kernel_shapes`, Magpie also loads TraceLens's `generic_shape_profiler` when the image has it (images from `build_docker_*.sh` do), and it hooks the same kernels as the kernel shape tool above. Leaving out the other entries drops their profiler options from the capture.
+
+With `agentx.mode: fast` the measured phase lasts 1200 s, so `start_seconds` plus the capture must fit inside it.
 
 #### Profiling mode
 
@@ -777,10 +789,11 @@ python -m Magpie benchmark gap-analysis --trace-dir <results_dir> \
   profiler:
     tracelens:
       enabled: true
+      tracelens_repo_path: <TraceLens_repo>
       export_format: csv
       perf_report_enabled: true
       multi_rank_report_enabled: true
 ```
 
-TraceLens requires the `TraceLens` package installed on the host (not inside the container).
+TraceLens requires the `TraceLens` package installed on the host (not inside the container). Magpie patches the image with `tracelens_patch` from `tracelens_repo_path` (default: `$TRACELENS_REPO_PATH`, then a cached clone of TraceLens `main`).
 

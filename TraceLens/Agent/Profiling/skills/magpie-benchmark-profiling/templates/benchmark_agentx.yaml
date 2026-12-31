@@ -44,3 +44,10 @@ benchmark:
       flush_timeout_seconds: 1800
     tracelens:
       enabled: false # analysis runs in the TraceLens agent, not in Magpie
+      tracelens_repo_path: <TraceLens_repo> # Magpie runs its tracelens_patch for detailed_annotations
+      capabilities: # Magpie's defaults minus kernel_shapes; shapes come from kernel_shape_tool above
+        - detailed_annotations
+        - graph_capture_trace
+        - record_shapes
+        - with_stack
+        - trace_markers
