@@ -51,7 +51,7 @@ _OP_ATTENTION_MODES = {
 }
 
 _LOOKS_LIKE_OP = re.compile(
-    r"^(sglang_profiler::\S+|aiter::\S+|aten::\S+|"
+    r"^(kernel_shapes::\S+|launcher_shapes::\S+|sglang_profiler::\S+|aiter::\S+|aten::\S+|"
     r"hipGraphLaunch->\S+|hipLaunchKernel->\S+|hipModuleLaunchKernel->\S+)"
 )
 

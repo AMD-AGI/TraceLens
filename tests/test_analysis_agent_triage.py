@@ -3119,25 +3119,59 @@ def test_check_trace_flags_truncated_gzip(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "op_args, status, detail",
+    "op_name, op_args, status, detail",
     [
         (
+            "kernel_shapes::_gemm_kernel",
             {"Input Dims": [[2, 2]]},
             "PASS",
-            "1 sglang_profiler cpu_op(s) with Input Dims",
+            "1 shape profiler cpu_op(s) with Input Dims",
         ),
-        ({}, "FAIL", "1 sglang_profiler cpu_op(s) but none have Input Dims"),
-        (None, "FAIL", "no sglang_profiler:: cpu_op events"),
+        (
+            "launcher_shapes::gemm",
+            {"Input Dims": [[2, 2]]},
+            "PASS",
+            "1 shape profiler cpu_op(s) with Input Dims",
+        ),
+        (
+            "sglang_profiler::op",
+            {"Input Dims": [[2, 2]]},
+            "PASS",
+            "1 shape profiler cpu_op(s) with Input Dims",
+        ),
+        (
+            "kernel_shapes::_gemm_kernel",
+            {},
+            "FAIL",
+            "1 shape profiler cpu_op(s) but none have Input Dims",
+        ),
+        (
+            "aten::mm",
+            {"Input Dims": [[2, 2]]},
+            "FAIL",
+            "no kernel_shapes::, launcher_shapes:: or sglang_profiler:: cpu_op events",
+        ),
+        (
+            None,
+            None,
+            "FAIL",
+            "no kernel_shapes::, launcher_shapes:: or sglang_profiler:: cpu_op events",
+        ),
     ],
-    ids=["with_shape", "without_shape", "absent"],
+    ids=[
+        "generic_kernel",
+        "generic_launcher",
+        "kernel_shape_tool",
+        "without_shape",
+        "other_op",
+        "absent",
+    ],
 )
-def test_check_trace_sglang_shape_profiler(tmp_path, op_args, status, detail):
+def test_check_trace_sglang_shape_profiler(tmp_path, op_name, op_args, status, detail):
     torch_trace = tmp_path / "torch_trace"
     events = []
-    if op_args is not None:
-        events.append(
-            {"ph": "X", "cat": "cpu_op", "name": "sglang_profiler::op", "args": op_args}
-        )
+    if op_name is not None:
+        events.append({"ph": "X", "cat": "cpu_op", "name": op_name, "args": op_args})
     events.append({"ph": "X", "cat": "kernel", "name": "k"})
     write_json_gz(torch_trace / "rank0.json.gz", {"traceEvents": events})
     by_name = {c.name: c for c in check_trace(torch_trace, "sglang", None, 1)}

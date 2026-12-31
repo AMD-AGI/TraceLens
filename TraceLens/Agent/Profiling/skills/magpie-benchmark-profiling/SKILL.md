@@ -28,7 +28,7 @@ Follow **[reference.md](reference.md)** for every step (node and environment pro
 ```
 0. Gather execution environment (node: `local` or an SSH host; conda or virtual environments with Magpie and TraceLens; TraceLens root) and workload (fixed_seq or agentx)
 1. Use the named YAML, a matching one from Magpie examples/benchmarks, or a template; optionally build TraceLens-patched Docker image (vLLM, SGLang, or ATOM)
-2. Ensure torch profiler enabled; apply common graph/capture flags (SGLang: kernel shape tool, not shape discovery); fixed_seq: targeted vs full profiling; agentx: capture settings, plus profiler.tracelens checkout and capabilities
+2. Ensure torch profiler enabled; apply common graph/capture flags (SGLang: generic shape profiler, not shape discovery); fixed_seq: targeted vs full profiling; agentx: capture settings, plus profiler.tracelens checkout and capabilities
 3. Run: python -m Magpie benchmark --benchmark-config <yaml> (long-running; monitor via docker)
 4. Monitor container / logs on the target node
 5. After Step 6: triage.runner --bench-dir profile checks (skipped in unattended mode)

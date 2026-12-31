@@ -77,6 +77,7 @@ PYTHON_FUNCTION_MARK = b'"cat": "python_function"'
 KERNEL_MARK = b'"cat": "kernel"'
 INPUT_DIMS_MARK = b'"Input Dims"'
 NAME_RE = re.compile(rb'"name": "([^"]*)"')
+SHAPE_OP_PREFIXES = (b"kernel_shapes::", b"launcher_shapes::", b"sglang_profiler::")
 GRAPH_LAUNCH_RE = re.compile(rb'"name": "(?:hip|cuda)GraphLaunch\w*"')
 SHAPE_DIGIT_RE = re.compile(rb"\d")
 
@@ -274,10 +275,10 @@ def scan_trace(path):
             stats["cpu_op"] += 1
             if has_shape:
                 stats["cpu_op_with_shape"] += 1
-            if b"sglang_profiler::" in name:
-                stats["sglang_profiler"] += 1
+            if name.startswith(SHAPE_OP_PREFIXES):
+                stats["shape_op"] += 1
                 if has_shape:
-                    stats["sglang_profiler_with_shape"] += 1
+                    stats["shape_op_with_shape"] += 1
             position = found + len(CPU_OP_MARK)
         return limit
 
@@ -457,14 +458,14 @@ def check_trace(torch_trace, framework, speculative, expected_steps):
     )
 
     if framework == "sglang":
-        shaped = stats["sglang_profiler_with_shape"]
-        seen = stats["sglang_profiler"]
+        shaped = stats["shape_op_with_shape"]
+        seen = stats["shape_op"]
         if shaped:
             checks.append(
                 Check(
                     "kernel shape profiler",
                     "PASS",
-                    f"{shaped} sglang_profiler cpu_op(s) with Input Dims",
+                    f"{shaped} shape profiler cpu_op(s) with Input Dims",
                 )
             )
         elif seen:
@@ -472,7 +473,7 @@ def check_trace(torch_trace, framework, speculative, expected_steps):
                 Check(
                     "kernel shape profiler",
                     "FAIL",
-                    f"{seen} sglang_profiler cpu_op(s) but none have Input Dims",
+                    f"{seen} shape profiler cpu_op(s) but none have Input Dims",
                 )
             )
         else:
@@ -480,8 +481,9 @@ def check_trace(torch_trace, framework, speculative, expected_steps):
                 Check(
                     "kernel shape profiler",
                     "FAIL",
-                    "no sglang_profiler:: cpu_op events "
-                    "(TRACELENS_SHAPE_DISCOVERY and the kernel shape tool)",
+                    "no kernel_shapes::, launcher_shapes:: or sglang_profiler:: "
+                    "cpu_op events (TRACELENS_SHAPE_DISCOVERY and "
+                    "generic_shape_profiler on PYTHONPATH)",
                 )
             )
     else:
