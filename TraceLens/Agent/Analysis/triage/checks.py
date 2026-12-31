@@ -1643,7 +1643,7 @@ PROFILE_CHECKS = [
             "SHAPE_PROFILER_MISSING",
             "trace_quality",
             "kernel shape profiler",
-            "Enable TRACELENS_SHAPE_DISCOVERY and the kernel shape tool",
+            "Enable TRACELENS_SHAPE_DISCOVERY and generic_shape_profiler",
         ),
         (
             "2i",

@@ -18,7 +18,7 @@ Steps **0–6**: collect node and environment details, read the Magpie YAML, opt
 
 - A GPU node with Docker and AMD/NVIDIA GPUs: the current machine, or one reachable over SSH
 - A conda or virtual environment with Magpie installed (`pip install -e .` from the Magpie repo root)
-- A TraceLens checkout, and a conda or virtual environment with it installed (`pip install -e .` from the checkout). This is always required: the image patches, build scripts and kernel shape tool come from the checkout, and the trace split runs from it. It can be the same environment as Magpie's
+- A TraceLens checkout, and a conda or virtual environment with it installed (`pip install -e .` from the checkout). This is always required: the image patches, build scripts and shape profiler come from the checkout, and the trace split runs from it. It can be the same environment as Magpie's
 - HuggingFace model weights cached or an `HF_TOKEN` for gated models
 
 ## Workflow
@@ -287,18 +287,18 @@ Both flags take the same form on every supported version: they come from the Tra
 
 ##### Common SGLang flags
 
-Apply **four** edits regardless of profiling mode. Kernel shapes come from the TraceLens **kernel shape tool** (`TraceLens/TraceUtils/kernel_shape_tool/`), not from SGLang's patch-based shape discovery, so do **not** add `--enable-shape-discovery-for-cuda-graph-profile` or the `shape_discovery` request field.
+Apply **four** edits regardless of profiling mode. Kernel shapes come from TraceLens's **generic shape profiler** (`TraceLens/TraceUtils/generic_shape_profiler/`), not from SGLang's patch-based shape discovery, so do **not** add `--enable-shape-discovery-for-cuda-graph-profile` or the `shape_discovery` request field.
 
-**1. Make the kernel shape tool visible inside the container.**
+**1. Make the shape profiler visible inside the container.**
 
-Magpie only bind-mounts the HF cache, the workspace, the model directory and the InferenceX project (at `/opt/InferenceX`), so copy the tool into it. `<ifx>` is that project: the InferenceX checkout (`<magpie_repo>/InferenceX` unless the YAML sets `inferencex_path`), or its `inferencex-e2e/` subdirectory when that is where `benchmarks/benchmark_lib.sh` lives, as in the InferenceX commit Magpie pins. `<bench_serving>` is `<ifx>/infx/bench_serving/benchmark_serving.py` when it exists, else `<ifx>/utils/bench_serving/benchmark_serving.py`. If the checkout does not exist yet, create it at Magpie's pinned commit before patching, with Magpie importable: `python3 -c "from Magpie.modes.benchmark.inferencex import ensure_inferencex_available as e; print(e('<path>'))"` clones it and prints `<ifx>`.
+Magpie only bind-mounts the HF cache, the workspace, the model directory and the InferenceX project (at `/opt/InferenceX`), so copy the profiler into it. `<ifx>` is that project: the InferenceX checkout (`<magpie_repo>/InferenceX` unless the YAML sets `inferencex_path`), or its `inferencex-e2e/` subdirectory when that is where `benchmarks/benchmark_lib.sh` lives, as in the InferenceX commit Magpie pins. `<bench_serving>` is `<ifx>/infx/bench_serving/benchmark_serving.py` when it exists, else `<ifx>/utils/bench_serving/benchmark_serving.py`. If the checkout does not exist yet, create it at Magpie's pinned commit before patching, with Magpie importable: `python3 -c "from Magpie.modes.benchmark.inferencex import ensure_inferencex_available as e; print(e('<path>'))"` clones it and prints `<ifx>`.
 
 ```bash
-ssh <node> "cp -r <TraceLens_repo>/TraceLens/TraceUtils/kernel_shape_tool \
-  <ifx>/kernel_shape_tool"
+ssh <node> "cp -r <TraceLens_repo>/TraceLens/TraceUtils/generic_shape_profiler \
+  <ifx>/generic_shape_profiler"
 ```
 
-The tool wraps Triton/aiter/FlashInfer kernel launchers as `sglang_profiler::*` custom ops while the torch profiler is running, so they carry `Input Dims` / `Input type` / `Input Strides` in the trace. It patches no SGLang source and works on stock and TraceLens-patched images alike.
+The profiler hooks the JIT launch paths (Triton, FlyDSL, TileLang, tvm-ffi, aiter `cpp_itfs`) while the torch profiler is running and records each launch as `kernel_shapes::<kernel>` and `launcher_shapes::<calling function>` ops, so those kernels carry `Input Dims` / `Input type` / `Input Strides` in the trace. It knows nothing about SGLang, patches no source and works on stock and TraceLens-patched images alike.
 
 **2. Add profiling env vars to the user's YAML config.**
 
@@ -309,13 +309,13 @@ benchmark:
     SGLANG_PROFILE_RECORD_SHAPES: "True"
     SGLANG_GRAPH_BATCH_CAPTURE: "True"
     TRACELENS_SHAPE_DISCOVERY: "1"
-    PYTHONPATH: "/opt/InferenceX/kernel_shape_tool"
+    PYTHONPATH: "/opt/InferenceX/generic_shape_profiler"
 ```
 
-`PYTHONPATH` and `TRACELENS_SHAPE_DISCOVERY` activate the kernel shape tool: CPython auto-imports the tool's `sitecustomize.py` in the server and every TP worker, and the flag turns its hooks on. Two things to check:
+`PYTHONPATH` and `TRACELENS_SHAPE_DISCOVERY` activate the shape profiler: CPython auto-imports its `sitecustomize.py` in the server and every TP worker, and the flag turns its hooks on. Two things to check:
 
-- Magpie passes `envs` with `docker run -e`, which **replaces** any `PYTHONPATH` the image sets. Check with `ssh <node> "docker image inspect --format '{{json .Config.Env}}' <image>"`; if the image already has `PYTHONPATH`, keep its entries after the tool, e.g. `"/opt/InferenceX/kernel_shape_tool:<image PYTHONPATH>"`.
-- The tool directory must come **first**: CPython imports only the first `sitecustomize` it finds on `sys.path`.
+- Magpie passes `envs` with `docker run -e`, which **replaces** any `PYTHONPATH` the image sets. Check with `ssh <node> "docker image inspect --format '{{json .Config.Env}}' <image>"`; if the image already has `PYTHONPATH`, keep its entries after the profiler, e.g. `"/opt/InferenceX/generic_shape_profiler:<image PYTHONPATH>"`.
+- The profiler directory must come **first**: CPython imports only the first `sitecustomize` it finds on `sys.path`.
 
 These enable call-stack capture and tensor shape recording in the profiler trace, which are required for TraceLens roofline analysis and kernel attribution.
 
@@ -338,7 +338,7 @@ If the YAML already has an `EXTRA_SGLANG_ARGS` field with existing flags, **appe
 
 - `--enable-profile-cuda-graph` — makes CUDA graph-replayed operations individually traced rather than appearing as a single opaque graph-launch kernel. Without this flag, the profiler cannot see inside replayed graphs and roofline analysis is incomplete.
 
-The graph-capture traces are also where graph-replayed kernels get their shapes: those kernels run no Python during replay, so the kernel shape tool can only record them while the graphs are captured.
+The graph-capture traces are also where graph-replayed kernels get their shapes: those kernels run no Python during replay, so the shape profiler can only record them while the graphs are captured.
 
 **4. Patch `benchmark_serving.py` to enable roofline annotations in the profile request body.**
 
@@ -384,7 +384,7 @@ ATOM is **single-node only** in Magpie — the cross-node Ray branch logs and sk
 
 #### AgentX workload
 
-AgentX has no targeted window or full-run choice: Magpie starts each capture after AIPerf's measured phase begins, so skip **Profiling mode** below and the `num_prompts` patch. Magpie also owns the AgentX profiler configuration: with `detailed_annotations: true` it sets the annotation, shape, stack and graph-capture options itself and rejects `--profiler-config` in `EXTRA_<FRAMEWORK>_ARGS`, so skip the **Common profiler flags** too, except the TraceLens kernel shape tool. Magpie does not pass `envs` to the AgentX server, so copy the tool to `<ifx>/kernel_shape_tool` (as in **Common SGLang flags**, step 1) and enable it through the AgentX launch overrides; the server container mounts `<ifx>` at the same path:
+AgentX has no targeted window or full-run choice: Magpie starts each capture after AIPerf's measured phase begins, so skip **Profiling mode** below and the `num_prompts` patch. Magpie also owns the AgentX profiler configuration: with `detailed_annotations: true` it asks TraceLens's `tracelens_patch` which profiler options the server supports, turns on the annotation, shape, stack and graph-capture ones itself, and rejects `--profiler-config` in `EXTRA_<FRAMEWORK>_ARGS`, so skip the **Common profiler flags** too, except the shape profiler. Magpie does not pass `envs` to the AgentX server, so copy the profiler to `<ifx>/generic_shape_profiler` (as in **Common SGLang flags**, step 1; this applies to vLLM too) and enable it through the AgentX launch overrides; the server container mounts `<ifx>` at the same path:
 
 ```yaml
 agentx:
@@ -392,10 +392,10 @@ agentx:
     version: 1
     env:
       TRACELENS_SHAPE_DISCOVERY: "1"
-      PYTHONPATH: "<ifx>/kernel_shape_tool"
+      PYTHONPATH: "<ifx>/generic_shape_profiler"
 ```
 
-Without it, kernels launched outside a torch op (for example paged attention) show up as `(Synthetic Op)` rows with no shapes. Set these under `benchmark.profiler.torch_profiler` (the template has them). Traces land in `torch_trace/<capture_id>/`:
+Without it, kernels launched outside a torch op (for example Triton kernels and paged attention) show up as `(Synthetic Op)` rows with no shapes. Set these under `benchmark.profiler.torch_profiler` (the template has them). Traces land in `torch_trace/<capture_id>/`:
 
 ```yaml
 num_steps: 256
@@ -405,7 +405,19 @@ start_seconds: 300        # wait this long after the measured phase starts
 detailed_annotations: true  # required: TraceLens needs the detailed annotations
 ```
 
-Magpie verifies that the serving framework supports `detailed_annotations` before the run and fails if it does not, which usually means the image needs the Step 1b patch. With `agentx.mode: fast` the measured phase lasts 1200 s, so `start_seconds` plus the capture must fit inside it.
+Magpie verifies that the serving framework supports `detailed_annotations` before the run and fails if it does not, which usually means the image needs the Step 1b patch. It runs `tracelens_patch` from a TraceLens checkout for this even with `tracelens.enabled: false`, so set these under `benchmark.profiler.tracelens` (the template has them):
+
+```yaml
+tracelens:
+  enabled: false
+  tracelens_repo_path: <TraceLens_repo>
+  capabilities: [detailed_annotations, graph_capture_trace, record_shapes, with_stack, trace_markers]
+```
+
+- Without `tracelens_repo_path`, Magpie uses `$TRACELENS_REPO_PATH` or clones TraceLens `main` into its cache, which needs network access and may not match the checkout that built the image.
+- `capabilities` is Magpie's default list without `kernel_shapes`. With `kernel_shapes`, Magpie loads a second copy of the profiler from `/opt/tracelens/tools` when the image has one (images from `build_docker_*.sh` do), next to the copy in `<ifx>`. Stock images have none, so the copy in `<ifx>` is what makes shapes work on any image. Leaving out the other entries drops their profiler options from the capture.
+
+With `agentx.mode: fast` the measured phase lasts 1200 s, so `start_seconds` plus the capture must fit inside it.
 
 #### Profiling mode
 
@@ -482,7 +494,7 @@ Replace `10` with a different multiplier if the user requests it.
 
 ###### SGLang targeted window
 
-SGLang profiling is controlled **client-side** via the `/start_profile` HTTP endpoint, not via server CLI args. The benchmark client (`benchmark_serving.py`) sends a POST to `/start_profile` with an `extra_body` dict. The common SGLang flags (kernel shape tool, env vars, `EXTRA_SGLANG_ARGS`, `detailed_annotations`) were already applied in the shared section above. Apply **two** additional edits for targeted windowing:
+SGLang profiling is controlled **client-side** via the `/start_profile` HTTP endpoint, not via server CLI args. The benchmark client (`benchmark_serving.py`) sends a POST to `/start_profile` with an `extra_body` dict. The common SGLang flags (shape profiler, env vars, `EXTRA_SGLANG_ARGS`, `detailed_annotations`) were already applied in the shared section above. Apply **two** additional edits for targeted windowing:
 
 **1. Patch `benchmark_serving.py` to set `start_step` and `num_steps`.**
 
@@ -528,7 +540,7 @@ Two consequences worth stating to the user before the run:
 
 Do **not** add `start_step`/`delay_iterations` args or increase `num_prompts`. The common flags from the shared section above **still apply** and must be present:
 - **vLLM:** No `delay_iterations` / `max_iterations` — the profiler captures everything from start to finish. The common vLLM flags (`capture_torch_profiler`, `detailed_trace_annotation`) must be in `EXTRA_VLLM_ARGS`.
-- **SGLang:** `num_steps` stays at `1` (or user can manually increase it without setting `start_step`). The common SGLang flags (the kernel shape tool copy plus `TRACELENS_SHAPE_DISCOVERY`/`PYTHONPATH`, env vars `SGLANG_PROFILE_WITH_STACK`/`SGLANG_PROFILE_RECORD_SHAPES`/`SGLANG_GRAPH_BATCH_CAPTURE`, `EXTRA_SGLANG_ARGS` with `--enable-profile-cuda-graph`, and the `detailed_annotations` patch to `benchmark_serving.py`) must all be applied.
+- **SGLang:** `num_steps` stays at `1` (or user can manually increase it without setting `start_step`). The common SGLang flags (the shape profiler copy plus `TRACELENS_SHAPE_DISCOVERY`/`PYTHONPATH`, env vars `SGLANG_PROFILE_WITH_STACK`/`SGLANG_PROFILE_RECORD_SHAPES`/`SGLANG_GRAPH_BATCH_CAPTURE`, `EXTRA_SGLANG_ARGS` with `--enable-profile-cuda-graph`, and the `detailed_annotations` patch to `benchmark_serving.py`) must all be applied.
 - **ATOM:** No change from Option A — ATOM has no targeted-window mechanism either way. The common ATOM flags (`ATOM_PROFILER_MORE`, `ATOM_ENABLE_DETAILED_ANNOTATION`, and `EXTRA_ATOM_ARGS` with `--mark-trace`) must be applied.
 - `num_prompts` stays at `CONC` — keeps the trace to a manageable size since every iteration is profiled.
 
@@ -554,7 +566,7 @@ ssh <node> "cd <ifx> && \
 
 Then edit the user's YAML config to remove the profiler flags from `EXTRA_VLLM_ARGS` (or restore the original value if it had pre-existing flags).
 
-**For SGLang:** The YAML config was modified (to add profiling env vars and `EXTRA_SGLANG_ARGS`), the kernel shape tool was copied into the InferenceX checkout, and `benchmark_serving.py` was patched (common flags). If using targeted window (Option A), `benchmark_lib.sh` was also patched. Back up the files before patching:
+**For SGLang:** The YAML config was modified (to add profiling env vars and `EXTRA_SGLANG_ARGS`), the shape profiler was copied into the InferenceX checkout, and `benchmark_serving.py` was patched (common flags). If using targeted window (Option A), `benchmark_lib.sh` was also patched. Back up the files before patching:
 
 ```bash
 ssh <node> "cd <ifx> && \
@@ -568,7 +580,7 @@ After the benchmark completes, restore the patched files:
 ssh <node> "cd <ifx> && \
   mv benchmarks/benchmark_lib.sh.bak benchmarks/benchmark_lib.sh && \
   mv <bench_serving>.bak <bench_serving> && \
-  rm -rf kernel_shape_tool"
+  rm -rf generic_shape_profiler"
 ```
 
 Then edit the user's YAML config to remove the profiling env vars (`SGLANG_PROFILE_WITH_STACK`, `SGLANG_PROFILE_RECORD_SHAPES`, `SGLANG_GRAPH_BATCH_CAPTURE`, `TRACELENS_SHAPE_DISCOVERY`, `PYTHONPATH`) and the `EXTRA_SGLANG_ARGS` profiler flags (or restore the original values if they had pre-existing content).
@@ -629,7 +641,7 @@ It prints one DIAG line per finding and writes `triage_details.csv`. Exit 0 mean
 | Each file > 100KB | SGLang: EXTEND ~4-5MB, DECODE ~150KB. vLLM: ~100-150MB per rank for large models with graph replay | Profiling window too short or no GPU ops |
 | `kernel` category present | Hundreds to thousands of kernel events | `ProfilerActivity.CUDA` not captured |
 | Multiple event categories | `cpu_op`, `kernel`, `cuda_runtime`, `python_function` | Partial trace; re-run |
-| SGLang: `sglang_profiler::*` `cpu_op` events with `Input Dims` | Present in the per-rank traces and in `capture_traces/` | Kernel shape tool inactive: check the tool was copied under the InferenceX checkout, `TRACELENS_SHAPE_DISCOVERY=1` is set, and the tool is first on `PYTHONPATH` |
+| SGLang: `kernel_shapes::*` / `launcher_shapes::*` `cpu_op` events with `Input Dims` | Present in the per-rank traces and in `capture_traces/` | Shape profiler inactive: check it was copied under the InferenceX checkout, `TRACELENS_SHAPE_DISCOVERY=1` is set, and it is first on `PYTHONPATH` |
 
 **SGLang trace naming convention:**
 - `<id>-TP-{rank}-DECODE.trace.json.gz` — decode phase per rank
@@ -777,10 +789,11 @@ python -m Magpie benchmark gap-analysis --trace-dir <results_dir> \
   profiler:
     tracelens:
       enabled: true
+      tracelens_repo_path: <TraceLens_repo>
       export_format: csv
       perf_report_enabled: true
       multi_rank_report_enabled: true
 ```
 
-TraceLens requires the `TraceLens` package installed on the host (not inside the container).
+TraceLens requires the `TraceLens` package installed on the host (not inside the container). Magpie patches the image with `tracelens_patch` from `tracelens_repo_path` (default: `$TRACELENS_REPO_PATH`, then a cached clone of TraceLens `main`).
 
